@@ -14,3 +14,11 @@ from . import direct
 from . import benchmark
 
 from .syn import label_image_registration
+
+
+def __getattr__(name):
+    # GlowTool2D / GlowTool3D are loaded lazily; see lamnr_flows/tools/__init__.py.
+    if name in ("GlowTool2D", "GlowTool3D"):
+        from . import lamnr_flows
+        return getattr(lamnr_flows, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
