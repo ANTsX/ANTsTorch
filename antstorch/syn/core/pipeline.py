@@ -220,6 +220,9 @@ def auto_detect_device(backend='pytorch', requested_device=None):
 
     if backend == 'pytorch':
         import torch
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.deterministic = True
         if torch.cuda.is_available():
             return 'cuda'
         elif torch.backends.mps.is_available():

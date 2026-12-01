@@ -1010,3 +1010,28 @@ def test_cerebellum_morphology_in_memory_transforms_pipeline(tmp_path, monkeypat
         _cache.clear_utility_caches()
 
 
+def test_greedy_forwards_seed_and_cudnn_determinism(monkeypatch):
+    import antstorch.greedy as gmod
+
+    seen_seeds = []
+    real_ra = gmod.robust_affine
+
+    def _spy_ra(*args, **kwargs):
+        seen_seeds.append(kwargs.get("seed"))
+        return real_ra(*args, **kwargs)
+
+    monkeypatch.setattr(gmod, "robust_affine", _spy_ra)
+    rng = np.random.default_rng(5)
+    fi = ants.from_numpy(rng.uniform(0.0, 1.0, size=(20, 20, 20)).astype(np.float32), spacing=(2.0, 2.0, 2.0))
+    mi = ants.from_numpy(rng.uniform(0.0, 1.0, size=(20, 20, 20)).astype(np.float32), spacing=(2.0, 2.0, 2.0))
+
+    r1 = gmod.greedy(fi, mi, reg_iterations=(4, 2), seed=777, device="cpu", in_memory_transforms=True)
+    r2 = gmod.greedy(fi, mi, reg_iterations=(4, 2), seed=777, device="cpu", in_memory_transforms=True)
+    assert seen_seeds == [777, 777]
+    assert np.max(np.abs(r1["warpedmovout"].numpy() - r2["warpedmovout"].numpy())) == 0.0
+    if hasattr(torch.backends, "cudnn"):
+        assert torch.backends.cudnn.benchmark is False
+        assert torch.backends.cudnn.deterministic is True
+
+
+

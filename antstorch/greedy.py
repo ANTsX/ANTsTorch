@@ -892,6 +892,11 @@ def greedy_registration(
     t0_total = time.time()
     dim = fixed.dimension
     torch_device = torch.device(auto_detect_device(backend="pytorch", requested_device=device))
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+    eff_seed = 42 if seed is None else int(seed)
+    torch.manual_seed(eff_seed)
 
     # 1. Multi-resolution schedule
     if reg_iterations is None:
@@ -925,7 +930,9 @@ def greedy_registration(
     if initial_transform is None:
         if verbose:
             print("[greedy] Running antstorch.syn.robust_affine(mode='auto')...")
-        reg_aff = robust_affine(fi_norm, mi_norm, mode=affine_mode, verbose=False, device=str(torch_device))
+        reg_aff = robust_affine(
+            fi_norm, mi_norm, mode=affine_mode, seed=eff_seed, verbose=False, device=str(torch_device)
+        )
         aff_tx = reg_aff["fwdtransforms"][0]
     elif initial_transform is False or (isinstance(initial_transform, str) and initial_transform.lower() == "identity"):
         aff_tx = None
