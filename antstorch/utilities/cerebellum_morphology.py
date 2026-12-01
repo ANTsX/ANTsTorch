@@ -204,7 +204,8 @@ def cerebellum_morphology(t1,
             print("Register T1 to whole brain template.")
         registration = run_registration(
             t1_template_brain, t1_brain_preprocessed, transform_type,
-            backend=backend, device=device, verbose=verbose
+            backend=backend, device=device, verbose=verbose,
+            in_memory_transforms=True,
         )
         registration['invtransforms'].append(cerebellum_x_template_xfrm)
         registration['fwdtransforms'].insert(0, cerebellum_x_template_xfrm)
@@ -227,7 +228,8 @@ def cerebellum_morphology(t1,
         registration = run_registration(
             t1_template_brain * t1_cerebellum_template_mask,
             t1_preprocessed * cerebellum_mask, transform_type,
-            backend=backend, device=device, verbose=verbose
+            backend=backend, device=device, verbose=verbose,
+            in_memory_transforms=True,
         )
         registration['invtransforms'].append(cerebellum_x_template_xfrm)
         registration['fwdtransforms'].insert(0, cerebellum_x_template_xfrm)

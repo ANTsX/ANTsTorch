@@ -808,6 +808,7 @@ def greedy_registration(
     cfl_momentum: float = 0.1875,
     regularizer: str = "navier",
     sobolev_alpha: Optional[float] = 2.625,
+    in_memory_transforms: bool = False,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Greedy (one-directional) diffeomorphic registration of ``moving`` to ``fixed`` -- ``antstorch.greedy``.
@@ -978,6 +979,11 @@ def greedy_registration(
     digital_diffeomorphism = bool(kwargs.pop("digital_diffeomorphism", True))
     digital_diffeomorphism_floor = float(kwargs.pop("digital_diffeomorphism_floor", 0.05))
     digital_diffeomorphism_steps = int(kwargs.pop("digital_diffeomorphism_steps", 25))
+    if "write_transforms_to_disk" in kwargs:
+        wtd = kwargs.pop("write_transforms_to_disk")
+        if wtd is not None:
+            in_memory_transforms = not bool(wtd)
+    in_memory_transforms = bool(in_memory_transforms)
     if kwargs:
         raise TypeError(f"antstorch.greedy() got unexpected keyword(s) {sorted(kwargs)}")
 
@@ -1058,48 +1064,74 @@ def greedy_registration(
             affine_file = tempfile.NamedTemporaryFile(suffix=".mat", delete=False).name
             write_affine_transform(M_phys, t_phys, dim, affine_file)
 
-    if outprefix is not None:
-        os.makedirs(os.path.dirname(outprefix) or ".", exist_ok=True)
-        fwd_file = f"{outprefix}1Warp.nii.gz"
+    from .utilities._resample_ops import apply_transforms_single, fast_write_nifti_gz
+
+    if in_memory_transforms:
+        fwd_warp_item: Any = disp_img
     else:
-        fwd_file = tempfile.NamedTemporaryFile(suffix="_fwd_warp.nii.gz", delete=False).name
-    ants.image_write(disp_img, fwd_file)
+        if outprefix is not None:
+            os.makedirs(os.path.dirname(outprefix) or ".", exist_ok=True)
+            fwd_file = f"{outprefix}1Warp.nii.gz"
+        else:
+            fwd_file = tempfile.NamedTemporaryFile(suffix="_fwd_warp.nii.gz", delete=False).name
+        fast_write_nifti_gz(disp_img, fwd_file)
+        fwd_warp_item = fwd_file
 
     if affine_file is not None:
         if isinstance(aff_tx, list) and len(aff_tx) > 1 and outprefix is None:
-            fwd_transforms = [fwd_file] + aff_tx
+            fwd_transforms: List[Any] = [fwd_warp_item] + aff_tx
         else:
-            fwd_transforms = [fwd_file, affine_file]
+            fwd_transforms = [fwd_warp_item, affine_file]
     else:
-        fwd_transforms = [fwd_file]
+        fwd_transforms = [fwd_warp_item]
 
     # 8. Warped moving image (single interpolation on the native moving image)
-    warpedmovout = ants.apply_transforms(fixed=fixed, moving=moving, transformlist=fwd_transforms,
-                                         interpolator=interpolator)
+    if in_memory_transforms:
+        warpedmovout = apply_transforms_single(
+            fixed=fixed, moving=moving, transformlist=fwd_transforms,
+            interpolator=interpolator, device=torch_device,
+        )
+    else:
+        warpedmovout = ants.apply_transforms(
+            fixed=fixed, moving=moving, transformlist=fwd_transforms,
+            interpolator=interpolator,
+        )
 
     # 9. Optional physical inverse
-    inv_transforms: List[str] = []
+    inv_transforms: List[Any] = []
     whichtoinvert_inv: List[bool] = []
     warpedfixout = None
     if return_inverse and inv_disp_img is not None:
         t0_inv = time.time()
-        if outprefix is not None:
-            inv_file = f"{outprefix}1InverseWarp.nii.gz"
+        if in_memory_transforms:
+            inv_warp_item: Any = inv_disp_img
         else:
-            inv_file = tempfile.NamedTemporaryFile(suffix="_inv_warp.nii.gz", delete=False).name
-        ants.image_write(inv_disp_img, inv_file)
+            if outprefix is not None:
+                inv_file = f"{outprefix}1InverseWarp.nii.gz"
+            else:
+                inv_file = tempfile.NamedTemporaryFile(suffix="_inv_warp.nii.gz", delete=False).name
+            fast_write_nifti_gz(inv_disp_img, inv_file)
+            inv_warp_item = inv_file
         if affine_file is not None:
             if isinstance(aff_tx, list) and len(aff_tx) > 1 and outprefix is None:
-                inv_transforms = aff_tx + [inv_file]
+                inv_transforms = aff_tx + [inv_warp_item]
                 whichtoinvert_inv = [True] * len(aff_tx) + [False]
             else:
-                inv_transforms = [affine_file, inv_file]
+                inv_transforms = [affine_file, inv_warp_item]
                 whichtoinvert_inv = [True, False]
         else:
-            inv_transforms = [inv_file]
+            inv_transforms = [inv_warp_item]
             whichtoinvert_inv = [False]
-        warpedfixout = ants.apply_transforms(fixed=moving, moving=fixed, transformlist=inv_transforms,
-                                             whichtoinvert=whichtoinvert_inv, interpolator=interpolator)
+        if in_memory_transforms:
+            warpedfixout = apply_transforms_single(
+                fixed=moving, moving=fixed, transformlist=inv_transforms,
+                whichtoinvert=whichtoinvert_inv, interpolator=interpolator, device=torch_device,
+            )
+        else:
+            warpedfixout = ants.apply_transforms(
+                fixed=moving, moving=fixed, transformlist=inv_transforms,
+                whichtoinvert=whichtoinvert_inv, interpolator=interpolator,
+            )
         t1_inv += time.time() - t0_inv
 
     total_runtime = time.time() - t0_total

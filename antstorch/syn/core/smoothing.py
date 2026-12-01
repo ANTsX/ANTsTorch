@@ -125,6 +125,16 @@ def separable_gaussian_filter(grid: torch.Tensor, sigma, spacing=None, sigma_mod
     if all(s <= 0.0 for s in sigma_list):
         return grid
 
+    if num_spatial == 3 and grid.dtype == torch.float32:
+        from ...direct import _kernels
+
+        if _kernels._can_use_3d_f32_kernel(grid):
+            fused_out = _kernels.fused_separable_gaussian_cl_3d(
+                grid, sigma=sigma_list, sigma_mode='voxel', maximum_error=maximum_error
+            )
+            if fused_out is not None:
+                return fused_out
+
     v = torch.movedim(grid, -1, 1)
 
     _is_mps = hasattr(device, 'type') and device.type == 'mps'

@@ -28,12 +28,47 @@ def binary_contour(mask: Tensor) -> Tensor:
     return (binary & ~eroded).to(mask.dtype)
 
 
-def gaussian_scalar(image: Tensor, sigma, spacing=None, sigma_mode="voxel", maximum_error=None) -> Tensor:
-    """Apply the shared separable Gaussian implementation to a scalar image."""
+def gaussian_scalar_fast(
+    image: Tensor,
+    sigma,
+    spacing=None,
+    sigma_mode: str = "voxel",
+    maximum_error=None,
+    *,
+    out: Tensor | None = None,
+    scratch: Tensor | None = None,
+) -> Tensor:
+    """Zero-transpose channel-first Gaussian smoothing on ``(B, C, *spatial)``."""
+    if image.ndim == 5:
+        from ._kernels import fused_separable_gaussian_cf_3d
+
+        fused = fused_separable_gaussian_cf_3d(
+            image,
+            sigma=sigma,
+            spacing=spacing,
+            sigma_mode=sigma_mode,
+            maximum_error=maximum_error,
+            out=out,
+            scratch=scratch,
+        )
+        if fused is not None:
+            return fused
+
     field = image.movedim(1, -1)
-    return separable_gaussian_filter(
+    res = separable_gaussian_filter(
         field, sigma=sigma, spacing=spacing, sigma_mode=sigma_mode, maximum_error=maximum_error
     ).movedim(-1, 1)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def gaussian_scalar(image: Tensor, sigma, spacing=None, sigma_mode="voxel", maximum_error=None) -> Tensor:
+    """Apply the shared separable Gaussian implementation to a scalar image."""
+    return gaussian_scalar_fast(
+        image, sigma=sigma, spacing=spacing, sigma_mode=sigma_mode, maximum_error=maximum_error
+    )
 
 
 def normalized_probability_gradient(

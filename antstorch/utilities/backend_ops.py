@@ -65,7 +65,9 @@ def run_denoise(image, mask=None, shrink_factor=1, *, backend=None, device=None)
     return ants.denoise_image(image, mask, shrink_factor=shrink_factor)
 
 
-def _antstorch_registration(fixed, moving, mapped, device, verbose):
+def _antstorch_registration(
+    fixed, moving, mapped, device, verbose, *, in_memory_transforms: bool = False
+):
     """Run ``mapped`` (a value of ``_SYN_TRANSFORM_MAP``) with an ANTsTorch engine.
 
     All engines return ``warpedmovout``, ``fwdtransforms`` and ``invtransforms``
@@ -84,8 +86,9 @@ def _antstorch_registration(fixed, moving, mapped, device, verbose):
     if mapped == "SyN":
         from ..greedy import greedy_registration
 
+        extra_kw = {"in_memory_transforms": True} if in_memory_transforms else {}
         return greedy_registration(
-            fixed, moving, return_inverse=True, device=str(device), verbose=verbose
+            fixed, moving, return_inverse=True, device=str(device), verbose=verbose, **extra_kw
         )
     from ..syn import syn_registration
 
@@ -94,10 +97,23 @@ def _antstorch_registration(fixed, moving, mapped, device, verbose):
     )
 
 
-def run_registration(fixed, moving, type_of_transform, *, backend=None, device=None, verbose=False):
+def run_registration(
+    fixed,
+    moving,
+    type_of_transform,
+    *,
+    backend=None,
+    device=None,
+    verbose=False,
+    in_memory_transforms: bool = False,
+    write_transforms_to_disk: bool | None = None,
+):
     """Registration returning ``warpedmovout``, ``fwdtransforms`` and
-    ``invtransforms`` (transform files usable with ``ants.apply_transforms``).
+    ``invtransforms`` (transform files usable with ``ants.apply_transforms``, or
+    in-memory ``ANTsImage`` displacement fields when ``in_memory_transforms=True``).
     A transform type ANTsTorch cannot express falls back to ANTs with a warning."""
+    if write_transforms_to_disk is not None:
+        in_memory_transforms = not bool(write_transforms_to_disk)
     if resolve_backend(backend, "registration") == "antstorch":
         mapped = _SYN_TRANSFORM_MAP.get(type_of_transform)
         if mapped is None:
@@ -107,7 +123,14 @@ def run_registration(fixed, moving, type_of_transform, *, backend=None, device=N
                 RuntimeWarning,
             )
         else:
-            return _antstorch_registration(fixed, moving, mapped, device, verbose)
+            return _antstorch_registration(
+                fixed,
+                moving,
+                mapped,
+                device,
+                verbose,
+                in_memory_transforms=bool(in_memory_transforms),
+            )
     return ants.registration(
         fixed=fixed, moving=moving, type_of_transform=type_of_transform, verbose=verbose
     )

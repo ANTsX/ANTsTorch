@@ -11,17 +11,21 @@ from ..syn.core.smoothing import (
 )
 
 
-def stationary_boundary(field: Tensor) -> Tensor:
-    """Set every spatial boundary of a channel-first field to zero."""
-    result = field.clone()
+def _zero_boundary_inplace(field: Tensor) -> Tensor:
+    """Zero every spatial boundary face of a freshly allocated channel-first field in-place."""
     for axis in range(2, field.ndim):
         first = [slice(None)] * field.ndim
         last = [slice(None)] * field.ndim
         first[axis] = 0
         last[axis] = -1
-        result[tuple(first)] = 0
-        result[tuple(last)] = 0
-    return result
+        field[tuple(first)] = 0
+        field[tuple(last)] = 0
+    return field
+
+
+def stationary_boundary(field: Tensor) -> Tensor:
+    """Set every spatial boundary of a channel-first field to zero."""
+    return _zero_boundary_inplace(field.clone())
 
 
 def regularize_velocity(
@@ -30,10 +34,23 @@ def regularize_velocity(
     mode: str = "gaussian",
     variance: float = 1.5,
     spacing=None,
+    scratch: Tensor | None = None,
 ) -> Tensor:
     """Regularize a channel-first physical displacement field."""
     if variance <= 0 or mode == "none":
         return stationary_boundary(field)
+    if mode == "gaussian" and field.ndim == 5:
+        from ._kernels import fused_separable_gaussian_cf_3d
+
+        smoothed_cf = fused_separable_gaussian_cf_3d(
+            field, sigma=math.sqrt(variance), maximum_error=0.001, scratch=scratch
+        )
+        if smoothed_cf is not None:
+            if variance < 0.5:
+                weight = 1.0 - variance / 0.5
+                smoothed_cf = weight * smoothed_cf + (1.0 - weight) * field
+            return _zero_boundary_inplace(smoothed_cf)
+
     channel_last = field.movedim(1, -1)
     # Match ANTs GaussianSmoothDisplacementField cutoff and low-variance blend;
     # alternative regularizers are separate variants (see direct/README.md).

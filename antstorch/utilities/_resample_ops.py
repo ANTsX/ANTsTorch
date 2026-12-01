@@ -1,9 +1,14 @@
-"""Batched physical-space multi-channel resampling and vectorized LUT relabeling."""
+"""Batched physical-space multi-channel resampling, single-image in-memory transforms, and O(N) LUT relabeling."""
 
 from __future__ import annotations
 
+import gzip
 import os
-from typing import List, Optional, Sequence, Tuple, Union
+import shutil
+import subprocess
+import tempfile
+import uuid
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import ants
 import numpy as np
@@ -16,6 +21,12 @@ from .device_manager import get_default_device
 _DISPLACEMENT_EXTENSIONS = (".nii", ".nii.gz", ".mha", ".mhd", ".nrrd")
 _LINEAR_EXTENSIONS = (".mat", ".txt")
 
+TransformItem = Union[str, "ants.ANTsImage"]
+
+
+def _is_ants_image(obj: Any) -> bool:
+    return isinstance(obj, ants.ANTsImage)
+
 
 def _is_displacement_path(path: str) -> bool:
     lower = path.lower()
@@ -27,8 +38,65 @@ def _is_linear_path(path: str) -> bool:
     return any(lower.endswith(ext) for ext in _LINEAR_EXTENSIONS)
 
 
+def fast_write_nifti_gz(image: "ants.ANTsImage", filename: Union[str, os.PathLike]) -> str:
+    """Write ``image`` to ``filename``, using ``.nii`` + ``pigz -1`` (or ``zlib`` level-1) for ``.nii.gz``."""
+    out_path = os.fspath(filename)
+    if not out_path.lower().endswith(".nii.gz"):
+        ants.image_write(image, out_path)
+        return out_path
+
+    abs_out = os.path.abspath(out_path)
+    parent = os.path.dirname(abs_out) or "."
+    os.makedirs(parent, exist_ok=True)
+    stem = f".tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    tmp_nii = os.path.join(parent, f"{stem}.nii")
+    tmp_gz = f"{tmp_nii}.gz"
+    try:
+        ants.image_write(image, tmp_nii)
+        pigz_bin = shutil.which("pigz")
+        compressed_ok = False
+        if pigz_bin is not None:
+            res = subprocess.run(
+                [pigz_bin, "-1", "-f", tmp_nii],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            compressed_ok = res.returncode == 0 and os.path.exists(tmp_gz)
+        if not compressed_ok:
+            with open(tmp_nii, "rb") as f_in, gzip.open(tmp_gz, "wb", compresslevel=1) as f_out:
+                shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)
+            if os.path.exists(tmp_nii):
+                os.unlink(tmp_nii)
+        os.replace(tmp_gz, out_path)
+    finally:
+        for p in (tmp_nii, tmp_gz):
+            if os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    return out_path
+
+
+def _normalize_transform_list(transformlist: Any) -> List[TransformItem]:
+    if transformlist is None:
+        return []
+    if _is_ants_image(transformlist):
+        return [transformlist]
+    if isinstance(transformlist, (str, os.PathLike)):
+        return [os.fspath(transformlist)]
+    out: List[TransformItem] = []
+    for item in transformlist:
+        if _is_ants_image(item):
+            out.append(item)
+        else:
+            out.append(os.fspath(item))
+    return out
+
+
 def _resolve_whichtoinvert(
-    tx_list: List[str],
+    tx_list: List[TransformItem],
     whichtoinvert: Optional[Union[bool, Sequence[Optional[bool]]]],
 ) -> List[bool]:
     """Replicate ``ants.apply_transforms``'s ``whichtoinvert`` resolution rules."""
@@ -38,11 +106,9 @@ def _resolve_whichtoinvert(
         isinstance(whichtoinvert, (tuple, list))
         and sum(w is not None for w in whichtoinvert) == 0
     ):
-        if (
-            len(tx_list) == 2
-            and (".mat" in tx_list[0])
-            and (".mat" not in tx_list[1])
-        ):
+        first_is_mat = isinstance(tx_list[0], str) and (".mat" in tx_list[0])
+        second_is_mat = len(tx_list) > 1 and isinstance(tx_list[1], str) and (".mat" in tx_list[1])
+        if len(tx_list) == 2 and first_is_mat and not second_is_mat:
             return [True, False]
         return [False] * len(tx_list)
 
@@ -135,60 +201,79 @@ def _sample_spatial(
     )
 
 
+def _warp_ants_image_to_op(
+    warp_img: "ants.ANTsImage",
+    dim: int,
+    device: torch.device,
+) -> Optional[Tuple]:
+    if (
+        warp_img.dimension != dim
+        or not warp_img.has_components
+        or warp_img.components != dim
+    ):
+        return None
+    warp_arr = warp_img.numpy()
+    perm = (dim,) + tuple(range(dim - 1, -1, -1))
+    warp_zyx = (
+        torch.from_numpy(np.ascontiguousarray(np.transpose(warp_arr, perm), dtype=np.float32))
+        .unsqueeze(0)
+        .to(device)
+    )
+    dir_w = np.asarray(warp_img.direction, dtype=np.float64)
+    sp_w = np.asarray(warp_img.spacing, dtype=np.float64)
+    orig_w = np.asarray(warp_img.origin, dtype=np.float64)
+    lps_to_cidx = np.linalg.inv(dir_w) / sp_w[:, None]
+    offset_w = -lps_to_cidx @ orig_w
+    size_w = np.asarray(warp_img.shape, dtype=np.float32)
+    denom_w = np.maximum(size_w - 1.0, 1.0)
+    return (
+        "warp",
+        warp_zyx,
+        torch.from_numpy(np.ascontiguousarray(lps_to_cidx.T, dtype=np.float32)).to(device),
+        torch.from_numpy(np.ascontiguousarray(offset_w, dtype=np.float32)).to(device),
+        torch.from_numpy(size_w).to(device),
+        torch.from_numpy(denom_w).to(device),
+    )
+
+
 def _parse_transform_stack(
-    tx_list: List[str],
+    tx_list: List[TransformItem],
     inv_list: List[bool],
     dim: int,
     device: torch.device,
 ) -> Optional[List[Tuple]]:
     """Parse ``transformlist`` into folded linear steps and in-memory displacement fields.
 
+    Accepts both file paths and in-memory ``ants.ANTsImage`` displacement fields.
     Returns ``None`` if an unsupported transform container (such as ``.h5`` or a
     non-linear ``.mat``) is encountered.
     """
     raw_ops = []
-    for tx_path, inv in zip(tx_list, inv_list):
-        if _is_linear_path(tx_path):
-            ab = _extract_linear_matrix_offset(tx_path, dim=dim, invert=inv)
+    for tx_item, inv in zip(tx_list, inv_list):
+        if _is_ants_image(tx_item):
+            if inv:
+                raise ValueError(
+                    "Cannot invert in-memory displacement transform because it is not a matrix"
+                )
+            w_op = _warp_ants_image_to_op(tx_item, dim=dim, device=device)
+            if w_op is None:
+                return None
+            raw_ops.append(w_op)
+        elif _is_linear_path(tx_item):
+            ab = _extract_linear_matrix_offset(tx_item, dim=dim, invert=inv)
             if ab is None:
                 return None
             raw_ops.append(("linear", ab[0], ab[1]))
-        elif _is_displacement_path(tx_path):
+        elif _is_displacement_path(tx_item):
             if inv:
                 raise ValueError(
-                    f"Cannot invert transform {tx_path} because it is not a matrix"
+                    f"Cannot invert transform {tx_item} because it is not a matrix"
                 )
-            warp_img = ants.image_read(tx_path)
-            if (
-                warp_img.dimension != dim
-                or not warp_img.has_components
-                or warp_img.components != dim
-            ):
+            warp_img = ants.image_read(tx_item)
+            w_op = _warp_ants_image_to_op(warp_img, dim=dim, device=device)
+            if w_op is None:
                 return None
-            warp_arr = warp_img.numpy()
-            perm = (dim,) + tuple(range(dim - 1, -1, -1))
-            warp_zyx = (
-                torch.from_numpy(np.ascontiguousarray(np.transpose(warp_arr, perm), dtype=np.float32))
-                .unsqueeze(0)
-                .to(device)
-            )
-            dir_w = np.asarray(warp_img.direction, dtype=np.float64)
-            sp_w = np.asarray(warp_img.spacing, dtype=np.float64)
-            orig_w = np.asarray(warp_img.origin, dtype=np.float64)
-            lps_to_cidx = np.linalg.inv(dir_w) / sp_w[:, None]
-            offset_w = -lps_to_cidx @ orig_w
-            size_w = np.asarray(warp_img.shape, dtype=np.float32)
-            denom_w = np.maximum(size_w - 1.0, 1.0)
-            raw_ops.append(
-                (
-                    "warp",
-                    warp_zyx,
-                    torch.from_numpy(np.ascontiguousarray(lps_to_cidx.T, dtype=np.float32)).to(device),
-                    torch.from_numpy(np.ascontiguousarray(offset_w, dtype=np.float32)).to(device),
-                    torch.from_numpy(size_w).to(device),
-                    torch.from_numpy(denom_w).to(device),
-                )
-            )
+            raw_ops.append(w_op)
         else:
             return None
 
@@ -225,19 +310,56 @@ def _parse_transform_stack(
     return folded_ops
 
 
+def _materialize_temp_paths(tx_list: List[TransformItem]) -> Tuple[List[str], List[str]]:
+    paths: List[str] = []
+    temps: List[str] = []
+    for item in tx_list:
+        if _is_ants_image(item):
+            tmp = tempfile.NamedTemporaryFile(suffix=".nii", delete=False).name
+            ants.image_write(item, tmp)
+            paths.append(tmp)
+            temps.append(tmp)
+        else:
+            paths.append(str(item))
+    return paths, temps
+
+
 def _fallback_ants_apply_transforms(
     fixed: "ants.ANTsImage",
     moving_ref: "ants.ANTsImage",
     channels_np: np.ndarray,
-    tx_list: List[str],
+    tx_list: List[TransformItem],
     inv_list: List[bool],
     defaultvalue: float,
     return_ants_images: bool,
+    interpolator: str = "linear",
 ) -> Union[np.ndarray, List["ants.ANTsImage"]]:
     """Fallback to ``ants.apply_transforms`` for transform formats not parsed in memory (e.g. ``.h5``)."""
     num_channels = channels_np.shape[0]
-    if return_ants_images:
-        out_imgs: List["ants.ANTsImage"] = []
+    tx_paths, temp_files = _materialize_temp_paths(tx_list)
+    try:
+        if return_ants_images:
+            out_imgs: List["ants.ANTsImage"] = []
+            for c in range(num_channels):
+                mov_c = ants.from_numpy(
+                    np.ascontiguousarray(channels_np[c], dtype=np.float32),
+                    origin=moving_ref.origin,
+                    spacing=moving_ref.spacing,
+                    direction=moving_ref.direction,
+                )
+                warped_c = ants.apply_transforms(
+                    fixed=fixed,
+                    moving=mov_c,
+                    transformlist=tx_paths,
+                    whichtoinvert=inv_list,
+                    interpolator=interpolator,
+                    defaultvalue=defaultvalue,
+                    singleprecision=True,
+                )
+                out_imgs.append(warped_c)
+            return out_imgs
+
+        out_arr = np.empty((num_channels, *fixed.shape), dtype=np.float32)
         for c in range(num_channels):
             mov_c = ants.from_numpy(
                 np.ascontiguousarray(channels_np[c], dtype=np.float32),
@@ -248,34 +370,21 @@ def _fallback_ants_apply_transforms(
             warped_c = ants.apply_transforms(
                 fixed=fixed,
                 moving=mov_c,
-                transformlist=tx_list,
+                transformlist=tx_paths,
                 whichtoinvert=inv_list,
-                interpolator="linear",
+                interpolator=interpolator,
                 defaultvalue=defaultvalue,
                 singleprecision=True,
             )
-            out_imgs.append(warped_c)
-        return out_imgs
-
-    out_arr = np.empty((num_channels, *fixed.shape), dtype=np.float32)
-    for c in range(num_channels):
-        mov_c = ants.from_numpy(
-            np.ascontiguousarray(channels_np[c], dtype=np.float32),
-            origin=moving_ref.origin,
-            spacing=moving_ref.spacing,
-            direction=moving_ref.direction,
-        )
-        warped_c = ants.apply_transforms(
-            fixed=fixed,
-            moving=mov_c,
-            transformlist=tx_list,
-            whichtoinvert=inv_list,
-            interpolator="linear",
-            defaultvalue=defaultvalue,
-            singleprecision=True,
-        )
-        out_arr[c] = warped_c.numpy()
-    return out_arr
+            out_arr[c] = warped_c.numpy()
+        return out_arr
+    finally:
+        for p in temp_files:
+            if os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
 
 def batch_apply_transforms_channels(
@@ -287,15 +396,16 @@ def batch_apply_transforms_channels(
     device=None,
     chunk_size: int = 16,
     *,
+    interpolator: str = "linear",
     defaultvalue: float = 0.0,
     zero_padded_boundary: bool = False,
     return_ants_images: bool = False,
 ) -> Union[np.ndarray, List["ants.ANTsImage"]]:
     """Resample ``C`` moving scalar channels onto ``fixed`` physical space in chunks.
 
-    Reads every transform in ``transformlist`` once from disk, builds the
-    composed ``fixed -> moving_ref`` sampling grid once in physical ITK LPS
-    coordinates, and warps all ``C`` channels in batches of ``chunk_size``.
+    Accepts both file paths and in-memory ``ants.ANTsImage`` displacement fields in
+    ``transformlist``, builds the composed ``fixed -> moving_ref`` sampling grid once
+    in physical ITK LPS coordinates, and warps all ``C`` channels in batches of ``chunk_size``.
     """
     dim = fixed.dimension
     if dim not in (2, 3) or moving_ref.dimension != dim:
@@ -304,6 +414,14 @@ def batch_apply_transforms_channels(
         )
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    interp_lower = str(interpolator).lower()
+    if interp_lower in ("linear", "bilinear", "trilinear"):
+        sample_mode = "bilinear"
+    elif interp_lower == "nearestneighbor":
+        sample_mode = "nearest"
+    else:
+        sample_mode = ""
 
     if isinstance(channels_xyz, torch.Tensor):
         channels_np = channels_xyz.detach().cpu().numpy()
@@ -322,18 +440,24 @@ def batch_apply_transforms_channels(
             return []
         return np.empty((0, *fixed.shape), dtype=np.float32)
 
-    if transformlist is None:
-        tx_list: List[str] = []
-    elif isinstance(transformlist, (str, os.PathLike)):
-        tx_list = [os.fspath(transformlist)]
-    else:
-        tx_list = [os.fspath(t) for t in transformlist]
-
-    for tx_path in tx_list:
-        if not os.path.exists(tx_path):
-            raise FileNotFoundError(f"Transform {tx_path} does not exist")
+    tx_list = _normalize_transform_list(transformlist)
+    for tx_item in tx_list:
+        if isinstance(tx_item, str) and not os.path.exists(tx_item):
+            raise FileNotFoundError(f"Transform {tx_item} does not exist")
 
     inv_list = _resolve_whichtoinvert(tx_list, whichtoinvert)
+
+    if not sample_mode:
+        return _fallback_ants_apply_transforms(
+            fixed=fixed,
+            moving_ref=moving_ref,
+            channels_np=channels_np,
+            tx_list=tx_list,
+            inv_list=inv_list,
+            defaultvalue=defaultvalue,
+            return_ants_images=return_ants_images,
+            interpolator=interpolator,
+        )
 
     if device is None:
         resolved_device = get_default_device()
@@ -355,6 +479,7 @@ def batch_apply_transforms_channels(
                 inv_list=inv_list,
                 defaultvalue=defaultvalue,
                 return_ants_images=return_ants_images,
+                interpolator=interpolator,
             )
 
         torch_shape_f = tuple(int(s) for s in reversed(fixed.shape))
@@ -426,7 +551,7 @@ def batch_apply_transforms_channels(
         cidx_m = torch.matmul(pts, m_lps_to_cidx_t) + m_offset_t
         del pts
 
-        if zero_padded_boundary and float(defaultvalue) == 0.0:
+        if zero_padded_boundary and float(defaultvalue) == 0.0 and sample_mode == "bilinear":
             outside_m_cf = None
             grid_m = (2.0 * cidx_m / denom_m_t - 1.0).unsqueeze(0).contiguous()
             pad_mode = "zeros"
@@ -453,7 +578,7 @@ def batch_apply_transforms_channels(
             warped_t = _sample_spatial(
                 sub_t,
                 grid_m,
-                mode="bilinear",
+                mode=sample_mode,
                 padding_mode=pad_mode,
                 align_corners=True,
             )
@@ -474,6 +599,74 @@ def batch_apply_transforms_channels(
             for c in range(num_channels)
         ]
     return out_xyz
+
+
+def apply_transforms_single(
+    fixed: "ants.ANTsImage",
+    moving: "ants.ANTsImage",
+    transformlist,
+    whichtoinvert=None,
+    interpolator: str = "linear",
+    defaultvalue: float = 0.0,
+    device=None,
+) -> "ants.ANTsImage":
+    """Single-image counterpart to ``batch_apply_transforms_channels`` supporting in-memory warps.
+
+    Supports ``'linear'``, ``'nearestNeighbor'``, and ``'genericLabel'`` directly in memory
+    without writing displacement fields to disk, falling back to ``ants.apply_transforms``
+    for exotic interpolators (e.g. ``'bSpline'``) or ``.h5`` transform containers.
+    """
+    mov_arr = moving.numpy().astype(np.float32, copy=False)
+    interp_lower = str(interpolator).lower()
+
+    if interp_lower == "genericlabel":
+        uniq = np.unique(mov_arr)
+        if uniq.size <= 1:
+            fill_val = float(uniq[0]) if uniq.size == 1 else float(defaultvalue)
+            if fill_val == float(defaultvalue):
+                return ants.from_numpy(
+                    np.full(fixed.shape, fill_val, dtype=np.float32),
+                    origin=fixed.origin,
+                    spacing=fixed.spacing,
+                    direction=fixed.direction,
+                )
+        indicators = np.stack([(mov_arr == u).astype(np.float32) for u in uniq], axis=0)
+        warped_oh = batch_apply_transforms_channels(
+            fixed=fixed,
+            moving_ref=moving,
+            channels_xyz=indicators,
+            transformlist=transformlist,
+            whichtoinvert=whichtoinvert,
+            device=device,
+            interpolator="linear",
+            defaultvalue=0.0,
+            return_ants_images=False,
+        )
+        outside = np.sum(warped_oh, axis=0) < 0.5
+        best_idx = np.argmax(warped_oh, axis=0)
+        out_arr = relabel_segmentation_lut(best_idx, uniq, dtype=np.float32)
+        if np.any(outside):
+            out_arr = out_arr.copy()
+            out_arr[outside] = float(defaultvalue)
+        return ants.from_numpy(
+            out_arr,
+            origin=fixed.origin,
+            spacing=fixed.spacing,
+            direction=fixed.direction,
+        )
+
+    res = batch_apply_transforms_channels(
+        fixed=fixed,
+        moving_ref=moving,
+        channels_xyz=mov_arr[None, ...],
+        transformlist=transformlist,
+        whichtoinvert=whichtoinvert,
+        device=device,
+        interpolator=interpolator,
+        defaultvalue=defaultvalue,
+        return_ants_images=True,
+    )
+    return res[0]
 
 
 def relabel_segmentation_lut(
