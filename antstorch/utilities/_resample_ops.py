@@ -32,6 +32,8 @@ def _resolve_whichtoinvert(
     whichtoinvert: Optional[Union[bool, Sequence[Optional[bool]]]],
 ) -> List[bool]:
     """Replicate ``ants.apply_transforms``'s ``whichtoinvert`` resolution rules."""
+    if len(tx_list) == 0:
+        return []
     if whichtoinvert is None or (
         isinstance(whichtoinvert, (tuple, list))
         and sum(w is not None for w in whichtoinvert) == 0

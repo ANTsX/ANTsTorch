@@ -550,12 +550,13 @@ def deep_flash(t1,
     del pred_left, pred_right, main_l, main_r
 
     if do_preprocessing:
+        inv_tx = list(template_transforms['invtransforms'])
         warped_all = batch_apply_transforms_channels(
             fixed=t1,
             moving_ref=t1_preprocessed,
             channels_xyz=tpl_channels,
-            transformlist=template_transforms['invtransforms'],
-            whichtoinvert=[True],
+            transformlist=inv_tx,
+            whichtoinvert=[str(tx).lower().endswith((".mat", ".txt")) for tx in inv_tx],
             device=device,
         )
     else:

@@ -374,12 +374,13 @@ def desikan_killiany_tourville_labeling(t1,
     del main_np, aux_np
 
     if do_preprocessing:
+        inv_tx = list(t1_preprocessing['template_transforms']['invtransforms'])
         warped_channels = batch_apply_transforms_channels(
             fixed=t1,
             moving_ref=t1_preprocessed,
             channels_xyz=crop_channels,
-            transformlist=t1_preprocessing['template_transforms']['invtransforms'],
-            whichtoinvert=[True],
+            transformlist=inv_tx,
+            whichtoinvert=[str(tx).lower().endswith((".mat", ".txt")) for tx in inv_tx],
             device=device,
             zero_padded_boundary=True,
         )
