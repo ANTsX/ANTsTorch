@@ -307,3 +307,80 @@ def test_utility_cache_lru_and_clear():
     _ = get_cached_model(("test_m", "cpu"), build_m)
     assert calls["m"] == 2
 
+
+def test_kelly_kapowski_tight_gm_wm_crop_excludes_non_cortical_labels():
+    """Tight (2, 3) cropping ignores neck brainstem/CSF/cerebellum while matching uncropped."""
+    ants = pytest.importorskip("ants")
+    from antstorch.direct.bridge import _foreground_bbox_slices
+
+    full_shape = (52, 56, 68)
+    seg_arr = np.zeros(full_shape, dtype=np.float32)
+    gray_arr = np.zeros(full_shape, dtype=np.float32)
+    white_arr = np.zeros(full_shape, dtype=np.float32)
+
+    # Cortical sphere (labels 2=GM, 3=WM) centered in superior cerebrum
+    seg_core, gray_core, white_core = _synthetic_tensors(size=14)
+    sl_cortex = (slice(19, 33), slice(21, 35), slice(34, 48))
+    seg_arr[sl_cortex] = seg_core.numpy()[0, 0].transpose(2, 1, 0)
+    gray_arr[sl_cortex] = gray_core.numpy()[0, 0].transpose(2, 1, 0)
+    white_arr[sl_cortex] = white_core.numpy()[0, 0].transpose(2, 1, 0)
+
+    # Add non-cortical Atropos labels extending far into neck/inferior FOV:
+    # CSF=1 outer rim, deep GM=4, brainstem=5 down to z=2, cerebellum=6
+    seg_arr[4:48, 4:52, 2:18] = 5.0   # brainstem extending into neck
+    seg_arr[10:42, 8:28, 12:26] = 6.0  # cerebellum
+    seg_arr[2:50, 2:54, 58:66] = 1.0   # superior CSF
+
+    spacing = (1.0, 1.0, 1.0)
+    origin = (-26.0, -28.0, -34.0)
+    bbox = _foreground_bbox_slices(
+        seg_arr,
+        spacing=spacing,
+        smoothing_sigma=1.0,
+        velocity_smoothing_variance=1.5,
+        thickness_prior=10.0,
+        active_labels=(2, 3),
+    )
+    assert bbox is not None and len(bbox) == 3
+    # Verify inferior neck (z < 18) is excluded by tight (2, 3) cropping
+    assert bbox[2].start >= 18
+
+    seg_img = ants.from_numpy(seg_arr, spacing=spacing, origin=origin)
+    gray_img = ants.from_numpy(gray_arr, spacing=spacing, origin=origin)
+    white_img = ants.from_numpy(white_arr, spacing=spacing, origin=origin)
+
+    cropped = kelly_kapowski(
+        seg_img,
+        gray_img,
+        white_img,
+        iterations=5,
+        integration_points=4,
+        thickness_prior=10.0,
+        crop_foreground=True,
+        device="cpu",
+    )
+    uncropped = kelly_kapowski(
+        seg_img,
+        gray_img,
+        white_img,
+        iterations=5,
+        integration_points=4,
+        thickness_prior=10.0,
+        crop_foreground=False,
+        device="cpu",
+    )
+
+    c_np = cropped.numpy().ravel()
+    u_np = uncropped.numpy().ravel()
+    corr = float(np.corrcoef(c_np, u_np)[0, 1])
+    mae = float(np.mean(np.abs(c_np - u_np)))
+    assert corr > 0.99999, f"Expected r > 0.99999, got {corr}"
+    assert mae < 1e-4, f"Expected MAE < 1e-4, got {mae}"
+
+    # Fallback when active_labels has no voxels
+    only_other = np.zeros((44, 44, 44), dtype=np.float32)
+    only_other[20:24, 20:24, 20:24] = 9.0
+    fb_bbox = _foreground_bbox_slices(only_other, spacing, 1.0, 1.5, active_labels=(2, 3))
+    assert fb_bbox is not None and len(fb_bbox) == 3
+
+

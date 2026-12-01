@@ -102,6 +102,7 @@ def cit168_labeling(t1,
     from ..architectures import create_unet_model_3d
     from ..utilities.device_manager import get_default_device
     from ._cache import get_cached_data, get_cached_model
+    from ._resample_ops import batch_apply_transforms_channels
 
     if device is None:
         device = get_default_device()
@@ -187,8 +188,9 @@ def cit168_labeling(t1,
             if isinstance(out1, (list, tuple)): out1 = out1[0]
             return out1, out0
 
-    cit168_segmentation_image = t1 * 0
-    
+    group_specs = []
+    cropped_channels_list = []
+
     for sn in [True, False]:
         if verbose:
             print("    CIT168: Creating model and loading weights. (sn=" + str(sn) + ")")
@@ -241,7 +243,7 @@ def cit168_labeling(t1,
         unet_model = get_cached_model(("cit168_net", bool(sn), str(device)), _build_cit168_net)
 
         ################################
-        # Do prediction and normalize
+        # Do prediction
         ################################
 
         priors = ants.segmentation_to_one_hot(template_priors_cropped.numpy().astype('int'), 
@@ -257,40 +259,68 @@ def cit168_labeling(t1,
             print("    CIT168: Model prediction.")
        
         with torch.no_grad():
-            # ---> RETRAIT DU .permute QUI DÉTRUISAIT LES DIMENSIONS <---
             x = torch.from_numpy(batchX).float().to(device)  # [1,C,D,H,W]
             out1, out0 = unet_model(x)
             pred1 = out1.cpu().numpy()
             pred0 = out0.cpu().numpy()
 
-        probability_images = []
-        for i in range(1, len(group_labels)):
-            probability_array = pred1[0, i, :, :, :]
-            probability_image = ants.from_numpy_like(probability_array, t1_cropped)
-            probability_image = ants.apply_transforms(fixed=t1, moving=probability_image,
-                 transformlist=reg['invtransforms'][0], whichtoinvert=[True], 
-                 interpolator="linear", singleprecision=True, verbose=verbose)
-            probability_images.append(probability_image)
-   
-        predicted_mask = ants.from_numpy_like(pred0[0, 0, :, :, :], t1_cropped) 
-        predicted_mask = ants.apply_transforms(fixed=t1, moving=predicted_mask,
-                 transformlist=reg['invtransforms'][0], whichtoinvert=[True], 
-                 interpolator="linear", singleprecision=True, verbose=verbose)
-        predicted_mask = ants.threshold_image(predicted_mask, 0.5, 1, 1, 0)
+        group_specs.append(group_labels)
+        cropped_channels_list.append(pred1[0, 1 : len(group_labels)])
+        cropped_channels_list.append(pred0[0, 0:1])
 
-        image_matrix = ants.image_list_to_matrix(probability_images, predicted_mask)
-        segmentation_matrix = np.argmax(image_matrix, axis=0) + 1
-        segmentation_image = ants.matrix_to_images(
-            np.expand_dims(segmentation_matrix, axis=0), predicted_mask)[0]
-        
-        relabeled_segmentation_image = segmentation_image * 0
+    # Warp all 18 channels (2 groups x [8 probabilities + 1 foreground mask]) in a single batched pass
+    all_cropped_channels = np.concatenate(cropped_channels_list, axis=0)
+    del cropped_channels_list
+    warped_all = batch_apply_transforms_channels(
+        fixed=t1,
+        moving_ref=t1_cropped,
+        channels_xyz=all_cropped_channels,
+        transformlist=reg['invtransforms'][0],
+        whichtoinvert=[True],
+        device=device,
+    )
+    del all_cropped_channels
+
+    cit_arr = np.zeros(t1.shape, dtype=np.float32)
+    ch_offset = 0
+    for group_labels in group_specs:
+        n_fg = len(group_labels) - 1
+        grp_probs = warped_all[ch_offset : ch_offset + n_fg]
+        grp_mask_prob = warped_all[ch_offset + n_fg]
+        ch_offset += n_fg + 1
+
+        mask_bool = (grp_mask_prob >= 0.5) & (grp_mask_prob <= 1.0)
+        nz = np.nonzero(mask_bool)
+        if nz[0].size == 0:
+            continue
+
+        bbox = tuple(
+            slice(max(0, int(c.min()) - 1), min(int(t1.shape[d]), int(c.max()) + 2))
+            for d, c in enumerate(nz)
+        )
+        sub_mask = mask_bool[bbox]
+        sub_seg = np.zeros(sub_mask.shape, dtype=np.int32)
+        sub_seg[sub_mask] = np.argmax(grp_probs[(slice(None), *bbox)][:, sub_mask], axis=0) + 1
+
+        sub_out = cit_arr[bbox]
         for i in range(1, len(group_labels)):
-            single_label_image = ants.threshold_image(segmentation_image, i, i, 1, 0)
+            lab_mask = sub_seg == i
+            if not np.any(lab_mask):
+                continue
             if group_labels[i] < 33:
-                single_label_image = ants.iMath_get_largest_component(single_label_image, 1)
-            relabeled_segmentation_image += single_label_image * group_labels[i]
+                comp_img = ants.iMath_get_largest_component(
+                    ants.from_numpy(lab_mask.astype(np.float32)), 1
+                )
+                lab_mask = comp_img.numpy() > 0
+            sub_out[lab_mask] += float(group_labels[i])
 
-        cit168_segmentation_image += relabeled_segmentation_image
+    del warped_all
+    cit168_segmentation_image = ants.from_numpy(
+        cit_arr,
+        origin=t1.origin,
+        spacing=t1.spacing,
+        direction=t1.direction,
+    )
 
     if include_template_priors:
         # Fill the 18 Pauli CIT168 nuclei not modeled by the two 9-class UNets

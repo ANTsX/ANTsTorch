@@ -213,3 +213,77 @@ def test_denoise_image_4d_tensor_and_numpy():
     res_t0 = denoise_image(t_t0, p=1, r=1, noise_model="Gaussian", time_axis=0, device="cpu")
     assert res_t0.shape == (3, 16, 16, 16)
     assert torch.allclose(res_t0[0], res_t[..., 0], atol=1e-5)
+
+
+@pytest.mark.parametrize("noise_model", ["Gaussian", "Rician"])
+@pytest.mark.parametrize("mask_kind", ["none", "static_3d", "dynamic_4d"])
+@pytest.mark.parametrize("shrink_factor", [1, 2])
+def test_denoise_image_4d_batched_parity_with_single_volume_3d(
+    noise_model, mask_kind, shrink_factor
+):
+    """Batched 4-D SANLM across >16 timepoints matches per-volume 3-D SANLM within 1e-5."""
+    rng = np.random.RandomState(314)
+    # T=18 spans multiple 16-volume chunks (16 + 2) with varied per-volume dynamic ranges
+    scales = rng.uniform(0.5, 3.0, size=(1, 1, 1, 18)).astype(np.float32)
+    arr4d = (rng.uniform(8.0, 60.0, size=(12, 14, 16, 18)).astype(np.float32)) * scales
+    img4d = ants.from_numpy(
+        arr4d,
+        origin=(-10.0, 12.0, -5.0, 0.0),
+        spacing=(1.2, 1.0, 1.5, 2.0),
+    )
+
+    if mask_kind == "none":
+        mask_in = None
+    elif mask_kind == "static_3d":
+        m3 = (rng.rand(12, 14, 16) > 0.25).astype(np.uint8)
+        mask_in = ants.from_numpy(m3, origin=(-10.0, 12.0, -5.0), spacing=(1.2, 1.0, 1.5))
+    else:
+        m4 = (rng.rand(12, 14, 16, 18) > 0.25).astype(np.uint8)
+        mask_in = ants.from_numpy(
+            m4, origin=(-10.0, 12.0, -5.0, 0.0), spacing=(1.2, 1.0, 1.5, 2.0)
+        )
+
+    batched_4d = denoise_image(
+        img4d,
+        mask=mask_in,
+        shrink_factor=shrink_factor,
+        p=1,
+        r=1,
+        noise_model=noise_model,
+        device="cpu",
+    ).numpy()
+
+    # Compare every timepoint against independent 3-D single-volume denoise_image
+    for t in (0, 7, 15, 16, 17):
+        vol_t = ants.slice_image(img4d, axis=3, idx=t)
+        if mask_kind == "none":
+            mask_t = None
+        elif mask_kind == "static_3d":
+            mask_t = mask_in
+        else:
+            mask_t = ants.slice_image(mask_in, axis=3, idx=t)
+        single_3d = denoise_image(
+            vol_t,
+            mask=mask_t,
+            shrink_factor=shrink_factor,
+            p=1,
+            r=1,
+            noise_model=noise_model,
+            device="cpu",
+        ).numpy()
+        max_abs_diff = float(np.max(np.abs(batched_4d[..., t] - single_3d)))
+        assert max_abs_diff < 1e-5, (
+            f"noise_model={noise_model}, mask={mask_kind}, shrink={shrink_factor}, t={t}: "
+            f"max_abs_diff={max_abs_diff}"
+        )
+
+
+def test_replicate_pad_spatial_matches_f_pad_5d():
+    from antstorch.utilities.denoise_image import _replicate_pad_spatial
+    import torch.nn.functional as F
+
+    x = torch.randn(4, 1, 7, 9, 11, dtype=torch.float32)
+    actual = _replicate_pad_spatial(x, (2, 1, 3))
+    expected = F.pad(x, (3, 3, 1, 1, 2, 2), mode="replicate")
+    assert torch.equal(actual, expected)
+

@@ -109,6 +109,7 @@ def harvard_oxford_atlas_labeling(t1,
     )
     from ..utilities.device_manager import get_default_device
     from ._cache import get_cached_data, get_cached_model
+    from ._resample_ops import batch_apply_transforms_channels, relabel_segmentation_lut
 
     if device is None:
         device = get_default_device()
@@ -209,95 +210,84 @@ def harvard_oxford_atlas_labeling(t1,
         if isinstance(out, (list, tuple)):
             main_np = out[0].detach().cpu().numpy()  # [N,C,D,H,W]
             aux_np  = out[1].detach().cpu().numpy()  # [N,1,D,H,W]
-            predicted_data = [
-                np.transpose(main_np, (0, 2, 3, 4, 1)),  # -> [N,D,H,W,C]
-                np.transpose(aux_np,  (0, 2, 3, 4, 1)),  # -> [N,D,H,W,1]
-            ]
         else:
             main_np = out.detach().cpu().numpy()
-            predicted_data = [np.transpose(main_np, (0, 2, 3, 4, 1))]
+            aux_np = None
 
     labels = sorted((*hoa_lateral_labels, *hoa_lateral_left_labels))
-    probability_images = [None] * len(labels)
+    n_base = len(labels)
 
-    hoa_labels = list()
-    hoa_labels.append(hoa_lateral_labels)
-    hoa_labels.append(hoa_lateral_left_labels)
-
-    for b in range(2):
-        for i in range(len(hoa_labels)):
-            for j in range(len(hoa_labels[i])):
-                label = hoa_labels[i][j]
-                label_index = labels.index(label)
-                probability_array = np.squeeze(predicted_data[0][b, :, :, :, label_index])
-                if label == 0:
-                    probability_array += np.squeeze(np.sum(predicted_data[0][b, :, :, :, 20:], axis=3))
-                if b == 1:
-                    probability_array = np.flip(probability_array, axis=0)
-                probability_image = ants.from_numpy_like(probability_array, t1_preprocessed)
-                if do_preprocessing:
-                    probability_image = ants.pad_or_crop_image_to_size(probability_image, template.shape)
-                    probability_image = ants.apply_transforms(fixed=t1,
-                        moving=probability_image,
-                        transformlist=t1_preprocessing['template_transforms']['invtransforms'],
-                        whichtoinvert=[True], interpolator="linear", singleprecision=True, verbose=verbose)
-                if b == 0:
-                    probability_images[label_index] = probability_image
-                else:
-                    probability_images[label_index] = 0.5 * (probability_images[label_index] + probability_image)
-
+    # Combine extra channels (20:) into background channel 0, then average unflipped + flipped before warping
+    crop_channels = np.empty((n_base + 1, *cropped_template_size), dtype=np.float32)
+    bg0 = main_np[0, 0] + np.sum(main_np[0, 20:], axis=0)
+    bg1 = main_np[1, 0] + np.sum(main_np[1, 20:], axis=0)
+    crop_channels[0] = 0.5 * (bg0 + np.flip(bg1, axis=0))
+    crop_channels[1:n_base] = 0.5 * (
+        main_np[0, 1:n_base] + np.flip(main_np[1, 1:n_base], axis=1)
+    )
     if verbose:
         print("Constructing foreground probability image.")
+    crop_channels[n_base] = 0.5 * (aux_np[0, 0] + np.flip(aux_np[1, 0], axis=0))
+    del main_np, aux_np
 
-    foreground_probability_array = np.squeeze(0.5 * (predicted_data[1][0,:,:,:,:] +
-                                                  np.flip(predicted_data[1][1,:,:,:,:], axis=0)))
-    foreground_probability_image = ants.from_numpy_like(foreground_probability_array, t1_preprocessed)
     if do_preprocessing:
-        foreground_probability_image = ants.pad_or_crop_image_to_size(foreground_probability_image, template.shape)
-        foreground_probability_image = ants.apply_transforms(fixed=t1,
-            moving=foreground_probability_image,
+        warped_channels = batch_apply_transforms_channels(
+            fixed=t1,
+            moving_ref=t1_preprocessed,
+            channels_xyz=crop_channels,
             transformlist=t1_preprocessing['template_transforms']['invtransforms'],
-            whichtoinvert=[True], interpolator="linear", singleprecision=True, verbose=verbose)
+            whichtoinvert=[True],
+            device=device,
+            zero_padded_boundary=True,
+        )
+    else:
+        warped_channels = crop_channels
+    del crop_channels
 
-    for i in range(len(hoa_labels)):
-        for j in range(len(hoa_labels[i])):
-            label = hoa_labels[i][j]
-            label_index = labels.index(label)
-            if label == 0:
-                probability_images[label_index] *= (foreground_probability_image * -1 + 1)
-            else:
-                probability_images[label_index] *= foreground_probability_image
-
-    labels = sorted((*hoa_lateral_labels, *hoa_lateral_left_labels))
+    prob_base = warped_channels[:n_base]
+    fg_prob = warped_channels[n_base]
+    prob_base[0] *= 1.0 - fg_prob
+    prob_base[1:] *= fg_prob
 
     if hemi_mask is not None:
         bext = hemi_mask
     else:
         bext = brain_extraction(t1, modality="t1hemi", device=device, verbose=verbose)
 
-    probability_all_images = list()
-    for i in range(len(labels)):
-        probability_image = ants.image_clone(probability_images[i])
-        if labels[i] in hoa_lateral_left_labels:
-            probability_left_image = probability_image * bext['probability_images'][1]
-            probability_right_image = probability_image * bext['probability_images'][2]
-            probability_all_images.append(probability_left_image)
-            probability_all_images.append(probability_right_image)
-        else:
-            probability_all_images.append(probability_image)
-
-    image_matrix = ants.image_list_to_matrix(probability_all_images, t1 * 0 + 1)
-    segmentation_matrix = np.argmax(image_matrix, axis=0)
-    segmentation_image = ants.matrix_to_images(
-        np.expand_dims(segmentation_matrix, axis=0), t1 * 0 + 1)[0]
+    hemi_left = bext['probability_images'][1].numpy().astype(np.float32, copy=False)
+    hemi_right = bext['probability_images'][2].numpy().astype(np.float32, copy=False)
+    left_set = set(hoa_lateral_left_labels)
 
     hoa_all_labels = sorted((*hoa_lateral_labels, *hoa_lateral_left_labels, *hoa_lateral_right_labels))
+    all_probs_np = np.empty((len(hoa_all_labels), *t1.shape), dtype=np.float32)
+    out_idx = 0
+    for i, lab in enumerate(labels):
+        if lab in left_set:
+            all_probs_np[out_idx] = prob_base[i] * hemi_left
+            all_probs_np[out_idx + 1] = prob_base[i] * hemi_right
+            out_idx += 2
+        else:
+            all_probs_np[out_idx] = prob_base[i]
+            out_idx += 1
+    del warped_channels, prob_base, fg_prob
 
-    hoa_label_image = segmentation_image * 0
-    for i in range(len(hoa_all_labels)):
-        label = hoa_all_labels[i]
-        label_index = hoa_all_labels.index(label)
-        hoa_label_image[segmentation_image==label_index] = label
+    seg_idx = np.argmax(all_probs_np, axis=0)
+    hoa_seg_arr = relabel_segmentation_lut(seg_idx, hoa_all_labels, dtype=np.float32)
+    hoa_label_image = ants.from_numpy(
+        hoa_seg_arr,
+        origin=t1.origin,
+        spacing=t1.spacing,
+        direction=t1.direction,
+    )
+    probability_all_images = [
+        ants.from_numpy(
+            np.ascontiguousarray(all_probs_np[c]),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+        for c in range(all_probs_np.shape[0])
+    ]
 
     return_dict = {'segmentation_image' : hoa_label_image,
                    'probability_images' : probability_all_images,

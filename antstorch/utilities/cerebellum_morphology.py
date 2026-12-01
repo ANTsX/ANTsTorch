@@ -101,6 +101,7 @@ def cerebellum_morphology(t1,
     from ..utilities.brain_extraction import brain_extraction
     from ..utilities.device_manager import get_default_device
     from ._cache import get_cached_data, get_cached_model
+    from ._resample_ops import batch_apply_transforms_channels, relabel_segmentation_lut
 
     if device is None:
         device = get_default_device()
@@ -144,7 +145,21 @@ def cerebellum_morphology(t1,
                 ants.pad_or_crop_image_to_size(pr_img, image_size).numpy().astype(np.float32)
             )
         cropped_tpl_np = ants.pad_or_crop_image_to_size(t1_cer_tpl, image_size).numpy().astype(np.float32)
-        return t1_tpl, t1_tpl_brain, t1_cer_tpl, cer_xfrm, cropped_tpl_np, cropped_pr_np
+
+        idx_probe = ants.from_numpy(
+            np.arange(int(np.prod(image_size)), dtype=np.float32).reshape(image_size) + 1.0
+        )
+        idx_padded = ants.pad_or_crop_image_to_size(idx_probe, t1_cer_tpl.shape)
+        idx_padded = ants.pad_image(idx_padded, shape=np.array(idx_padded.shape) + 1)
+        lower_idx = np.array((1, 1, 0))
+        upper_idx = np.array(t1_cer_tpl.shape) + lower_idx
+        idx_decropped = ants.crop_indices(idx_padded, lower_idx, upper_idx).numpy()
+        nz_dec = np.nonzero(idx_decropped > 0)
+        dst_slices = tuple(slice(int(c.min()), int(c.max()) + 1) for c in nz_dec)
+        src_coords = np.unravel_index(idx_decropped[dst_slices].astype(np.int64) - 1, image_size)
+        src_slices = tuple(slice(int(c.min()), int(c.max()) + 1) for c in src_coords)
+
+        return t1_tpl, t1_tpl_brain, t1_cer_tpl, cer_xfrm, cropped_tpl_np, cropped_pr_np, dst_slices, src_slices
 
     (
         _t1_tpl_c,
@@ -153,7 +168,9 @@ def cerebellum_morphology(t1,
         cerebellum_x_template_xfrm,
         cropped_cerebellum_template_np,
         cropped_priors_np,
-    ) = get_cached_data(("cerebellum_morphology_maget_static", image_size), _build_maget_static_assets)
+        decrop_dst_slices,
+        decrop_src_slices,
+    ) = get_cached_data(("cerebellum_morphology_maget_static_v2", image_size), _build_maget_static_assets)
     t1_template = _t1_tpl_c.clone()
     t1_template_brain = _t1_tpl_brain_c.clone()
     t1_cerebellum_template = _t1_cer_tpl_c.clone()
@@ -219,17 +236,37 @@ def cerebellum_morphology(t1,
             invtransforms=registration['invtransforms']
         )
 
-    t1_preprocessed_in_cerebellum_space = ants.apply_transforms(
-        t1_cerebellum_template, t1_preprocessed,
+    if cerebellum_mask is not None:
+        fwd_channels = np.stack(
+            [
+                t1_preprocessed.numpy().astype(np.float32, copy=False),
+                cerebellum_mask.numpy().astype(np.float32, copy=False),
+            ],
+            axis=0,
+        )
+    else:
+        fwd_channels = t1_preprocessed.numpy().astype(np.float32, copy=False)[None, ...]
+
+    warped_fwd = batch_apply_transforms_channels(
+        fixed=t1_cerebellum_template,
+        moving_ref=t1_preprocessed,
+        channels_xyz=fwd_channels,
         transformlist=registration['fwdtransforms'],
-        singleprecision=True
+        device=device,
+    )
+    t1_preprocessed_in_cerebellum_space = ants.from_numpy(
+        warped_fwd[0],
+        origin=t1_cerebellum_template.origin,
+        spacing=t1_cerebellum_template.spacing,
+        direction=t1_cerebellum_template.direction,
     )
     t1_preprocessed_mask_in_cerebellum_space = None
     if cerebellum_mask is not None:
-        t1_preprocessed_mask_in_cerebellum_space = ants.apply_transforms(
-            t1_cerebellum_template, cerebellum_mask,
-            transformlist=registration['fwdtransforms'],
-            singleprecision=True
+        t1_preprocessed_mask_in_cerebellum_space = ants.from_numpy(
+            warped_fwd[1],
+            origin=t1_cerebellum_template.origin,
+            spacing=t1_cerebellum_template.spacing,
+            direction=t1_cerebellum_template.direction,
         )
 
     ################################
@@ -240,9 +277,15 @@ def cerebellum_morphology(t1,
     image_size     = (240, 144, 144)
 
     cerebellum_probability_image = None
-    tissue_probability_images = []
-    region_probability_images = []
+    decropped_m0 = None
+    decropped_m1 = None
+    decropped_m2 = None
     which_priors = None
+
+    def _decrop_channels_to_cerebellum_space(channels_arr: np.ndarray) -> np.ndarray:
+        out = np.zeros((channels_arr.shape[0], *t1_cerebellum_template.shape), dtype=np.float32)
+        out[(slice(None), *decrop_dst_slices)] = channels_arr[(slice(None), *decrop_src_slices)]
+        return out
 
     start_m = 0
     if cerebellum_mask is not None:
@@ -332,129 +375,119 @@ def cerebellum_morphology(t1,
             x = torch.from_numpy(batchX).float().to(device)         # (N,C,D,H,W)
             y = unet_model(x)                                # logits (N,C_out,D,H,W)
             prob = y.detach().cpu().numpy()                  # (N,C_out,D,H,W)
-            predicted_data = np.moveaxis(prob, 1, -1)        # (N,D,H,W,C_out) for parity
-
-        def decrop_to_cerebellum_template_space(target_image, reference_image):
-            target_image_padded = ants.pad_or_crop_image_to_size(target_image, reference_image.shape)
-            one_padding_shape = np.array(target_image_padded.shape) + 1
-            target_image_padded = ants.pad_image(target_image_padded, shape=one_padding_shape)
-            lower_indices = np.array((1, 1, 0))
-            upper_indices = np.array(reference_image.shape) + np.array((1, 1, 0))
-            target_image_decropped = ants.crop_indices(target_image_padded, lower_indices, upper_indices)
-            target_image_decropped = ants.copy_image_info(reference_image, target_image_decropped)
-            return target_image_decropped
 
         if m == 0:
             # Foreground channel is index 1 in labels (0,1)
-            probability_image = ants.from_numpy(0.5 * (np.squeeze(predicted_data[0,:,:,:,1]) +
-                                                np.flip(np.squeeze(predicted_data[1,:,:,:,1]), axis=0)))
-            probability_image = decrop_to_cerebellum_template_space(probability_image, t1_cerebellum_template)
-            t1_preprocessed_mask_in_cerebellum_space = ants.threshold_image(probability_image, 0.5, 1, 1, 0)
-            probability_image = ants.apply_transforms(
-                fixed=t1, moving=probability_image,
-                transformlist=template_transforms['invtransforms'],
-                whichtoinvert=whichtoinvert, interpolator="linear",
-                singleprecision=True, verbose=verbose
+            fg_crop = 0.5 * (prob[0, 1] + np.flip(prob[1, 1], axis=0))
+            decropped_m0 = _decrop_channels_to_cerebellum_space(fg_crop[None, ...])
+            mask_cer_arr = ((decropped_m0[0] >= 0.5) & (decropped_m0[0] <= 1.0)).astype(np.float32)
+            t1_preprocessed_mask_in_cerebellum_space = ants.from_numpy(
+                mask_cer_arr,
+                origin=t1_cerebellum_template.origin,
+                spacing=t1_cerebellum_template.spacing,
+                direction=t1_cerebellum_template.direction,
             )
-            cerebellum_probability_image = probability_image
-
         elif m == 1:
-            # Tissue labels
-            for i in range(len(tissue_labels)):
-                probability_image = ants.from_numpy(
-                    0.5 * (
-                        np.squeeze(predicted_data[0, :, :, :, i]) +
-                        np.flip(np.squeeze(predicted_data[1, :, :, :, i]), axis=0)
-                    )
-                )
-                probability_image = decrop_to_cerebellum_template_space(probability_image, t1_cerebellum_template)
-                probability_image = ants.apply_transforms(
-                    fixed=t1, moving=probability_image,
-                    transformlist=template_transforms['invtransforms'],
-                    whichtoinvert=whichtoinvert, interpolator="linear",
-                    singleprecision=True, verbose=verbose
-                )
-                tissue_probability_images.append(probability_image)
-
-            for i, label in enumerate(tissue_labels):
-                if label == 0:
-                    tissue_probability_images[i] = tissue_probability_images[i] * (cerebellum_probability_image * -1 + 1)
-                else:
-                    tissue_probability_images[i] = tissue_probability_images[i] * cerebellum_probability_image
-
+            avg_tissue = 0.5 * (prob[0] + np.flip(prob[1], axis=1))
+            decropped_m1 = _decrop_channels_to_cerebellum_space(avg_tissue)
         else:
-            # Region labels: swap left/right blocks for the flipped view
-            for i in range(1, 13):
-                tmp = np.copy(predicted_data[1, :, :, :, i])
-                predicted_data[1, :, :, :, i] = predicted_data[1, :, :, :, i + 12]
-                predicted_data[1, :, :, :, i + 12] = tmp
-
-            for i in range(len(region_labels)):
-                probability_image = ants.from_numpy(
-                    0.5 * (
-                        np.squeeze(predicted_data[0, :, :, :, i]) +
-                        np.flip(np.squeeze(predicted_data[1, :, :, :, i]), axis=0)
-                    )
-                )
-                probability_image = decrop_to_cerebellum_template_space(probability_image, t1_cerebellum_template)
-                probability_image = ants.apply_transforms(
-                    fixed=t1, moving=probability_image,
-                    transformlist=template_transforms['invtransforms'],
-                    whichtoinvert=whichtoinvert, interpolator="linear",
-                    singleprecision=True, verbose=verbose
-                )
-                region_probability_images.append(probability_image)
-
-            for i, label in enumerate(region_labels):
-                if label == 0:
-                    region_probability_images[i] = region_probability_images[i] * (cerebellum_probability_image * -1 + 1)
-                else:
-                    region_probability_images[i] = region_probability_images[i] * cerebellum_probability_image
-
+            # Region labels: swap left/right blocks (1..12 <-> 13..24) for the flipped view
+            prob_flip = prob[1].copy()
+            prob_flip[1:13], prob_flip[13:25] = prob[1, 13:25].copy(), prob[1, 1:13].copy()
+            avg_region = 0.5 * (prob[0] + np.flip(prob_flip, axis=1))
+            decropped_m2 = _decrop_channels_to_cerebellum_space(avg_region)
 
     ################################
-    # Convert probabilities to segmentations
+    # Single-pass batched warp back to native T1 space + vectorized LUT relabeling
     ################################
+    stack_parts = []
+    if decropped_m0 is not None:
+        stack_parts.append(decropped_m0)
+    stack_parts.append(decropped_m1)
+    stack_parts.append(decropped_m2)
+    all_cer_channels = np.concatenate(stack_parts, axis=0)
 
-    # Region labels
-    probability_images = region_probability_images
-    labels = region_labels
+    warped_native = batch_apply_transforms_channels(
+        fixed=t1,
+        moving_ref=t1_cerebellum_template,
+        channels_xyz=all_cer_channels,
+        transformlist=template_transforms['invtransforms'],
+        whichtoinvert=whichtoinvert,
+        device=device,
+    )
+    del all_cer_channels, decropped_m0, decropped_m1, decropped_m2
 
-    image_matrix = ants.image_list_to_matrix(probability_images[1:(len(probability_images))], t1 * 0 + 1)
-    background_foreground_matrix = np.stack([
-        ants.image_list_to_matrix([probability_images[0]], t1 * 0 + 1),
-        np.expand_dims(np.sum(image_matrix, axis=0), axis=0)
-    ])
-    foreground_matrix = np.argmax(background_foreground_matrix, axis=0)
-    segmentation_matrix = (np.argmax(image_matrix, axis=0) + 1) * foreground_matrix
-    segmentation_image = ants.matrix_to_images(
-        np.expand_dims(segmentation_matrix, axis=0), t1 * 0 + 1
-    )[0]
+    offset = 0
+    if start_m == 0:
+        cer_prob_np = warped_native[0]
+        cerebellum_probability_image = ants.from_numpy(
+            np.ascontiguousarray(cer_prob_np),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+        offset = 1
+    else:
+        cer_prob_np = cerebellum_probability_image.numpy().astype(np.float32, copy=False)
 
-    relabeled_image = ants.image_clone(segmentation_image)
-    for i in range(len(labels)):
-        relabeled_image[segmentation_image == i] = labels[i]
-    region_segmentation = ants.image_clone(relabeled_image)
+    n_tissue = len(tissue_labels)
+    tissue_probs_np = warped_native[offset : offset + n_tissue]
+    region_probs_np = warped_native[offset + n_tissue :]
 
-    # Tissue labels
-    probability_images = tissue_probability_images
-    labels = tissue_labels
+    bg_weight = 1.0 - cer_prob_np
+    tissue_probs_np[0] *= bg_weight
+    tissue_probs_np[1:] *= cer_prob_np
+    region_probs_np[0] *= bg_weight
+    region_probs_np[1:] *= cer_prob_np
 
-    image_matrix = ants.image_list_to_matrix(probability_images[1:(len(probability_images))], t1 * 0 + 1)
-    background_foreground_matrix = np.stack([
-        ants.image_list_to_matrix([probability_images[0]], t1 * 0 + 1),
-        np.expand_dims(np.sum(image_matrix, axis=0), axis=0)
-    ])
-    foreground_matrix = np.argmax(background_foreground_matrix, axis=0)
-    segmentation_matrix = (np.argmax(image_matrix, axis=0) + 1) * foreground_matrix
-    segmentation_image = ants.matrix_to_images(
-        np.expand_dims(segmentation_matrix, axis=0), t1 * 0 + 1
-    )[0]
+    # Region segmentation via vectorized NumPy argmax + LUT
+    region_fg_sum = np.sum(region_probs_np[1:], axis=0)
+    region_idx = np.where(
+        region_fg_sum > region_probs_np[0],
+        np.argmax(region_probs_np[1:], axis=0) + 1,
+        0,
+    )
+    region_seg_arr = relabel_segmentation_lut(region_idx, region_labels, dtype=np.float32)
+    region_segmentation = ants.from_numpy(
+        region_seg_arr,
+        origin=t1.origin,
+        spacing=t1.spacing,
+        direction=t1.direction,
+    )
 
-    relabeled_image = ants.image_clone(segmentation_image)
-    for i in range(len(labels)):
-        relabeled_image[segmentation_image == i] = labels[i]
-    tissue_segmentation = ants.image_clone(relabeled_image)
+    # Tissue segmentation via vectorized NumPy argmax + LUT
+    tissue_fg_sum = np.sum(tissue_probs_np[1:], axis=0)
+    tissue_idx = np.where(
+        tissue_fg_sum > tissue_probs_np[0],
+        np.argmax(tissue_probs_np[1:], axis=0) + 1,
+        0,
+    )
+    tissue_seg_arr = relabel_segmentation_lut(tissue_idx, tissue_labels, dtype=np.float32)
+    tissue_segmentation = ants.from_numpy(
+        tissue_seg_arr,
+        origin=t1.origin,
+        spacing=t1.spacing,
+        direction=t1.direction,
+    )
+
+    tissue_probability_images = [
+        ants.from_numpy(
+            np.ascontiguousarray(tissue_probs_np[i]),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+        for i in range(n_tissue)
+    ]
+    region_probability_images = [
+        ants.from_numpy(
+            np.ascontiguousarray(region_probs_np[i]),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+        for i in range(len(region_labels))
+    ]
 
     if compute_thickness_image:
         # Kelly–Kapowski thickness

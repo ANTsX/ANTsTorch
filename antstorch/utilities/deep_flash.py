@@ -122,6 +122,8 @@ def deep_flash(t1,
     from ..architectures import create_unet_model_3d
     from ..architectures import create_multihead_unet_model_3d
     from ..utilities.device_manager import get_default_device
+    from ._cache import get_cached_data, get_cached_model
+    from ._resample_ops import batch_apply_transforms_channels, relabel_segmentation_lut
 
     if device is None:
         device = get_default_device()   
@@ -160,16 +162,20 @@ def deep_flash(t1,
 
     def _predict_torch(model, batchX: np.ndarray, device):
         # NHWDC -> NCDHW
-        x = torch.from_numpy(np.transpose(batchX, (0, 4, 1, 2, 3))).to(device)
-        out = model(x)
-        if isinstance(out, (list, tuple)):
-            main = out[0].detach().cpu().numpy()
-            auxs = [y.detach().cpu().numpy() for y in out[1:]]
-            return (main, *auxs)
-        else:
-            return (out.detach().cpu().numpy(),)
+        with torch.no_grad():
+            x = torch.from_numpy(np.transpose(batchX, (0, 4, 1, 2, 3))).to(device)
+            out = model(x)
+            if isinstance(out, (list, tuple)):
+                main = out[0].detach().cpu().numpy()
+                auxs = [y.detach().cpu().numpy() for y in out[1:]]
+                return (main, *auxs)
+            else:
+                return (out.detach().cpu().numpy(),)
 
-    t1_template = ants.image_read(get_antstorch_data("deepFlashTemplateT1SkullStripped"))
+    t1_template = get_cached_data(
+        ("template_image", "deepFlashTemplateT1SkullStripped"),
+        lambda: ants.image_read(get_antstorch_data("deepFlashTemplateT1SkullStripped")),
+    ).clone()
 
     template_transforms = None
     if do_preprocessing:
@@ -409,60 +415,7 @@ def deep_flash(t1,
         t2_cropped_flipped=t2_cropped_flipped,
     )
 
-    pred = _predict_torch(unet_model, batchX, device=device)  # (main, aux1, aux2, aux3)
-
-    # Convert predictions to images and decrop/transform back
-    # Main head (8 channels)
-    main_probs = pred[0]  # [N,C,D,H,W]
-    N = main_probs.shape[0]
-    for i in range(1 + len(labels_left)):
-        for j in range(N):
-            vol = main_probs[j, i, ...]
-            probability_image = ants.from_numpy(vol, origin=origin_left, spacing=spacing, direction=direction)
-            if i > 0:
-                probability_image = ants.decrop_image(probability_image, t1_preprocessed * 0)
-            else:
-                probability_image = ants.decrop_image(probability_image, t1_preprocessed * 0 + 1)
-
-            if j == 1:  # flipped
-                probability_array_flipped = np.flip(probability_image.numpy(), axis=0)
-                probability_image = ants.from_numpy(probability_array_flipped,
-                                                    origin=probability_image.origin,
-                                                    spacing=probability_image.spacing,
-                                                    direction=probability_image.direction)
-
-            if do_preprocessing:
-                probability_image = ants.apply_transforms(fixed=t1,
-                                                          moving=probability_image,
-                                                          transformlist=template_transforms['invtransforms'],
-                                                          whichtoinvert=[True], interpolator="linear", verbose=verbose)
-            if j == 0:
-                probability_images_left.append(probability_image)
-            else:
-                probability_images_right.append(probability_image)
-
-    # Aux heads (3)
-    for aidx in range(1, len(pred)):
-        aux = pred[aidx]  # [N,1,D,H,W]
-        for j in range(aux.shape[0]):
-            vol = aux[j, 0, ...]
-            probability_image = ants.from_numpy(vol, origin=origin_left, spacing=spacing, direction=direction)
-            probability_image = ants.decrop_image(probability_image, t1_preprocessed * 0)
-            if j == 1:
-                probability_array_flipped = np.flip(probability_image.numpy(), axis=0)
-                probability_image = ants.from_numpy(probability_array_flipped,
-                                                    origin=probability_image.origin,
-                                                    spacing=probability_image.spacing,
-                                                    direction=probability_image.direction)
-            if do_preprocessing:
-                probability_image = ants.apply_transforms(fixed=t1,
-                                                          moving=probability_image,
-                                                          transformlist=template_transforms['invtransforms'],
-                                                          whichtoinvert=[True], interpolator="linear", verbose=verbose)
-            if j == 0:
-                foreground_probability_images_left.append(probability_image)
-            else:
-                foreground_probability_images_right.append(probability_image)
+    pred_left = _predict_torch(unet_model, batchX, device=device)  # (main, aux1, aux2, aux3)
 
     ################################
     #
@@ -526,114 +479,141 @@ def deep_flash(t1,
         t2_cropped_flipped=t2_cropped_flipped,
     )
 
-    pred = _predict_torch(unet_model, batchX, device=device)  # (main, aux1, aux2, aux3)
-
-    # Main head (8 channels)
-    main_probs = pred[0]  # [N,C,D,H,W]
-    N = main_probs.shape[0]
-    for i in range(1 + len(labels_right)):
-        for j in range(N):
-            vol = main_probs[j, i, ...]
-            probability_image = ants.from_numpy(vol, origin=origin_right, spacing=spacing, direction=direction)
-            if i > 0:
-                probability_image = ants.decrop_image(probability_image, t1_preprocessed * 0)
-            else:
-                probability_image = ants.decrop_image(probability_image, t1_preprocessed * 0 + 1)
-
-            if j == 1:
-                probability_array_flipped = np.flip(probability_image.numpy(), axis=0)
-                probability_image = ants.from_numpy(probability_array_flipped,
-                                                    origin=probability_image.origin,
-                                                    spacing=probability_image.spacing,
-                                                    direction=probability_image.direction)
-
-            if do_preprocessing:
-                probability_image = ants.apply_transforms(fixed=t1,
-                                                          moving=probability_image,
-                                                          transformlist=template_transforms['invtransforms'],
-                                                          whichtoinvert=[True], interpolator="linear", verbose=verbose)
-
-            if j == 0:  # not flipped
-                if use_contralaterality:
-                    # average with earlier flipped result from the LEFT pass
-                    probability_images_right[i] = (probability_images_right[i] + probability_image) / 2
-                else:
-                    probability_images_right.append(probability_image)
-            else:       # flipped
-                probability_images_left[i] = (probability_images_left[i] + probability_image) / 2
-
-    # Aux heads
-    for aidx in range(1, len(pred)):
-        aux = pred[aidx]  # [N,1,D,H,W]
-        for j in range(aux.shape[0]):
-            vol = aux[j, 0, ...]
-            probability_image = ants.from_numpy(vol, origin=origin_right, spacing=spacing, direction=direction)
-            probability_image = ants.decrop_image(probability_image, t1_preprocessed * 0)
-
-            if j == 1:
-                probability_array_flipped = np.flip(probability_image.numpy(), axis=0)
-                probability_image = ants.from_numpy(probability_array_flipped,
-                                                    origin=probability_image.origin,
-                                                    spacing=probability_image.spacing,
-                                                    direction=probability_image.direction)
-
-            if do_preprocessing:
-                probability_image = ants.apply_transforms(fixed=t1,
-                                                          moving=probability_image,
-                                                          transformlist=template_transforms['invtransforms'],
-                                                          whichtoinvert=[True], interpolator="linear", verbose=verbose)
-
-            if j == 0:  # not flipped
-                if use_contralaterality:
-                    foreground_probability_images_right[aidx-1] = (foreground_probability_images_right[aidx-1] + probability_image) / 2
-                else:
-                    foreground_probability_images_right.append(probability_image)
-            else:
-                foreground_probability_images_left[aidx-1] = (foreground_probability_images_left[aidx-1] + probability_image) / 2
+    pred_right = _predict_torch(unet_model, batchX, device=device)  # (main, aux1, aux2, aux3)
 
     ################################
     #
-    # Combine priors
+    # Decrop + average contralaterality in template space, then batch-warp once
     #
     ################################
+    tpl_shape = tuple(int(s) for s in t1_preprocessed.shape)
+    n_sub = len(labels_left)
+    n_aux_out = len(pred_left) - 1
 
-    probability_background_image = ants.image_clone(t1) * 0
-    for i in range(1, len(probability_images_left)):
-        probability_background_image += probability_images_left[i]
-    for i in range(1, len(probability_images_right)):
-        probability_background_image += probability_images_right[i]
+    sl_left = (
+        slice(lower_bound_left[0], upper_bound_left[0]),
+        slice(lower_bound_left[1], upper_bound_left[1]),
+        slice(lower_bound_left[2], upper_bound_left[2]),
+    )
+    sl_right = (
+        slice(lower_bound_right[0], upper_bound_right[0]),
+        slice(lower_bound_right[1], upper_bound_right[1]),
+        slice(lower_bound_right[2], upper_bound_right[2]),
+    )
+    sl_left_flipped = (
+        slice(tpl_shape[0] - upper_bound_left[0], tpl_shape[0] - lower_bound_left[0]),
+        sl_left[1],
+        sl_left[2],
+    )
+    sl_right_flipped = (
+        slice(tpl_shape[0] - upper_bound_right[0], tpl_shape[0] - lower_bound_right[0]),
+        sl_right[1],
+        sl_right[2],
+    )
 
-    probability_images.append(probability_background_image * -1 + 1)
-    for i in range(1, len(probability_images_left)):
-        probability_images.append(probability_images_left[i])
-        probability_images.append(probability_images_right[i])
+    # Channels: [7 left ROIs, 7 right ROIs, n_aux_out summed L+R foreground heads]
+    tpl_channels = np.zeros((2 * n_sub + n_aux_out, *tpl_shape), dtype=np.float32)
+    main_l = pred_left[0]
+    main_r = pred_right[0]
+
+    tpl_channels[0:n_sub, sl_left[0], sl_left[1], sl_left[2]] = main_l[0, 1 : 1 + n_sub]
+    tpl_channels[n_sub : 2 * n_sub, sl_right[0], sl_right[1], sl_right[2]] = main_r[0, 1 : 1 + n_sub]
+
+    if use_contralaterality:
+        tpl_channels[0:n_sub, sl_right_flipped[0], sl_right_flipped[1], sl_right_flipped[2]] += np.flip(
+            main_r[1, 1 : 1 + n_sub], axis=1
+        )
+        tpl_channels[0:n_sub] *= 0.5
+
+        tpl_channels[n_sub : 2 * n_sub, sl_left_flipped[0], sl_left_flipped[1], sl_left_flipped[2]] += np.flip(
+            main_l[1, 1 : 1 + n_sub], axis=1
+        )
+        tpl_channels[n_sub : 2 * n_sub] *= 0.5
+
+    for k in range(n_aux_out):
+        aux_l = pred_left[k + 1]
+        aux_r = pred_right[k + 1]
+        ch = 2 * n_sub + k
+        if use_contralaterality:
+            tpl_channels[ch, sl_left[0], sl_left[1], sl_left[2]] += 0.5 * aux_l[0, 0]
+            tpl_channels[ch, sl_right_flipped[0], sl_right_flipped[1], sl_right_flipped[2]] += 0.5 * np.flip(
+                aux_r[1, 0], axis=0
+            )
+            tpl_channels[ch, sl_right[0], sl_right[1], sl_right[2]] += 0.5 * aux_r[0, 0]
+            tpl_channels[ch, sl_left_flipped[0], sl_left_flipped[1], sl_left_flipped[2]] += 0.5 * np.flip(
+                aux_l[1, 0], axis=0
+            )
+        else:
+            tpl_channels[ch, sl_left[0], sl_left[1], sl_left[2]] += aux_l[0, 0]
+            tpl_channels[ch, sl_right[0], sl_right[1], sl_right[2]] += aux_r[0, 0]
+
+    del pred_left, pred_right, main_l, main_r
+
+    if do_preprocessing:
+        warped_all = batch_apply_transforms_channels(
+            fixed=t1,
+            moving_ref=t1_preprocessed,
+            channels_xyz=tpl_channels,
+            transformlist=template_transforms['invtransforms'],
+            whichtoinvert=[True],
+            device=device,
+        )
+    else:
+        warped_all = tpl_channels
+    del tpl_channels
+
+    warped_left = warped_all[0:n_sub]
+    warped_right = warped_all[n_sub : 2 * n_sub]
+    warped_fg = warped_all[2 * n_sub :]
 
     ################################
     #
-    # Convert to segmentation
+    # Combine priors & convert to segmentation via NumPy argmax + LUT
     #
     ################################
+    probs_fg_14 = np.empty((2 * n_sub, *t1.shape), dtype=np.float32)
+    probs_fg_14[0::2] = warped_left
+    probs_fg_14[1::2] = warped_right
 
-    image_matrix = ants.image_list_to_matrix(probability_images[1:(len(probability_images))], t1 * 0 + 1)
-    background_foreground_matrix = np.stack([ants.image_list_to_matrix([probability_images[0]], t1 * 0 + 1),
-                                             np.expand_dims(np.sum(image_matrix, axis=0), axis=0)])
-    foreground_matrix = np.argmax(background_foreground_matrix, axis=0)
-    segmentation_matrix = (np.argmax(image_matrix, axis=0) + 1) * foreground_matrix
-    segmentation_image = ants.matrix_to_images(np.expand_dims(segmentation_matrix, axis=0), t1 * 0 + 1)[0]
+    fg_sum = np.sum(probs_fg_14, axis=0)
+    bg_prob = 1.0 - fg_sum
 
-    relabeled_image = ants.image_clone(segmentation_image)
-    for i, lab in enumerate(labels):
-        relabeled_image[segmentation_image == i] = lab
+    seg_idx = np.where(fg_sum > bg_prob, np.argmax(probs_fg_14, axis=0) + 1, 0)
+    relabeled_arr = relabel_segmentation_lut(seg_idx, labels, dtype=np.float32)
+    relabeled_image = ants.from_numpy(
+        relabeled_arr,
+        origin=t1.origin,
+        spacing=t1.spacing,
+        direction=t1.direction,
+    )
 
-    ################################
-    #
-    # Prepare return dict (hierarchical outputs)
-    #
-    ################################
+    probability_images.append(
+        ants.from_numpy(
+            np.ascontiguousarray(bg_prob),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+    )
+    for c in range(2 * n_sub):
+        probability_images.append(
+            ants.from_numpy(
+                np.ascontiguousarray(probs_fg_14[c]),
+                origin=t1.origin,
+                spacing=t1.spacing,
+                direction=t1.direction,
+            )
+        )
 
-    foreground_probability_images = list()
-    for i in range(len(foreground_probability_images_left)):
-        foreground_probability_images.append(foreground_probability_images_left[i] + foreground_probability_images_right[i])
+    foreground_probability_images = [
+        ants.from_numpy(
+            np.ascontiguousarray(warped_fg[k]),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+        for k in range(n_aux_out)
+    ]
 
     return_dict = {'segmentation_image' : relabeled_image,
                    'probability_images' : probability_images,

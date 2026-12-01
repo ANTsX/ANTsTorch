@@ -71,11 +71,35 @@ class _DirectGridContext:
         self.inv_spacing_cf = (1.0 / spacing_t).view((1, self.dim) + (1,) * self.dim).contiguous()
         self.one_scalar = torch.ones((), dtype=dtype, device=device)
 
-    def sampling_grid(self, displacement: Tensor) -> Tensor:
+        # Lazily allocated reusable workspace buffers for fixed-point inversion & sampling
+        self._grid_buf: Optional[Tensor] = None
+        self._error_buf: Optional[Tensor] = None
+        self._work_field_buf: Optional[Tensor] = None
+        self._scalar_buf: Optional[Tensor] = None
+        self._clip_buf: Optional[Tensor] = None
+
+    def _ensure_workspace(self) -> None:
+        if self._grid_buf is not None:
+            return
+        t_size = self.domain.torch_size
+        self._grid_buf = torch.empty((1,) + t_size + (self.dim,), dtype=self.dtype, device=self.device)
+        self._error_buf = torch.empty((1, self.dim) + t_size, dtype=self.dtype, device=self.device)
+        self._work_field_buf = torch.empty((1, self.dim) + t_size, dtype=self.dtype, device=self.device)
+        self._scalar_buf = torch.empty((1, 1) + t_size, dtype=self.dtype, device=self.device)
+        self._clip_buf = torch.empty((1, 1) + t_size, dtype=self.dtype, device=self.device)
+
+    def sampling_grid(self, displacement: Tensor, out: Optional[Tensor] = None) -> Tensor:
         u_last = displacement.movedim(1, -1)
+        if out is None:
+            if self.is_diagonal:
+                return self.base_grid + u_last * self.u_scale
+            return self.base_grid + torch.matmul(u_last, self.u_mat_t)
         if self.is_diagonal:
-            return self.base_grid + u_last * self.u_scale
-        return self.base_grid + torch.matmul(u_last, self.u_mat_t)
+            torch.mul(u_last, self.u_scale, out=out)
+        else:
+            torch.matmul(u_last, self.u_mat_t, out=out)
+        out.add_(self.base_grid)
+        return out
 
 
 def _invert_with_ctx(
@@ -86,37 +110,39 @@ def _invert_with_ctx(
     max_error_threshold: float = 0.1,
     mean_error_threshold: float = 0.001,
     full_num_voxels: int | None = None,
+    *,
+    inplace: bool = False,
 ) -> Tensor:
-    """Exact channel-first ITK fixed-point displacement inversion with precomputed domain tensors."""
+    """Exact channel-first ITK fixed-point displacement inversion with preallocated workspace buffers."""
     if full_num_voxels is not None and int(full_num_voxels) < 1:
         raise ValueError("full_num_voxels must be positive")
     mean_denom = float(int(full_num_voxels)) if full_num_voxels is not None else ctx.mean_denom
-    v = initial
+    ctx._ensure_workspace()
+    v = initial if inplace else initial.clone()
     max_err = float("inf")
     mean_err = float("inf")
     for iteration in range(iterations):
         if iteration > 0 and (max_err <= max_error_threshold or mean_err <= mean_error_threshold):
             break
-        coords_norm = ctx.sampling_grid(v)
+        coords_norm = ctx.sampling_grid(v, out=ctx._grid_buf)
         fwd_at_inv = grid_sample(field, coords_norm, mode="bilinear", padding_mode="border", align_corners=ALIGN_CORNERS)
-        del coords_norm
-        error = v + fwd_at_inv
+        error = torch.add(v, fwd_at_inv, out=ctx._error_buf)
         del fwd_at_inv
-        scaled_sq = (error * ctx.inv_spacing_cf).square().sum(dim=1, keepdim=True)
-        scaled_norm = torch.sqrt(scaled_sq)
-        del scaled_sq
+        torch.mul(error, ctx.inv_spacing_cf, out=ctx._work_field_buf)
+        ctx._work_field_buf.square_()
+        scaled_norm = torch.sum(ctx._work_field_buf, dim=1, keepdim=True, out=ctx._scalar_buf)
+        scaled_norm.sqrt_()
         max_err, mean_err = torch.stack([scaled_norm.amax(), scaled_norm.sum() / mean_denom]).tolist()
 
         epsilon = 0.75 if iteration == 0 else 0.5
         clip_threshold = epsilon * max_err
-        clip_scale = torch.where(
-            scaled_norm > clip_threshold,
-            clip_threshold / scaled_norm.clamp_min(1e-10),
-            ctx.one_scalar,
-        )
-        del scaled_norm
-        v = (v - (epsilon * clip_scale) * error) * ctx.boundary_mask_cf
-        del error, clip_scale
+        torch.clamp_min(scaled_norm, 1e-10, out=ctx._clip_buf)
+        torch.div(clip_threshold, ctx._clip_buf, out=ctx._clip_buf)
+        torch.where(scaled_norm > clip_threshold, ctx._clip_buf, ctx.one_scalar, out=ctx._clip_buf)
+        ctx._clip_buf.mul_(epsilon)
+        torch.mul(ctx._clip_buf, error, out=ctx._work_field_buf)
+        v.sub_(ctx._work_field_buf)
+        v.mul_(ctx.boundary_mask_cf)
     return v
 
 
@@ -183,37 +209,45 @@ def direct_cortical_thickness(
     velocity = torch.zeros(field_shape, dtype=dtype, device=device)
     integrated = torch.zeros_like(velocity)
     thickness = torch.zeros_like(gray_probability)
+    forward_increment = torch.zeros_like(velocity)
+    inverse_field = torch.zeros_like(velocity)
+    inverse_increment = torch.zeros_like(velocity)
+    hit = torch.zeros_like(gray_probability)
+    total = torch.zeros_like(gray_probability)
+    ct_buf = torch.empty((1, 2) + domain.torch_size, dtype=dtype, device=device)
+    ct_buf[:, 0:1].copy_(white_contour)
+    ctx._ensure_workspace()
     energy_steps = torch.empty((iterations,), dtype=dtype, device=device)
     adam_state = None
 
     for outer in range(iterations):
-        forward_increment = torch.zeros_like(velocity)
-        inverse_field = torch.zeros_like(velocity)
-        inverse_increment = torch.zeros_like(velocity)
-        hit = torch.zeros_like(gray_probability)
-        total = torch.zeros_like(gray_probability)
+        forward_increment.zero_()
+        inverse_field.zero_()
+        inverse_increment.zero_()
+        hit.zero_()
+        total.zero_()
         energy = torch.zeros((), dtype=dtype, device=device)
 
         for point in range(integration_points):
-            comp_grid = ctx.sampling_grid(inverse_field)
-            inverse_field = inverse_field + grid_sample(
+            comp_grid = ctx.sampling_grid(inverse_field, out=ctx._grid_buf)
+            step_disp = grid_sample(
                 inverse_increment, comp_grid, mode="bilinear", padding_mode="border", align_corners=ALIGN_CORNERS
             )
-            del comp_grid
+            inverse_field.add_(step_disp)
+            del step_disp
 
-            inv_grid = ctx.sampling_grid(inverse_field)
+            inv_grid = ctx.sampling_grid(inverse_field, out=ctx._grid_buf)
             warped_white = grid_sample(
                 white_probability, inv_grid, mode="bilinear", padding_mode="border", align_corners=ALIGN_CORNERS
             )
             if point > 0:
                 warped_ct = grid_sample(
-                    torch.cat([white_contour, thickness], dim=1),
+                    ct_buf,
                     inv_grid,
                     mode="bilinear",
                     padding_mode="zeros",
                     align_corners=ALIGN_CORNERS,
                 )
-            del inv_grid
 
             gradient = normalized_probability_gradient(
                 warped_white, sigma=smoothing_sigma, spacing=domain.spacing
@@ -228,6 +262,7 @@ def direct_cortical_thickness(
                 hit.copy_(white_contour)
                 norm = torch.linalg.vector_norm(integrated, dim=1, keepdim=True)
                 thickness.copy_(norm * white_contour)
+                ct_buf[:, 1:2].copy_(thickness)
                 total.copy_(thickness)
                 integrated.zero_()
             else:
@@ -238,9 +273,9 @@ def direct_cortical_thickness(
             inverse_field.mul_(active)
             velocity.mul_(active)
             integrated.mul_(active)
-            inverse_increment.copy_(velocity * active)
-            integrated = _invert_with_ctx(inverse_field, integrated, ctx, inverse_iterations)
-            inverse_field = _invert_with_ctx(integrated, inverse_field, ctx, inverse_iterations)
+            torch.mul(velocity, active, out=inverse_increment)
+            integrated = _invert_with_ctx(inverse_field, integrated, ctx, inverse_iterations, inplace=True)
+            inverse_field = _invert_with_ctx(integrated, inverse_field, ctx, inverse_iterations, inplace=True)
 
         # ANTs uses this parameter as variance here, but sigma for the gradient.
         # See direct/README.md for the distinct smoothing conventions.

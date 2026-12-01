@@ -12,21 +12,39 @@ from ..syn.core.pipeline import auto_detect_device
 from .core import direct_cortical_thickness
 
 
-def _foreground_bbox_slices(seg_arr: np.ndarray, spacing: tuple[float, ...], smoothing_sigma: float, velocity_smoothing_variance: float):
-    """Compute a padded tight foreground bounding box around ``seg_arr != 0``.
+def _foreground_bbox_slices(
+    seg_arr: np.ndarray,
+    spacing: tuple[float, ...],
+    smoothing_sigma: float,
+    velocity_smoothing_variance: float,
+    thickness_prior: float = 10.0,
+    active_labels: tuple[int, ...] = (2, 3),
+):
+    """Compute a padded tight bounding box around active GM+WM labels ``active_labels``.
 
-    DiReCT velocity, integrated field, hit, and total vanish identically outside ``segmentation != 0``,
-    so padding by ``margin >= max(10, ceil(4 * sigma / min_sp) + 6)`` voxels keeps every discrete
-    Gaussian stencil and boundary condition interior-identical while dropping ~65-75% empty air voxels
-    on whole-head 3-D T1 grids.
+    In ``direct_cortical_thickness``, ``active``, velocity, integrated fields, ``hit``,
+    ``total``, and ``force`` vanish identically outside ``(gray_label, white_label)``.
+    Padding around ``np.isin(seg_arr, active_labels)`` (falling back to ``seg_arr != 0``
+    if ``active_labels`` is absent) by both the 4-sigma discrete Gaussian stencil radius
+    and the cortical advection horizon ``min(thickness_prior, 12.0) / min_sp`` keeps
+    ``warped_white`` and all smoothing stencils interior-identical while excluding
+    non-cortical CSF, neck/brainstem, and cerebellar FOV padding.
     """
-    nz = np.nonzero(seg_arr != 0)
+    if active_labels:
+        nz = np.nonzero(np.isin(seg_arr, active_labels))
+    else:
+        nz = ()
     if len(nz) == 0 or nz[0].size == 0:
-        return None
+        nz = np.nonzero(seg_arr != 0)
+        if len(nz) == 0 or nz[0].size == 0:
+            return None
     min_sp = max(min(float(s) for s in spacing), 1e-6)
     vel_sigma_vox = math.sqrt(max(float(velocity_smoothing_variance), 0.0))
     grad_sigma_vox = float(smoothing_sigma) / min_sp
-    margin = max(10, int(math.ceil(4.0 * max(vel_sigma_vox, grad_sigma_vox, 1.0))) + 4)
+    gauss_margin = int(math.ceil(4.0 * max(vel_sigma_vox, grad_sigma_vox, 1.0))) + 4
+    advect_vox = min(max(float(thickness_prior), 0.0), 12.0) / min_sp
+    advect_margin = int(math.ceil(advect_vox)) + 4
+    margin = max(14, gauss_margin, advect_margin)
     slices = []
     cropped_vox = 1
     for d, coords in enumerate(nz):
@@ -35,7 +53,7 @@ def _foreground_bbox_slices(seg_arr: np.ndarray, spacing: tuple[float, ...], smo
         slices.append(slice(lo, hi))
         cropped_vox *= (hi - lo)
     if cropped_vox >= int(0.85 * seg_arr.size):
-        return ()  # foreground already fills the volume; run uncropped
+        return ()  # active ROI already fills the volume; run uncropped
     return tuple(slices)
 
 
@@ -88,8 +106,14 @@ def kelly_kapowski(
     )
 
     bbox_slices = (
-        _foreground_bbox_slices(seg_arr, spacing_tup, smoothing_sigma, velocity_smoothing_variance)
-        if crop_foreground
+        _foreground_bbox_slices(
+            seg_arr,
+            spacing_tup,
+            smoothing_sigma,
+            velocity_smoothing_variance,
+            thickness_prior=thickness_prior,
+        )
+        if crop_foreground and regularizer in ("gaussian", "none")
         else ()
     )
     if bbox_slices is None:

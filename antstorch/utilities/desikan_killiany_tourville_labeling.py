@@ -237,6 +237,11 @@ def desikan_killiany_tourville_labeling(t1,
     from ..utilities import deep_atropos
     from ..utilities.device_manager import get_default_device
     from ._cache import get_cached_data, get_cached_model
+    from ._resample_ops import (
+        batch_apply_transforms_channels,
+        relabel_segmentation_lut,
+        relabel_sparse_lut,
+    )
 
     if device is None:
         device = get_default_device()
@@ -351,88 +356,104 @@ def desikan_killiany_tourville_labeling(t1,
         aux_np  = y_aux.cpu().numpy()
 
     labels_sorted = sorted((*dkt_lateral_labels, *dkt_left_labels))
-    probability_images = [None] * len(labels_sorted)
+    n_left = len(dkt_left_labels)
+    n_atropos = len(deep_atropos_labels)
 
-    dkt_labels = list()
-    dkt_labels.append(dkt_lateral_labels)
-    dkt_labels.append(dkt_left_labels)
-
-    for b in range(2):
-        for i in range(len(dkt_labels)):
-            for j in range(len(dkt_labels[i])):
-                label = dkt_labels[i][j]
-                label_index = labels_sorted.index(label)
-                if label == 0:
-                    probability_array = np.squeeze(np.sum(main_np[b, :8, :, :, :], axis=0))
-                else:
-                    # classification channels after deep_atropos labels
-                    probability_array = np.squeeze(main_np[b, label_index + len(deep_atropos_labels), :, :, :])
-                if b == 1:
-                    probability_array = np.flip(probability_array, axis=0)
-                probability_image = ants.from_numpy_like(probability_array, t1_preprocessed)
-                if do_preprocessing:
-                    probability_image = ants.pad_or_crop_image_to_size(probability_image, template.shape)
-                    probability_image = ants.apply_transforms(fixed=t1,
-                        moving=probability_image,
-                        transformlist=t1_preprocessing['template_transforms']['invtransforms'],
-                        whichtoinvert=[True], interpolator="linear", singleprecision=True, verbose=verbose)
-                if b == 0:
-                    probability_images[label_index] = probability_image
-                else:
-                    probability_images[label_index] = 0.5 * (probability_images[label_index] + probability_image)
-
+    # Average unflipped + contralaterally flipped predictions before warping (32 DKT + 1 foreground = 33 channels)
+    crop_channels = np.empty((len(labels_sorted) + 1, *cropped_template_size), dtype=np.float32)
+    crop_channels[0] = 0.5 * (
+        np.sum(main_np[0, :8], axis=0) + np.flip(np.sum(main_np[1, :8], axis=0), axis=0)
+    )
+    crop_channels[1 : 1 + n_left] = 0.5 * (
+        main_np[0, 1 + n_atropos : 1 + n_atropos + n_left]
+        + np.flip(main_np[1, 1 + n_atropos : 1 + n_atropos + n_left], axis=1)
+    )
     if verbose:
         print("Constructing foreground probability image.")
+    crop_channels[-1] = 0.5 * (aux_np[0, 0] + np.flip(aux_np[1, 0], axis=0))
+    del main_np, aux_np
 
-    foreground_probability_array = 0.5 * (aux_np[0, 0, :, :, :] + np.flip(aux_np[1, 0, :, :, :], axis=0))
-    foreground_probability_image = ants.from_numpy_like(np.squeeze(foreground_probability_array), t1_preprocessed)
     if do_preprocessing:
-        foreground_probability_image = ants.pad_or_crop_image_to_size(foreground_probability_image, template.shape)
-        foreground_probability_image = ants.apply_transforms(fixed=t1,
-            moving=foreground_probability_image,
+        warped_channels = batch_apply_transforms_channels(
+            fixed=t1,
+            moving_ref=t1_preprocessed,
+            channels_xyz=crop_channels,
             transformlist=t1_preprocessing['template_transforms']['invtransforms'],
-            whichtoinvert=[True], interpolator="linear", singleprecision=True,
-            verbose=verbose)
+            whichtoinvert=[True],
+            device=device,
+            zero_padded_boundary=True,
+        )
+    else:
+        warped_channels = crop_channels
+    del crop_channels
 
-    for i in range(len(dkt_labels)):
-        for j in range(len(dkt_labels[i])):
-            label = dkt_labels[i][j]
-            label_index = labels_sorted.index(label)
-            if label == 0:
-                probability_images[label_index] *= (foreground_probability_image * -1 + 1)
-            else:
-                probability_images[label_index] *= foreground_probability_image
-
-    labels_sorted = sorted((*dkt_lateral_labels, *dkt_left_labels))
+    prob_32 = warped_channels[:-1]
+    fg_prob = warped_channels[-1]
+    prob_32[0] *= 1.0 - fg_prob
+    prob_32[1:] *= fg_prob
 
     if hemi_mask is not None:
         bext = hemi_mask
     else:
         bext = brain_extraction(t1, modality="t1hemi", device=device, verbose=verbose)
 
-    probability_all_images = list()
-    probability_all_images.append(probability_images[0])
-    for i in range(len(dkt_left_labels)):
-        probability_image = ants.image_clone(probability_images[i+1])
-        probability_left_image = probability_image * bext['probability_images'][1]
-        probability_all_images.append(probability_left_image)
-    for i in range(len(dkt_right_labels)):
-        probability_image = ants.image_clone(probability_images[i+1])
-        probability_right_image = probability_image * bext['probability_images'][2]
-        probability_all_images.append(probability_right_image)
+    hemi_left = bext['probability_images'][1].numpy().astype(np.float32, copy=False)
+    hemi_right = bext['probability_images'][2].numpy().astype(np.float32, copy=False)
 
-    image_matrix = ants.image_list_to_matrix(probability_all_images, t1 * 0 + 1)
-    segmentation_matrix = np.argmax(image_matrix, axis=0)
-    segmentation_image = ants.matrix_to_images(
-        np.expand_dims(segmentation_matrix, axis=0), t1 * 0 + 1)[0]
+    # Argmax over [bg, left_1..31, right_1..31] without materializing a 63-channel matrix copy
+    best_val = prob_32[0].copy()
+    seg_idx = np.zeros(t1.shape, dtype=np.int32)
+    sub_max_idx = np.argmax(prob_32[1:], axis=0)
+    sub_max_val = np.take_along_axis(prob_32[1:], sub_max_idx[None, ...], axis=0)[0]
+
+    left_val = sub_max_val * hemi_left
+    win_left = left_val > best_val
+    best_val = np.where(win_left, left_val, best_val)
+    seg_idx = np.where(win_left, sub_max_idx + 1, seg_idx)
+
+    right_val = sub_max_val * hemi_right
+    win_right = right_val > best_val
+    seg_idx = np.where(win_right, sub_max_idx + (1 + n_left), seg_idx)
+    del best_val, sub_max_idx, sub_max_val, left_val, right_val, win_left, win_right
 
     dkt_all_labels = sorted((*dkt_lateral_labels, *dkt_left_labels, *dkt_right_labels))
+    dkt_seg_arr = relabel_segmentation_lut(seg_idx, dkt_all_labels, dtype=np.float32)
+    dkt_label_image = ants.from_numpy(
+        dkt_seg_arr,
+        origin=t1.origin,
+        spacing=t1.spacing,
+        direction=t1.direction,
+    )
 
-    dkt_label_image = segmentation_image * 0
-    for i in range(len(dkt_all_labels)):
-        label = dkt_all_labels[i]
-        label_index = dkt_all_labels.index(label)
-        dkt_label_image[segmentation_image==label_index] = label
+    probability_all_images = None
+    if return_probability_images:
+        probability_all_images = [
+            ants.from_numpy(
+                np.ascontiguousarray(prob_32[0]),
+                origin=t1.origin,
+                spacing=t1.spacing,
+                direction=t1.direction,
+            )
+        ]
+        for i in range(n_left):
+            probability_all_images.append(
+                ants.from_numpy(
+                    np.ascontiguousarray(prob_32[i + 1] * hemi_left),
+                    origin=t1.origin,
+                    spacing=t1.spacing,
+                    direction=t1.direction,
+                )
+            )
+        for i in range(len(dkt_right_labels)):
+            probability_all_images.append(
+                ants.from_numpy(
+                    np.ascontiguousarray(prob_32[i + 1] * hemi_right),
+                    origin=t1.origin,
+                    spacing=t1.spacing,
+                    direction=t1.direction,
+                )
+            )
+    del warped_channels, prob_32, fg_prob
 
     if do_lobar_parcellation:
 
@@ -444,8 +465,6 @@ def desikan_killiany_tourville_labeling(t1,
         # Lobar/hemisphere parcellation
         #
         ################################
-
-        # Consolidate lobar cortical labels
 
         if verbose:
             print("   Consolidating cortical labels.")
@@ -459,32 +478,29 @@ def desikan_killiany_tourville_labeling(t1,
         occipital_labels = (1005, 1011, 1013, 1021,
                             2005, 2011, 2013, 2021)
 
-        lobar_labels = list()
-        lobar_labels.append(frontal_labels)
-        lobar_labels.append(parietal_labels)
-        lobar_labels.append(temporal_labels)
-        lobar_labels.append(occipital_labels)
-
-        dkt_lobes = ants.image_clone(dkt_label_image)
-
-        for i in range(len(lobar_labels)):
-            for j in range(len(lobar_labels[i])):
-                dkt_lobes[dkt_lobes == lobar_labels[i][j]] = i + 1
-
-        dkt_lobes[dkt_lobes > len(lobar_labels)] = 0
+        lobar_labels = (frontal_labels, parietal_labels, temporal_labels, occipital_labels)
+        lobar_map = {int(lab): float(i + 1) for i, grp in enumerate(lobar_labels) for lab in grp}
+        dkt_lobes = ants.from_numpy(
+            relabel_sparse_lut(dkt_seg_arr, lobar_map, default=0.0, dtype=np.float32),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
 
         if atropos_segmentation is not None:
-            atropos_seg = ants.image_clone(atropos_segmentation)
+            atropos_raw = atropos_segmentation.numpy()
         else:
             six_tissue = deep_atropos([t1, None, None], do_preprocessing=True, device=device,
                                       verbose=verbose, backend=backend, brain_mask=brain_mask)
-            atropos_seg = ants.image_clone(six_tissue['segmentation_image'])
-        atropos_seg[atropos_seg == 1] = 0
-        atropos_seg[atropos_seg == 5] = 0
-        atropos_seg[atropos_seg == 6] = 0
+            atropos_raw = six_tissue['segmentation_image'].numpy()
 
-        lobar_brain_mask = ants.image_clone(atropos_seg)
-        lobar_brain_mask = ants.threshold_image(lobar_brain_mask, 0, 0, 0, 1)
+        atropos_mask_arr = (~np.isin(atropos_raw, (0, 1, 5, 6))).astype(np.float32)
+        lobar_brain_mask = ants.from_numpy(
+            atropos_mask_arr,
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
 
         lobar_parcellation = ants.iMath(lobar_brain_mask, "PropagateLabelsThroughMask",
                                         lobar_brain_mask * dkt_lobes)
@@ -494,27 +510,29 @@ def desikan_killiany_tourville_labeling(t1,
         if verbose:
             print("   Doing left/right hemispheres.")
 
-        hemisphere_labels = list()
-        hemisphere_labels.append(dkt_left_labels)
-        hemisphere_labels.append(dkt_right_labels)
+        hemi_map = {
+            **{int(lab): 1.0 for lab in dkt_left_labels},
+            **{int(lab): 2.0 for lab in dkt_right_labels},
+        }
+        dkt_hemispheres = ants.from_numpy(
+            relabel_sparse_lut(dkt_seg_arr, hemi_map, default=0.0, dtype=np.float32),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
 
-        dkt_hemispheres = ants.image_clone(dkt_label_image)
+        hemisphere_parcellation = ants.iMath(lobar_brain_mask, "PropagateLabelsThroughMask",
+                                             lobar_brain_mask * dkt_hemispheres)
 
-        for i in range(len(hemisphere_labels)):
-            for j in range(len(hemisphere_labels[i])):
-                dkt_hemispheres[dkt_hemispheres == hemisphere_labels[i][j]] = i + 1
-
-        dkt_hemispheres[dkt_hemispheres > 2] = 0
-
-        atropos_brain_mask = ants.threshold_image(atropos_seg, 0, 0, 0, 1)
-        hemisphere_parcellation = ants.iMath(atropos_brain_mask, "PropagateLabelsThroughMask",
-                                             atropos_brain_mask * dkt_hemispheres)
-
-        hemisphere_parcellation *= ants.threshold_image(lobar_parcellation, 0, 0, 0, 1)
-        hemisphere_parcellation[hemisphere_parcellation == 1] = 0
-        hemisphere_parcellation[hemisphere_parcellation == 2] = 1
-        hemisphere_parcellation *= 4
-        lobar_parcellation += hemisphere_parcellation
+        lobar_parc_arr = lobar_parcellation.numpy().copy()
+        hemi_parc_arr = hemisphere_parcellation.numpy()
+        lobar_parc_arr[(lobar_parc_arr != 0) & (hemi_parc_arr == 2)] += 4
+        lobar_parcellation = ants.from_numpy(
+            lobar_parc_arr,
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
 
     if return_probability_images and do_lobar_parcellation:
         return_dict = {'segmentation_image' : dkt_label_image,

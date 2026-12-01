@@ -104,6 +104,25 @@ def _box_filter_sum(x: torch.Tensor, radius: Tuple[int, ...]) -> torch.Tensor:
     return out
 
 
+def _replicate_pad_spatial(x: torch.Tensor, radii: Tuple[int, ...]) -> torch.Tensor:
+    """Replicate-pad spatial axes ``2 .. 2 + len(radii) - 1`` via slicing + ``torch.cat``.
+
+    Avoids ``F.pad(..., mode='replicate')`` on 5-D tensors, which triggers incorrect
+    results or crashes on Apple MPS when ``H * W >= 65536``.
+    """
+    out = x
+    for i, r in enumerate(radii):
+        if r <= 0:
+            continue
+        axis = 2 + i
+        left = out.narrow(axis, 0, 1).expand(*out.shape[:axis], r, *out.shape[axis + 1 :])
+        right = out.narrow(axis, out.shape[axis] - 1, 1).expand(
+            *out.shape[:axis], r, *out.shape[axis + 1 :]
+        )
+        out = torch.cat([left, out, right], dim=axis)
+    return out
+
+
 def _discrete_gaussian_nd(
     tensor: torch.Tensor,
     variance: float = 2.0,
@@ -125,19 +144,14 @@ def _discrete_gaussian_nd(
         n = np.arange(-r, r + 1)
         k = scipy.special.ive(n, var_vox)
         k = k / k.sum()
-        k_t = torch.from_numpy(k).float().to(device)
+        k_t = torch.from_numpy(k).to(device=device, dtype=tensor.dtype)
 
         shape = [1, 1] + [1] * dim
         shape[2 + i] = 2 * r + 1
         k_t = k_t.view(*shape)
 
-        # F.pad takes padding from the last dimension backwards
-        pad = [0] * (2 * dim)
-        pad_idx = 2 * (dim - 1 - i)
-        pad[pad_idx] = r
-        pad[pad_idx + 1] = r
-
-        out = F.pad(out, pad, mode="replicate")
+        radii_i = tuple(r if j == i else 0 for j in range(dim))
+        out = _replicate_pad_spatial(out, radii_i)
         if dim == 2:
             out = F.conv2d(out, k_t)
         elif dim == 3:
@@ -179,7 +193,8 @@ def _denoise_core(
 ) -> torch.Tensor:
     """
     Vectorized Spatially Adaptive Non-Local Means algorithm in PyTorch.
-    Operates on a single image tensor of shape (1, 1, S_0, S_1) or (1, 1, S_0, S_1, S_2).
+    Operates on a batch of independent 2-D or 3-D volumes of shape
+    ``(B, 1, S_0, S_1)`` or ``(B, 1, S_0, S_1, S_2)``.
     Spatial axis d of `tensor` directly corresponds to image dimension d.
     Optimized for minimal memory footprint and high compute throughput.
     """
@@ -191,15 +206,15 @@ def _denoise_core(
     box_elements = 3 ** dim
     box_radius = tuple([1] * dim)
 
-    pad_box = [1] * (2 * dim)
-    p_t = F.pad(tensor, pad_box, mode="replicate")
+    p_t = _replicate_pad_spatial(tensor, box_radius)
     sum_val = _box_filter_sum(p_t, box_radius)
     sum_sq = _box_filter_sum(p_t ** 2, box_radius)
 
     mean_t = sum_val / float(box_elements)
     var_t = (sum_sq - (sum_val ** 2) / float(box_elements)) / float(box_elements - 1)
 
-    max_val = float(tensor.max().item())
+    spatial_dims = tuple(range(2, tensor.ndim))
+    max_val = tensor.amax(dim=spatial_dims, keepdim=True)
     mean_thresh_inv = 1.0 / mean_thresh
     var_thresh_inv = 1.0 / var_thresh
 
@@ -230,7 +245,7 @@ def _denoise_core(
 
     # Preallocated zero-padding convolution buffer
     pad_shape = [s + 2 * r for s, r in zip(shape, p_rad)]
-    p_diff_sq_buf = torch.zeros(1, 1, *pad_shape, device=device)
+    p_diff_sq_buf = torch.zeros(tensor.shape[0], 1, *pad_shape, device=device, dtype=tensor.dtype)
     p_c_full = (
         slice(None), slice(None),
         *[slice(p_rad[d], shape[d] + p_rad[d]) for d in range(dim)]
@@ -483,6 +498,76 @@ def _denoise_core(
     return output
 
 
+def _parse_radius(val: Union[int, Tuple[int, ...], List[int], str], dim: int) -> Tuple[int, ...]:
+    if isinstance(val, str):
+        parts = [int(x) for x in val.split("x")]
+        return tuple([parts[0]] * dim) if len(parts) == 1 else tuple(parts[:dim])
+    if isinstance(val, (tuple, list)):
+        return tuple(int(x) for x in val[:dim])
+    return tuple([int(val)] * dim)
+
+
+def _run_denoise_spatial_batch(
+    img_t: torch.Tensor,
+    mask_t: Optional[torch.Tensor],
+    *,
+    p_rad: Tuple[int, ...],
+    r_rad: Tuple[int, ...],
+    noise_model: str,
+    spacing: Tuple[float, ...],
+    shrink_factor: int = 1,
+    verbose: bool = False,
+) -> torch.Tensor:
+    orig_shape = tuple(int(s) for s in img_t.shape[2:])
+    dim = len(orig_shape)
+    shrink = max(int(shrink_factor), 1)
+
+    with torch.no_grad():
+        if shrink > 1:
+            if verbose:
+                print(f"DenoiseImage: subsampling by factor {shrink}")
+
+            shrunk_slices = tuple(slice(0, orig_shape[d_idx], shrink) for d_idx in range(dim))
+            full_shrunk_slice = (slice(None), slice(None), *shrunk_slices)
+            shrunk_img_t = img_t[full_shrunk_slice]
+            shrunk_mask_t = mask_t[full_shrunk_slice] if mask_t is not None else None
+            shrunk_spacing = tuple(float(s) * shrink for s in spacing)
+
+            if verbose:
+                print(f"DenoiseImage: running core denoiser on grid {tuple(shrunk_img_t.shape[2:])}")
+
+            shrunk_denoised_t = _denoise_core(
+                shrunk_img_t,
+                shrunk_mask_t,
+                p_rad=p_rad,
+                r_rad=r_rad,
+                noise_model=noise_model,
+                spacing=shrunk_spacing,
+            )
+
+            noise_shrunk = shrunk_img_t - shrunk_denoised_t
+            interp_mode = "bilinear" if dim == 2 else "trilinear"
+            resampled_noise = F.interpolate(
+                noise_shrunk,
+                size=orig_shape,
+                mode=interp_mode,
+                align_corners=True,
+            )
+            return img_t - resampled_noise
+
+        if verbose:
+            print(f"DenoiseImage: running core denoiser on full grid {orig_shape}")
+
+        return _denoise_core(
+            img_t,
+            mask_t,
+            p_rad=p_rad,
+            r_rad=r_rad,
+            noise_model=noise_model,
+            spacing=spacing,
+        )
+
+
 def denoise_image(
     image: Union["ants.ANTsImage", np.ndarray, torch.Tensor],
     mask: Optional[Union["ants.ANTsImage", np.ndarray, torch.Tensor]] = None,
@@ -620,37 +705,174 @@ def denoise_image(
 
     if dim == 4:
         if verbose:
-            print("DenoiseImage: processing 4D image slice-by-slice (3D over time)")
+            print("DenoiseImage: processing 4D image in batched 3D volume chunks over time")
 
         spatial_p = p[:3] if isinstance(p, (tuple, list)) and len(p) >= 3 else p
         spatial_r = r[:3] if isinstance(r, (tuple, list)) and len(r) >= 3 else r
+        p_rad_3d = _parse_radius(spatial_p, 3)
+        r_rad_3d = _parse_radius(spatial_r, 3)
+        spatial_spacing = (
+            tuple(float(s) for s in img_spacing[:3])
+            if len(img_spacing) >= 3
+            else (1.0, 1.0, 1.0)
+        )
+
+        if is_torch_tensor:
+            target_device = (
+                torch.device(device) if device is not None else orig_tensor.device
+            )
+        else:
+            target_device = (
+                torch.device(device) if device is not None else get_default_device()
+            )
 
         if is_ants_image:
-            nt = ants_ref.shape[3]
-            denoised_slices = []
-            for t in range(nt):
-                img_slice = ants.slice_image(ants_ref, axis=3, idx=t)
-                mask_slice = None
-                if mask is not None:
-                    if isinstance(mask, ants.ANTsImage):
-                        mask_slice = ants.slice_image(mask, axis=3, idx=t) if mask.dimension == 4 else mask
-                    elif isinstance(mask, (torch.Tensor, np.ndarray)):
-                        mask_slice = mask[..., t] if mask.ndim == 4 else mask
+            actual_time_axis = 3
+            vol_txyz = np.moveaxis(ants_ref.numpy(), 3, 0)
+            T = int(vol_txyz.shape[0])
+            spatial_shape = tuple(int(s) for s in vol_txyz.shape[1:])
+        elif is_torch_tensor:
+            actual_time_axis = time_axis if time_axis >= 0 else tensor_data.ndim + time_axis
+            vol_txyz_t = tensor_data.movedim(actual_time_axis, 0)
+            T = int(vol_txyz_t.shape[0])
+            spatial_shape = tuple(int(s) for s in vol_txyz_t.shape[1:])
+        else:
+            actual_time_axis = time_axis if time_axis >= 0 else image.ndim + time_axis
+            vol_txyz = np.moveaxis(image, actual_time_axis, 0)
+            T = int(vol_txyz.shape[0])
+            spatial_shape = tuple(int(s) for s in vol_txyz.shape[1:])
 
-                den_slice = denoise_image(
-                    image=img_slice,
-                    mask=mask_slice,
-                    shrink_factor=shrink_factor,
-                    p=spatial_p,
-                    r=spatial_r,
-                    noise_model=noise_model,
-                    v=0,
-                    verbose=False,
-                    device=device,
+        shrink_eff = max(int(shrink_factor), 1)
+        core_voxels = math.prod(math.ceil(s / shrink_eff) for s in spatial_shape)
+        chunk_batch_size = max(1, min(16, 16_777_216 // max(core_voxels, 1)))
+
+        static_mask_t: Optional[torch.Tensor] = None
+        dyn_mask_txyz = None
+        if mask is not None:
+            mask_time_axis = 3 if is_ants_image else actual_time_axis
+            if ants is not None and isinstance(mask, ants.ANTsImage):
+                if mask.dimension == 4:
+                    dyn_mask_txyz = np.moveaxis(mask.numpy(), 3, 0)
+                else:
+                    static_mask_t = (
+                        torch.from_numpy(mask.numpy().astype(np.float32))
+                        .unsqueeze(0)
+                        .unsqueeze(0)
+                        .to(target_device)
+                    )
+            elif isinstance(mask, torch.Tensor):
+                m_data = (
+                    mask[0, 0]
+                    if (mask.ndim in (5, 6) and mask.shape[0] == 1 and mask.shape[1] == 1)
+                    else mask
                 )
-                denoised_slices.append(den_slice.numpy())
+                if m_data.ndim == 4:
+                    dyn_mask_txyz = m_data.movedim(mask_time_axis, 0)
+                else:
+                    static_mask_t = m_data.float().unsqueeze(0).unsqueeze(0).to(target_device)
+            elif isinstance(mask, np.ndarray):
+                if mask.ndim == 4:
+                    dyn_mask_txyz = np.moveaxis(mask, mask_time_axis, 0)
+                else:
+                    static_mask_t = (
+                        torch.from_numpy(mask.astype(np.float32))
+                        .unsqueeze(0)
+                        .unsqueeze(0)
+                        .to(target_device)
+                    )
 
-            out_arr = np.stack(denoised_slices, axis=3)
+        if is_torch_tensor:
+            out_txyz_t = torch.empty(
+                (T, *spatial_shape), dtype=orig_tensor.dtype, device=orig_tensor.device
+            )
+            for t0 in range(0, T, chunk_batch_size):
+                t1_idx = min(t0 + chunk_batch_size, T)
+                chunk_img_t = (
+                    vol_txyz_t[t0:t1_idx].float().unsqueeze(1).contiguous().to(target_device)
+                )
+                if dyn_mask_txyz is not None:
+                    if isinstance(dyn_mask_txyz, torch.Tensor):
+                        chunk_mask_t = (
+                            dyn_mask_txyz[t0:t1_idx]
+                            .float()
+                            .unsqueeze(1)
+                            .contiguous()
+                            .to(target_device)
+                        )
+                    else:
+                        chunk_mask_t = (
+                            torch.from_numpy(
+                                np.ascontiguousarray(dyn_mask_txyz[t0:t1_idx], dtype=np.float32)
+                            )
+                            .unsqueeze(1)
+                            .to(target_device)
+                        )
+                else:
+                    chunk_mask_t = static_mask_t
+
+                den_chunk = _run_denoise_spatial_batch(
+                    chunk_img_t,
+                    chunk_mask_t,
+                    p_rad=p_rad_3d,
+                    r_rad=r_rad_3d,
+                    noise_model=noise_model,
+                    spacing=spatial_spacing,
+                    shrink_factor=shrink_eff,
+                    verbose=False,
+                )
+                out_txyz_t[t0:t1_idx] = den_chunk[:, 0].to(
+                    device=orig_tensor.device, dtype=orig_tensor.dtype
+                )
+                del chunk_img_t, den_chunk
+
+            out_stacked = out_txyz_t.movedim(0, actual_time_axis)
+            if is_batched:
+                return out_stacked.unsqueeze(0).unsqueeze(0)
+            return out_stacked
+
+        out_txyz = np.empty((T, *spatial_shape), dtype=np.float32)
+        for t0 in range(0, T, chunk_batch_size):
+            t1_idx = min(t0 + chunk_batch_size, T)
+            chunk_img_t = (
+                torch.from_numpy(np.ascontiguousarray(vol_txyz[t0:t1_idx], dtype=np.float32))
+                .unsqueeze(1)
+                .to(target_device)
+            )
+            if dyn_mask_txyz is not None:
+                if isinstance(dyn_mask_txyz, torch.Tensor):
+                    chunk_mask_t = (
+                        dyn_mask_txyz[t0:t1_idx]
+                        .float()
+                        .unsqueeze(1)
+                        .contiguous()
+                        .to(target_device)
+                    )
+                else:
+                    chunk_mask_t = (
+                        torch.from_numpy(
+                            np.ascontiguousarray(dyn_mask_txyz[t0:t1_idx], dtype=np.float32)
+                        )
+                        .unsqueeze(1)
+                        .to(target_device)
+                    )
+            else:
+                chunk_mask_t = static_mask_t
+
+            den_chunk = _run_denoise_spatial_batch(
+                chunk_img_t,
+                chunk_mask_t,
+                p_rad=p_rad_3d,
+                r_rad=r_rad_3d,
+                noise_model=noise_model,
+                spacing=spatial_spacing,
+                shrink_factor=shrink_eff,
+                verbose=False,
+            )
+            out_txyz[t0:t1_idx] = den_chunk[:, 0].detach().cpu().numpy()
+            del chunk_img_t, den_chunk
+
+        out_arr = np.ascontiguousarray(np.moveaxis(out_txyz, 0, actual_time_axis))
+        if is_ants_image:
             out_img = ants.from_numpy(
                 out_arr,
                 origin=ants_ref.origin,
@@ -658,99 +880,7 @@ def denoise_image(
                 direction=ants_ref.direction,
             )
             return out_img.clone(ants_ref.pixeltype)
-
-        elif is_torch_tensor:
-            actual_time_axis = time_axis if time_axis >= 0 else tensor_data.ndim + time_axis
-            T = tensor_data.shape[actual_time_axis]
-            spatial_spacing = img_spacing[:3] if len(img_spacing) >= 3 else None
-
-            denoised_slices = []
-            for t in range(T):
-                if actual_time_axis == 0:
-                    slice_t = tensor_data[t, ...]
-                elif actual_time_axis == tensor_data.ndim - 1:
-                    slice_t = tensor_data[..., t]
-                else:
-                    idx = [slice(None)] * tensor_data.ndim
-                    idx[actual_time_axis] = t
-                    slice_t = tensor_data[tuple(idx)]
-
-                mask_slice = None
-                if mask is not None:
-                    if isinstance(mask, torch.Tensor):
-                        m_data = mask[0, 0] if (mask.ndim >= 4 and mask.shape[0] == 1 and mask.shape[1] == 1) else mask
-                        if m_data.ndim == 4:
-                            mask_slice = m_data[t, ...] if actual_time_axis == 0 else m_data[..., t]
-                        else:
-                            mask_slice = m_data
-                    elif isinstance(mask, np.ndarray):
-                        if mask.ndim == 4:
-                            mask_slice = mask[t, ...] if actual_time_axis == 0 else mask[..., t]
-                        else:
-                            mask_slice = mask
-                    elif ants is not None and isinstance(mask, ants.ANTsImage):
-                        if mask.dimension == 4:
-                            mask_slice = ants.slice_image(mask, axis=3, idx=t).numpy()
-                        else:
-                            mask_slice = mask.numpy()
-
-                den_slice = denoise_image(
-                    image=slice_t,
-                    mask=mask_slice,
-                    shrink_factor=shrink_factor,
-                    p=spatial_p,
-                    r=spatial_r,
-                    noise_model=noise_model,
-                    v=0,
-                    verbose=False,
-                    device=device,
-                    spacing=spatial_spacing,
-                )
-                if not isinstance(den_slice, torch.Tensor):
-                    den_slice = torch.from_numpy(den_slice).to(tensor_data.device)
-                denoised_slices.append(den_slice)
-
-            out_stacked = torch.stack(denoised_slices, dim=actual_time_axis).to(dtype=orig_tensor.dtype)
-            if is_batched:
-                return out_stacked.unsqueeze(0).unsqueeze(0)
-            return out_stacked
-
-        else:
-            # np.ndarray
-            actual_time_axis = time_axis if time_axis >= 0 else image.ndim + time_axis
-            T = image.shape[actual_time_axis]
-            spatial_spacing = img_spacing[:3] if len(img_spacing) >= 3 else None
-
-            denoised_slices = []
-            for t in range(T):
-                slice_t = image[t, ...] if actual_time_axis == 0 else image[..., t]
-                mask_slice = None
-                if mask is not None:
-                    if isinstance(mask, np.ndarray):
-                        mask_slice = (mask[t, ...] if actual_time_axis == 0 else mask[..., t]) if mask.ndim == 4 else mask
-                    elif isinstance(mask, torch.Tensor):
-                        m_data = mask[0, 0] if (mask.ndim >= 4 and mask.shape[0] == 1 and mask.shape[1] == 1) else mask
-                        mask_slice = (m_data[t, ...] if actual_time_axis == 0 else m_data[..., t]) if m_data.ndim == 4 else m_data
-                    elif ants is not None and isinstance(mask, ants.ANTsImage):
-                        mask_slice = ants.slice_image(mask, axis=3, idx=t).numpy() if mask.dimension == 4 else mask.numpy()
-
-                den_slice = denoise_image(
-                    image=slice_t,
-                    mask=mask_slice,
-                    shrink_factor=shrink_factor,
-                    p=spatial_p,
-                    r=spatial_r,
-                    noise_model=noise_model,
-                    v=0,
-                    verbose=False,
-                    device=device,
-                    spacing=spatial_spacing,
-                )
-                if isinstance(den_slice, torch.Tensor):
-                    den_slice = den_slice.cpu().numpy()
-                denoised_slices.append(den_slice)
-
-            return np.stack(denoised_slices, axis=actual_time_axis).astype(image.dtype)
+        return out_arr.astype(image.dtype, copy=False)
 
     # 2D or 3D image preparation
     spacing = img_spacing
@@ -781,29 +911,8 @@ def denoise_image(
             device = torch.device(device)
         img_t = torch.from_numpy(image.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
 
-    # Parse patch radius p
-    if isinstance(p, str):
-        p_parts = [int(x) for x in p.split("x")]
-        if len(p_parts) == 1:
-            p_rad = tuple([p_parts[0]] * dim)
-        else:
-            p_rad = tuple(p_parts)
-    elif isinstance(p, (tuple, list)):
-        p_rad = tuple(p)
-    else:
-        p_rad = tuple([int(p)] * dim)
-
-    # Parse search radius r
-    if isinstance(r, str):
-        r_parts = [int(x) for x in r.split("x")]
-        if len(r_parts) == 1:
-            r_rad = tuple([r_parts[0]] * dim)
-        else:
-            r_rad = tuple(r_parts)
-    elif isinstance(r, (tuple, list)):
-        r_rad = tuple(r)
-    else:
-        r_rad = tuple([int(r)] * dim)
+    p_rad = _parse_radius(p, dim)
+    r_rad = _parse_radius(r, dim)
 
     # Parse mask
     mask_t = None
@@ -818,58 +927,16 @@ def denoise_image(
         elif isinstance(mask, np.ndarray):
             mask_t = torch.from_numpy(mask.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
 
-    shrink = int(shrink_factor)
-    if shrink < 1:
-        shrink = 1
-
-    if shrink > 1:
-        if verbose:
-            print(f"DenoiseImage: subsampling by factor {shrink}")
-
-        shrunk_slices = []
-        for d_idx in range(dim):
-            s_len = orig_shape[d_idx]
-            shrunk_slices.append(slice(0, s_len, shrink))
-
-        full_shrunk_slice = (slice(None), slice(None), *shrunk_slices)
-        shrunk_img_t = img_t[full_shrunk_slice]
-        shrunk_mask_t = mask_t[full_shrunk_slice] if mask_t is not None else None
-        shrunk_spacing = tuple([s * shrink for s in spacing])
-
-        if verbose:
-            print(f"DenoiseImage: running core denoiser on grid {tuple(shrunk_img_t.shape[2:])}")
-
-        shrunk_denoised_t = _denoise_core(
-            shrunk_img_t,
-            shrunk_mask_t,
-            p_rad=p_rad,
-            r_rad=r_rad,
-            noise_model=noise_model,
-            spacing=shrunk_spacing,
-        )
-
-        noise_shrunk = shrunk_img_t - shrunk_denoised_t
-
-        interp_mode = "bilinear" if dim == 2 else "trilinear"
-        resampled_noise = F.interpolate(
-            noise_shrunk,
-            size=orig_shape,
-            mode=interp_mode,
-            align_corners=True,
-        )
-        denoised_t = img_t - resampled_noise
-    else:
-        if verbose:
-            print(f"DenoiseImage: running core denoiser on full grid {orig_shape}")
-
-        denoised_t = _denoise_core(
-            img_t,
-            mask_t,
-            p_rad=p_rad,
-            r_rad=r_rad,
-            noise_model=noise_model,
-            spacing=spacing,
-        )
+    denoised_t = _run_denoise_spatial_batch(
+        img_t,
+        mask_t,
+        p_rad=p_rad,
+        r_rad=r_rad,
+        noise_model=noise_model,
+        spacing=spacing,
+        shrink_factor=shrink_factor,
+        verbose=verbose,
+    )
 
     if is_ants_image:
         out_arr = denoised_t.squeeze(0).squeeze(0).detach().cpu().numpy()
