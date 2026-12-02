@@ -1,7 +1,15 @@
 import ants
 from .backend_ops import run_kelly_kapowski
 
-def cortical_thickness(t1, device=None, verbose: bool = False, backend=None):
+def cortical_thickness(
+    t1,
+    brain_mask=None,
+    do_bias_correction=True,
+    template_transforms=None,
+    device=None,
+    verbose: bool = False,
+    backend=None,
+):
     """
     Perform KellyKapowski cortical thickness using antstorch.deep_atropos for
     segmentation.
@@ -10,6 +18,16 @@ def cortical_thickness(t1, device=None, verbose: bool = False, backend=None):
     ----------
     t1 : ANTsImage
         Input 3-D unprocessed T1-weighted brain image.
+
+    brain_mask : ANTsImage or None, optional
+        Precomputed brain mask passed through to ``deep_atropos`` to avoid repeating
+        brain extraction.
+
+    do_bias_correction : bool, default True
+        Whether ``deep_atropos`` performs internal N4 bias correction.
+
+    template_transforms : dict or None, optional
+        Precomputed template registration transforms passed through to ``deep_atropos``.
 
     verbose : bool
         Print progress to the screen.
@@ -26,11 +44,18 @@ def cortical_thickness(t1, device=None, verbose: bool = False, backend=None):
     """
 
     from ..utilities.deep_atropos import deep_atropos
-    from ..utilities.device_manager import get_default_device
 
-    atropos = deep_atropos([t1, None, None], do_preprocessing=True, device=device, verbose=verbose,
-                           backend=backend)
-            
+    atropos = deep_atropos(
+        [t1, None, None],
+        do_preprocessing=True,
+        do_bias_correction=do_bias_correction,
+        brain_mask=brain_mask,
+        template_transforms=template_transforms,
+        device=device,
+        verbose=verbose,
+        backend=backend,
+    )
+
     # Kelly-Kapowski cortical thickness (ANTs or ANTsTorch DiReCT, see ``backend``)
     kk_segmentation = ants.image_clone(atropos['segmentation_image'])
     kk_segmentation[kk_segmentation == 4] = 3
@@ -44,7 +69,7 @@ def cortical_thickness(t1, device=None, verbose: bool = False, backend=None):
         backend=backend, device=device, verbose=verbose
     )
 
-    return {
+    out = {
         'thickness_image': kk,
         'segmentation_image': atropos['segmentation_image'],
         'csf_probability_image': atropos['probability_images'][1],
@@ -54,6 +79,9 @@ def cortical_thickness(t1, device=None, verbose: bool = False, backend=None):
         'brain_stem_probability_image': atropos['probability_images'][5],
         'cerebellum_probability_image': atropos['probability_images'][6],
     }
+    if 'template_transforms' in atropos:
+        out['template_transforms'] = atropos['template_transforms']
+    return out
 
 
 def cortical_thickness2(

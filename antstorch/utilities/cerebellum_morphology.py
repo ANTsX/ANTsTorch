@@ -159,7 +159,27 @@ def cerebellum_morphology(t1,
         src_coords = np.unravel_index(idx_decropped[dst_slices].astype(np.int64) - 1, image_size)
         src_slices = tuple(slice(int(c.min()), int(c.max()) + 1) for c in src_coords)
 
-        return t1_tpl, t1_tpl_brain, t1_cer_tpl, cer_xfrm, cropped_tpl_np, cropped_pr_np, dst_slices, src_slices
+        t1_cer_mask_in_tpl = ants.threshold_image(t1_cer_tpl, 0.1, 1.1, 1, 0)
+        t1_cer_mask_in_tpl = ants.apply_transforms(
+            t1_tpl, t1_cer_mask_in_tpl,
+            transformlist=cer_xfrm,
+            interpolator='nearestNeighbor',
+            whichtoinvert=[True],
+            singleprecision=True,
+        )
+        t1_tpl_cer_brain = t1_tpl_brain * t1_cer_mask_in_tpl
+
+        return (
+            t1_tpl,
+            t1_tpl_brain,
+            t1_cer_tpl,
+            cer_xfrm,
+            cropped_tpl_np,
+            cropped_pr_np,
+            dst_slices,
+            src_slices,
+            t1_tpl_cer_brain,
+        )
 
     (
         _t1_tpl_c,
@@ -170,10 +190,12 @@ def cerebellum_morphology(t1,
         cropped_priors_np,
         decrop_dst_slices,
         decrop_src_slices,
-    ) = get_cached_data(("cerebellum_morphology_maget_static_v2", image_size), _build_maget_static_assets)
+        _t1_tpl_cer_brain_c,
+    ) = get_cached_data(("cerebellum_morphology_maget_static_v3", image_size), _build_maget_static_assets)
     t1_template = _t1_tpl_c.clone()
     t1_template_brain = _t1_tpl_brain_c.clone()
     t1_cerebellum_template = _t1_cer_tpl_c.clone()
+    t1_template_cerebellum_brain = _t1_tpl_cer_brain_c.clone()
 
     ################################
     # Preprocess images
@@ -215,18 +237,10 @@ def cerebellum_morphology(t1,
         )
     else:
         # Mask given: register cerebellum to cerebellar portion of template
-        t1_cerebellum_template_mask = ants.threshold_image(t1_cerebellum_template, 0.1, 1.1, 1, 0)
-        t1_cerebellum_template_mask = ants.apply_transforms(
-            t1_template, t1_cerebellum_template_mask,
-            transformlist=cerebellum_x_template_xfrm,
-            interpolator='nearestNeighbor',
-            whichtoinvert=[True],
-            singleprecision=True
-        )
         if verbose:
             print("Register T1 cerebellum to the cerebellum of the whole brain template.")
         registration = run_registration(
-            t1_template_brain * t1_cerebellum_template_mask,
+            t1_template_cerebellum_brain,
             t1_preprocessed * cerebellum_mask, transform_type,
             backend=backend, device=device, verbose=verbose,
             in_memory_transforms=True,

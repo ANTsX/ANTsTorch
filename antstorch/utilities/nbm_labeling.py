@@ -6,6 +6,23 @@ import ants
 import torch
 import torch.nn as nn
 
+
+class _NBMNet(nn.Module):
+    def __init__(self, unet0, unet1):
+        super().__init__()
+        self.unet0 = unet0
+        self.unet1 = unet1
+
+    def forward(self, x):
+        out0 = self.unet0(x)
+        if isinstance(out0, (list, tuple)):
+            out0 = out0[0]
+        next_in = torch.cat([x, out0], dim=1)
+        out1 = self.unet1(next_in)
+        if isinstance(out1, (list, tuple)):
+            out1 = out1[0]
+        return out1, out0
+
 def nbm_labeling(t1,
                  brain_mask=None,
                  do_bias_correction=True,
@@ -59,6 +76,7 @@ def nbm_labeling(t1,
     from ..utilities import get_antstorch_data
     from ..architectures import create_unet_model_3d
     from ..utilities.device_manager import get_default_device
+    from ._cache import get_cached_data, get_cached_model
 
     if device is None:
         device = get_default_device()
@@ -70,12 +88,18 @@ def nbm_labeling(t1,
 
     which_template = "CIT168_T1w_700um_pad_adni"
     template_transform_type = "antsRegistrationSyNReproQuick[a]"
-    template = ants.image_read(get_antstorch_data(which_template))
-    template = ants.rank_intensity(template)
-
-    template_seg = ants.image_read(get_antstorch_data("CIT168_basal_forebrain_adni"))
     center_of_mass_labels = (1, 2, 3, 4)
     cropped_template_size = (144, 96, 64)
+
+    def _build_nbm_static_assets():
+        tpl = ants.image_read(get_antstorch_data(which_template))
+        tpl = ants.rank_intensity(tpl)
+        tpl_seg = ants.image_read(get_antstorch_data("CIT168_basal_forebrain_adni"))
+        tpl_seg_masked = ants.mask_image(tpl_seg, tpl_seg, center_of_mass_labels, binarize=True)
+        com = tuple(float(c) for c in ants.get_center_of_mass(tpl_seg_masked))
+        return tpl, com
+
+    template, center_of_mass = get_cached_data(("nbm_labeling_static_v1", which_template), _build_nbm_static_assets)
 
     ################################
     # Preprocess images
@@ -114,28 +138,11 @@ def nbm_labeling(t1,
 
     t1_preprocessed = ants.rank_intensity(t1_preprocessed)
 
-    template_seg_masked = ants.mask_image(template_seg, template_seg, center_of_mass_labels, binarize=True)
-    center_of_mass = ants.get_center_of_mass(template_seg_masked)
-
     t1_cropped = ants.crop_image_from_center_point(t1_preprocessed, center_of_mass, cropped_template_size)
 
     ################################
     # Build model and load weights
     ################################
-    
-    class NBMNet(nn.Module):
-        def __init__(self, unet0, unet1):
-            super().__init__()
-            self.unet0 = unet0
-            self.unet1 = unet1
-            
-        def forward(self, x):
-            out0 = self.unet0(x)
-            if isinstance(out0, (list, tuple)): out0 = out0[0]
-            next_in = torch.cat([x, out0], dim=1)
-            out1 = self.unet1(next_in)
-            if isinstance(out1, (list, tuple)): out1 = out1[0]
-            return out1, out0
 
     nbm_lateral_labels = (0,)
     nbm_lateral_left_labels = (1, 3, 4, 5)
@@ -148,35 +155,39 @@ def nbm_labeling(t1,
     if verbose:
         print("    NBM: Creating model and loading weights.")
 
-    unet0 = create_unet_model_3d(input_channel_size=channel_size,
-                                 number_of_outputs=1, 
-                                 number_of_filters=(32, 64, 128, 256), 
-                                 convolution_kernel_size=(3, 3, 3), 
-                                 deconvolution_kernel_size=(2, 2, 2),
-                                 pool_size=(2, 2, 2), strides=(2, 2, 2), 
-                                 dropout_rate=0.0,
-                                 mode="sigmoid",
-                                 additional_options=["nnUnetActivationStyle", "kerasDeconvolutionStyle"])
-    
-    unet1 = create_unet_model_3d(input_channel_size=2,
-                                 number_of_outputs=number_of_outputs,
-                                 number_of_filters=(32, 64, 96, 128, 256),
-                                 convolution_kernel_size=(3, 3, 3),
-                                 deconvolution_kernel_size=(2, 2, 2),
-                                 pool_size=(2, 2, 2), strides=(2, 2, 2),
-                                 dropout_rate=0.0, 
-                                 mode="classification",
-                                 additional_options=["nnUnetActivationStyle", "kerasDeconvolutionStyle"])
+    def _build_nbm_model():
+        u0 = create_unet_model_3d(input_channel_size=channel_size,
+                                  number_of_outputs=1,
+                                  number_of_filters=(32, 64, 128, 256),
+                                  convolution_kernel_size=(3, 3, 3),
+                                  deconvolution_kernel_size=(2, 2, 2),
+                                  pool_size=(2, 2, 2), strides=(2, 2, 2),
+                                  dropout_rate=0.0,
+                                  mode="sigmoid",
+                                  additional_options=["nnUnetActivationStyle", "kerasDeconvolutionStyle"])
 
-    unet_model = NBMNet(unet0, unet1).to(device)
+        u1 = create_unet_model_3d(input_channel_size=2,
+                                  number_of_outputs=number_of_outputs,
+                                  number_of_filters=(32, 64, 96, 128, 256),
+                                  convolution_kernel_size=(3, 3, 3),
+                                  deconvolution_kernel_size=(2, 2, 2),
+                                  pool_size=(2, 2, 2), strides=(2, 2, 2),
+                                  dropout_rate=0.0,
+                                  mode="classification",
+                                  additional_options=["nnUnetActivationStyle", "kerasDeconvolutionStyle"])
 
-    nbm_weights = os.path.expanduser("~/.antstorch/deep_nbm_rank_pytorch.pt")
-    if not os.path.exists(nbm_weights):
-        nbm_weights = get_pretrained_network("deep_nbm_rank_pytorch")
-        
-    state = torch.load(nbm_weights, map_location=device)
-    unet_model.load_state_dict(state, strict=True)
-    unet_model.eval()
+        mdl = _NBMNet(u0, u1).to(device=device, dtype=torch.float32)
+
+        nbm_weights = os.path.expanduser("~/.antstorch/deep_nbm_rank_pytorch.pt")
+        if not os.path.exists(nbm_weights):
+            nbm_weights = get_pretrained_network("deep_nbm_rank_pytorch")
+
+        state = torch.load(nbm_weights, map_location="cpu")
+        mdl.load_state_dict(state, strict=True)
+        mdl.eval()
+        return mdl
+
+    unet_model = get_cached_model(("deep_nbm_rank_pytorch", str(device)), _build_nbm_model)
 
     ################################
     # Do prediction and normalize
@@ -185,21 +196,21 @@ def nbm_labeling(t1,
     if verbose:
         print("    NBM: Model prediction using isolated and contiguous memory batches.")
 
-    t1_arr = t1_cropped.numpy()
-    t1_arr_flipped = np.flip(t1_arr, axis=0).copy()
-
-    batchX_1 = np.expand_dims(np.expand_dims(t1_arr, axis=0), axis=0).astype(np.float32)
-    batchX_2 = np.expand_dims(np.expand_dims(t1_arr_flipped, axis=0), axis=0).astype(np.float32)
+    t1_arr = np.asarray(t1_cropped.numpy(), dtype=np.float32)
+    t1_arr_flipped = np.ascontiguousarray(np.flip(t1_arr, axis=0), dtype=np.float32)
 
     with torch.no_grad():
-        x1 = torch.from_numpy(batchX_1).to(device)
-        out1_1, out0_1 = unet_model(x1)
-        
-        x2 = torch.from_numpy(batchX_2).to(device)
-        out1_2, out0_2 = unet_model(x2)
+        x1 = torch.from_numpy(np.ascontiguousarray(t1_arr[None, None, ...])).to(device=device, dtype=torch.float32)
+        out1_1, _ = unet_model(x1)
+        p1 = out1_1.cpu().numpy()
+        del x1, out1_1
 
-        pred1 = np.concatenate([out1_1.cpu().numpy(), out1_2.cpu().numpy()], axis=0)
-        pred0 = np.concatenate([out0_1.cpu().numpy(), out0_2.cpu().numpy()], axis=0)
+        x2 = torch.from_numpy(t1_arr_flipped[None, None, ...]).to(device=device, dtype=torch.float32)
+        out1_2, _ = unet_model(x2)
+        p2 = out1_2.cpu().numpy()
+        del x2, out1_2
+
+        pred1 = np.concatenate([p1, p2], axis=0)
 
     nbm_labels = sorted((*nbm_lateral_labels, *nbm_lateral_left_labels, *nbm_lateral_right_labels))
     cropped_probs = []
