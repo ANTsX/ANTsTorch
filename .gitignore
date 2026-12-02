@@ -96,3 +96,6 @@ ENV/
 # Local documentation environment and example results
 .venv-docs/
 example_outputs/
+
+# Manuscript draft (not ready for distribution)
+manuscript/
