@@ -258,208 +258,235 @@ def _denoise_core(
 
     local_noise_var = patch_sum_res_sq / patch_count_separable
 
-    # -------------------------------------------------------------
-    # Precompute geometric plan & 1D separable mask count vectors
-    # -------------------------------------------------------------
-    search_plan = []
-    for m, off in enumerate(search_offsets):
-        if m == center_m:
-            search_plan.append(None)
-            continue
+    fused_out = None
+    if dim == 3:
+        from ._sanlm_kernels import sanlm_denoise_core_3d
 
-        c_slices = []
-        s_slices = []
-        cnt_1d_list = []
-
-        for d_idx, d_off in enumerate(off):
-            s_len = shape[d_idx]
-            c_start = max(0, -d_off)
-            c_end = min(s_len, s_len - d_off)
-            s_start = c_start + d_off
-            s_end = c_end + d_off
-            c_slices.append(slice(c_start, c_end))
-            s_slices.append(slice(s_start, s_end))
-
-            # 1D separable count along axis d
-            c_vec = torch.arange(c_start, c_end, device=device)
-            cnt_vec = torch.clamp(c_vec + p_rad[d_idx], max=c_end - 1) - torch.clamp(c_vec - p_rad[d_idx], min=c_start) + 1
-            cnt_1d_list.append(cnt_vec.float())
-
-        c_idx = (slice(None), slice(None), *c_slices)
-        s_idx = (slice(None), slice(None), *s_slices)
-
-        if dim == 2:
-            cnt_diff_separable = (cnt_1d_list[0][:, None] * cnt_1d_list[1][None, :]).unsqueeze(0).unsqueeze(0)
-        else:
-            cnt_diff_separable = (cnt_1d_list[0][:, None, None] * cnt_1d_list[1][None, :, None] * cnt_1d_list[2][None, None, :]).unsqueeze(0).unsqueeze(0)
-
-        p_c_slices = (
-            slice(None), slice(None),
-            *[slice(c.start + p_rad[d], c.stop + p_rad[d]) for d, c in enumerate(c_slices)]
+        val_img_in = (tensor ** 2) if noise_model.lower() == "rician" else tensor
+        fused_out = sanlm_denoise_core_3d(
+            tensor,
+            mean_t,
+            var_t,
+            res,
+            local_noise_var,
+            val_img_in,
+            c_valid,
+            max_val,
+            p_rad=(int(p_rad[0]), int(p_rad[1]), int(p_rad[2])),
+            r_rad=(int(r_rad[0]), int(r_rad[1]), int(r_rad[2])),
+            epsilon=float(epsilon),
+            mean_thresh=float(mean_thresh),
+            var_thresh=float(var_thresh),
         )
+        if fused_out is None:
+            del val_img_in
 
-        patch_plan = []
-        for n, p_off in enumerate(patch_offsets):
-            tot_off = [off[d] + p_off[d] for d in range(dim)]
-            inter_slices_c = []
-            inter_slices_ws = []
-            p_val_slices = []
+    if fused_out is not None:
+        output, count, min_dist = fused_out
+        del p_diff_sq_buf, var_t, res, local_noise_var, val_img_in
+    else:
+        # -------------------------------------------------------------
+        # Precompute geometric plan & 1D separable mask count vectors
+        # -------------------------------------------------------------
+        search_plan = []
+        for m, off in enumerate(search_offsets):
+            if m == center_m:
+                search_plan.append(None)
+                continue
 
-            for d_idx, d_off in enumerate(tot_off):
+            c_slices = []
+            s_slices = []
+            cnt_1d_list = []
+
+            for d_idx, d_off in enumerate(off):
                 s_len = shape[d_idx]
-                c_start_d = c_slices[d_idx].start
-                c_end_d = c_slices[d_idx].stop
+                c_start = max(0, -d_off)
+                c_end = min(s_len, s_len - d_off)
+                s_start = c_start + d_off
+                s_end = c_end + d_off
+                c_slices.append(slice(c_start, c_end))
+                s_slices.append(slice(s_start, s_end))
 
-                p_c_start = max(0, -d_off)
-                p_c_end = min(s_len, s_len - d_off)
+                # 1D separable count along axis d
+                c_vec = torch.arange(c_start, c_end, device=device)
+                cnt_vec = torch.clamp(c_vec + p_rad[d_idx], max=c_end - 1) - torch.clamp(c_vec - p_rad[d_idx], min=c_start) + 1
+                cnt_1d_list.append(cnt_vec.float())
 
-                i_start = max(c_start_d, p_c_start)
-                i_end = min(c_end_d, p_c_end)
+            c_idx = (slice(None), slice(None), *c_slices)
+            s_idx = (slice(None), slice(None), *s_slices)
 
-                inter_slices_c.append(slice(i_start, i_end))
-                inter_slices_ws.append(slice(i_start - c_start_d, i_end - c_start_d))
-                p_val_slices.append(slice(i_start + d_off, i_end + d_off))
+            if dim == 2:
+                cnt_diff_separable = (cnt_1d_list[0][:, None] * cnt_1d_list[1][None, :]).unsqueeze(0).unsqueeze(0)
+            else:
+                cnt_diff_separable = (cnt_1d_list[0][:, None, None] * cnt_1d_list[1][None, :, None] * cnt_1d_list[2][None, None, :]).unsqueeze(0).unsqueeze(0)
 
-            valid_region = all(s.stop > s.start for s in inter_slices_c)
-            if valid_region:
-                inter_idx_c = (slice(None), slice(None), *inter_slices_c)
-                inter_idx_ws = (slice(None), slice(None), *inter_slices_ws)
-                val_idx = (slice(None), slice(None), *p_val_slices)
-                patch_plan.append((n, inter_idx_c, inter_idx_ws, val_idx))
+            p_c_slices = (
+                slice(None), slice(None),
+                *[slice(c.start + p_rad[d], c.stop + p_rad[d]) for d, c in enumerate(c_slices)]
+            )
 
-        search_plan.append((c_idx, s_idx, p_c_slices, cnt_diff_separable, patch_plan))
+            patch_plan = []
+            for n, p_off in enumerate(patch_offsets):
+                tot_off = [off[d] + p_off[d] for d in range(dim)]
+                inter_slices_c = []
+                inter_slices_ws = []
+                p_val_slices = []
 
-    center_patch_plan = []
-    for n, p_off in enumerate(patch_offsets):
-        c_slices = []
-        v_slices = []
-        for d_idx, d_off in enumerate(p_off):
-            s_len = shape[d_idx]
-            c_start = max(0, -d_off)
-            c_end = min(s_len, s_len - d_off)
-            c_slices.append(slice(c_start, c_end))
-            v_slices.append(slice(c_start + d_off, c_end + d_off))
-        c_idx = (slice(None), slice(None), *c_slices)
-        v_idx = (slice(None), slice(None), *v_slices)
-        center_patch_plan.append((n, c_idx, v_idx))
+                for d_idx, d_off in enumerate(tot_off):
+                    s_len = shape[d_idx]
+                    c_start_d = c_slices[d_idx].start
+                    c_end_d = c_slices[d_idx].stop
 
-    accum_plan = []
-    for n, p_off in enumerate(patch_offsets):
-        out_slices = []
-        in_slices = []
-        for d_idx, d_off in enumerate(p_off):
-            s_len = shape[d_idx]
-            out_start = max(0, d_off)
-            out_end = min(s_len, s_len + d_off)
-            in_start = out_start - d_off
-            in_end = out_end - d_off
-            out_slices.append(slice(out_start, out_end))
-            in_slices.append(slice(in_start, in_end))
-        out_idx = (slice(None), slice(None), *out_slices)
-        in_idx = (slice(None), slice(None), *in_slices)
-        accum_plan.append((n, out_idx, in_idx))
+                    p_c_start = max(0, -d_off)
+                    p_c_end = min(s_len, s_len - d_off)
 
-    # -------------------------------------------------------------
-    # Step 1: Minimum Distance Calculation & Match Cache
-    # -------------------------------------------------------------
-    min_dist = torch.full_like(tensor, float("inf"))
-    match_cache = []
+                    i_start = max(c_start_d, p_c_start)
+                    i_end = min(c_end_d, p_c_end)
 
-    for m in range(num_search):
-        if m == center_m:
-            match_cache.append(None)
-            continue
-        c_idx, s_idx, _, _, _ = search_plan[m]
+                    inter_slices_c.append(slice(i_start, i_end))
+                    inter_slices_ws.append(slice(i_start - c_start_d, i_end - c_start_d))
+                    p_val_slices.append(slice(i_start + d_off, i_end + d_off))
 
-        s_in = tensor[s_idx]
-        c_mean_s = mean_t[c_idx]
-        s_mean_s = mean_t[s_idx]
-        c_var_s = var_t[c_idx]
-        s_var_s = var_t[s_idx]
+                valid_region = all(s.stop > s.start for s in inter_slices_c)
+                if valid_region:
+                    inter_idx_c = (slice(None), slice(None), *inter_slices_c)
+                    inter_idx_ws = (slice(None), slice(None), *inter_slices_ws)
+                    val_idx = (slice(None), slice(None), *p_val_slices)
+                    patch_plan.append((n, inter_idx_c, inter_idx_ws, val_idx))
 
-        cond_in = (s_in > 0) & (s_mean_s > epsilon) & (s_var_s > epsilon)
-        mr = c_mean_s / s_mean_s
-        mri = (max_val - c_mean_s) / (max_val - s_mean_s)
-        vr = c_var_s / s_var_s
+            search_plan.append((c_idx, s_idx, p_c_slices, cnt_diff_separable, patch_plan))
 
-        c1 = ((mr > mean_thresh) & (mr < mean_thresh_inv)) | ((mri > mean_thresh) & (mri < mean_thresh_inv))
-        c2 = (vr > var_thresh) & (vr < var_thresh_inv)
-        match = cond_in & c1 & c2
-        match_cache.append(match)
+        center_patch_plan = []
+        for n, p_off in enumerate(patch_offsets):
+            c_slices = []
+            v_slices = []
+            for d_idx, d_off in enumerate(p_off):
+                s_len = shape[d_idx]
+                c_start = max(0, -d_off)
+                c_end = min(s_len, s_len - d_off)
+                c_slices.append(slice(c_start, c_end))
+                v_slices.append(slice(c_start + d_off, c_end + d_off))
+            c_idx = (slice(None), slice(None), *c_slices)
+            v_idx = (slice(None), slice(None), *v_slices)
+            center_patch_plan.append((n, c_idx, v_idx))
 
-        cand_dist = local_noise_var[s_idx]
-        curr_min = min_dist[c_idx]
-        min_dist[c_idx] = torch.where(match, torch.minimum(curr_min, cand_dist), curr_min)
+        accum_plan = []
+        for n, p_off in enumerate(patch_offsets):
+            out_slices = []
+            in_slices = []
+            for d_idx, d_off in enumerate(p_off):
+                s_len = shape[d_idx]
+                out_start = max(0, d_off)
+                out_end = min(s_len, s_len + d_off)
+                in_start = out_start - d_off
+                in_end = out_end - d_off
+                out_slices.append(slice(out_start, out_end))
+                in_slices.append(slice(in_start, in_end))
+            out_idx = (slice(None), slice(None), *out_slices)
+            in_idx = (slice(None), slice(None), *in_slices)
+            accum_plan.append((n, out_idx, in_idx))
 
-    min_dist = torch.where(min_dist == 0.0, torch.ones_like(min_dist), min_dist)
+        # -------------------------------------------------------------
+        # Step 1: Minimum Distance Calculation & Match Cache
+        # -------------------------------------------------------------
+        min_dist = torch.full_like(tensor, float("inf"))
+        match_cache = []
 
-    # -------------------------------------------------------------
-    # Step 2: Patch Filtering & Accumulation
-    # -------------------------------------------------------------
-    weighted_avg = [torch.zeros_like(tensor) for _ in range(num_patch)]
-    sum_weights = torch.zeros_like(tensor)
-    max_weight = torch.zeros_like(tensor)
-    val_img = (tensor ** 2) if noise_model.lower() == "rician" else tensor
+        for m in range(num_search):
+            if m == center_m:
+                match_cache.append(None)
+                continue
+            c_idx, s_idx, _, _, _ = search_plan[m]
 
-    for m in range(num_search):
-        if m == center_m:
-            continue
-        c_idx, s_idx, p_c_slices, cnt_diff, patch_plan = search_plan[m]
-        match = match_cache[m]
+            s_in = tensor[s_idx]
+            c_mean_s = mean_t[c_idx]
+            s_mean_s = mean_t[s_idx]
+            c_var_s = var_t[c_idx]
+            s_var_s = var_t[s_idx]
 
-        p_diff_sq_buf.zero_()
-        p_diff_sq_buf[p_c_slices] = (res[s_idx] - res[c_idx]) ** 2
+            cond_in = (s_in > 0) & (s_mean_s > epsilon) & (s_var_s > epsilon)
+            mr = c_mean_s / s_mean_s
+            mri = (max_val - c_mean_s) / (max_val - s_mean_s)
+            vr = c_var_s / s_var_s
 
-        sum_diff = _box_filter_sum(p_diff_sq_buf, p_rad)[c_idx]
+            c1 = ((mr > mean_thresh) & (mr < mean_thresh_inv)) | ((mri > mean_thresh) & (mri < mean_thresh_inv))
+            c2 = (vr > var_thresh) & (vr < var_thresh_inv)
+            match = cond_in & c1 & c2
+            match_cache.append(match)
 
-        avg_dist = sum_diff / cnt_diff
-        min_d_s = min_dist[c_idx]
+            cand_dist = local_noise_var[s_idx]
+            curr_min = min_dist[c_idx]
+            min_dist[c_idx] = torch.where(match, torch.minimum(curr_min, cand_dist), curr_min)
 
-        w_s = torch.where(
-            match & (avg_dist <= 3.0 * min_d_s),
-            torch.exp(-avg_dist / min_d_s),
-            torch.zeros_like(avg_dist),
-        )
+        min_dist = torch.where(min_dist == 0.0, torch.ones_like(min_dist), min_dist)
 
-        curr_max_w = max_weight[c_idx]
-        max_weight[c_idx] = torch.maximum(curr_max_w, w_s)
+        # -------------------------------------------------------------
+        # Step 2: Patch Filtering & Accumulation
+        # -------------------------------------------------------------
+        weighted_avg = [torch.zeros_like(tensor) for _ in range(num_patch)]
+        sum_weights = torch.zeros_like(tensor)
+        max_weight = torch.zeros_like(tensor)
+        val_img = (tensor ** 2) if noise_model.lower() == "rician" else tensor
 
-        for n, inter_idx_c, inter_idx_ws, val_idx in patch_plan:
-            sub_w = w_s[inter_idx_ws]
-            sub_v = val_img[val_idx]
-            weighted_avg[n][inter_idx_c] += sub_w * sub_v
+        for m in range(num_search):
+            if m == center_m:
+                continue
+            c_idx, s_idx, p_c_slices, cnt_diff, patch_plan = search_plan[m]
+            match = match_cache[m]
 
-        sum_weights[c_idx] += w_s
-        match_cache[m] = None  # Free immediately
+            p_diff_sq_buf.zero_()
+            p_diff_sq_buf[p_c_slices] = (res[s_idx] - res[c_idx]) ** 2
 
-    del p_diff_sq_buf, match_cache
+            sum_diff = _box_filter_sum(p_diff_sq_buf, p_rad)[c_idx]
 
-    # Add center patch contribution
-    max_weight = torch.where(~c_valid | (max_weight == 0.0), torch.ones_like(max_weight), max_weight)
+            avg_dist = sum_diff / cnt_diff
+            min_d_s = min_dist[c_idx]
 
-    for n, c_idx, v_idx in center_patch_plan:
-        mw_s = max_weight[c_idx]
-        v_s = val_img[v_idx]
-        weighted_avg[n][c_idx] += mw_s * v_s
+            w_s = torch.where(
+                match & (avg_dist <= 3.0 * min_d_s),
+                torch.exp(-avg_dist / min_d_s),
+                torch.zeros_like(avg_dist),
+            )
 
-    sum_weights += max_weight
+            curr_max_w = max_weight[c_idx]
+            max_weight[c_idx] = torch.maximum(curr_max_w, w_s)
 
-    # -------------------------------------------------------------
-    # Step 3: Accumulate into Output & Count Tensors (In-place)
-    # -------------------------------------------------------------
-    output = torch.zeros_like(tensor)
-    count = torch.zeros_like(tensor)
-    sw_mask = sum_weights > 0
-    inv_sum_weights = torch.where(sw_mask, 1.0 / torch.clamp(sum_weights, min=1e-12), torch.zeros_like(sum_weights))
-    sw_mask_float = sw_mask.float()
+            for n, inter_idx_c, inter_idx_ws, val_idx in patch_plan:
+                sub_w = w_s[inter_idx_ws]
+                sub_v = val_img[val_idx]
+                weighted_avg[n][inter_idx_c] += sub_w * sub_v
 
-    for n, out_idx, in_idx in accum_plan:
-        est_n = weighted_avg[n].mul_(inv_sum_weights)
-        output[out_idx] += est_n[in_idx]
-        count[out_idx] += sw_mask_float[in_idx]
-        weighted_avg[n] = None  # Free immediately to minimize memory
+            sum_weights[c_idx] += w_s
+            match_cache[m] = None  # Free immediately
 
-    del weighted_avg, sum_weights, inv_sum_weights, sw_mask, sw_mask_float
+        del p_diff_sq_buf, match_cache
+
+        # Add center patch contribution
+        max_weight = torch.where(~c_valid | (max_weight == 0.0), torch.ones_like(max_weight), max_weight)
+
+        for n, c_idx, v_idx in center_patch_plan:
+            mw_s = max_weight[c_idx]
+            v_s = val_img[v_idx]
+            weighted_avg[n][c_idx] += mw_s * v_s
+
+        sum_weights += max_weight
+
+        # -------------------------------------------------------------
+        # Step 3: Accumulate into Output & Count Tensors (In-place)
+        # -------------------------------------------------------------
+        output = torch.zeros_like(tensor)
+        count = torch.zeros_like(tensor)
+        sw_mask = sum_weights > 0
+        inv_sum_weights = torch.where(sw_mask, 1.0 / torch.clamp(sum_weights, min=1e-12), torch.zeros_like(sum_weights))
+        sw_mask_float = sw_mask.float()
+
+        for n, out_idx, in_idx in accum_plan:
+            est_n = weighted_avg[n].mul_(inv_sum_weights)
+            output[out_idx] += est_n[in_idx]
+            count[out_idx] += sw_mask_float[in_idx]
+            weighted_avg[n] = None  # Free immediately to minimize memory
+
+        del weighted_avg, sum_weights, inv_sum_weights, sw_mask, sw_mask_float
 
     # -------------------------------------------------------------
     # Step 4: Normalization & Post-processing (Rician or Gaussian)
@@ -726,9 +753,19 @@ def denoise_image(
                 torch.device(device) if device is not None else get_default_device()
             )
 
+        zero_copy_tzyx = False
         if is_ants_image:
             actual_time_axis = 3
-            vol_txyz = np.moveaxis(ants_ref.numpy(), 3, 0)
+            raw_view = ants_ref.view() if hasattr(ants_ref, "view") else ants_ref.numpy()
+            view_t = raw_view.T
+            if view_t.flags["C_CONTIGUOUS"]:
+                zero_copy_tzyx = True
+                vol_txyz = view_t
+                p_rad_3d = p_rad_3d[::-1]
+                r_rad_3d = r_rad_3d[::-1]
+                spatial_spacing = spatial_spacing[::-1]
+            else:
+                vol_txyz = np.moveaxis(ants_ref.numpy(), 3, 0)
             T = int(vol_txyz.shape[0])
             spatial_shape = tuple(int(s) for s in vol_txyz.shape[1:])
         elif is_torch_tensor:
@@ -744,7 +781,7 @@ def denoise_image(
 
         shrink_eff = max(int(shrink_factor), 1)
         core_voxels = math.prod(math.ceil(s / shrink_eff) for s in spatial_shape)
-        chunk_batch_size = max(1, min(16, 16_777_216 // max(core_voxels, 1)))
+        chunk_batch_size = max(1, min(32, 25_165_824 // max(core_voxels, 1)))
 
         static_mask_t: Optional[torch.Tensor] = None
         dyn_mask_txyz = None
@@ -752,10 +789,14 @@ def denoise_image(
             mask_time_axis = 3 if is_ants_image else actual_time_axis
             if ants is not None and isinstance(mask, ants.ANTsImage):
                 if mask.dimension == 4:
-                    dyn_mask_txyz = np.moveaxis(mask.numpy(), 3, 0)
+                    m_raw = mask.view().T if hasattr(mask, "view") else np.transpose(mask.numpy(), (3, 2, 1, 0))
+                    dyn_mask_txyz = m_raw if zero_copy_tzyx else np.moveaxis(mask.numpy(), 3, 0)
                 else:
+                    m_arr = mask.view().T if (zero_copy_tzyx and hasattr(mask, "view")) else (
+                        mask.numpy().T if zero_copy_tzyx else mask.numpy()
+                    )
                     static_mask_t = (
-                        torch.from_numpy(mask.numpy().astype(np.float32))
+                        torch.from_numpy(np.ascontiguousarray(m_arr, dtype=np.float32))
                         .unsqueeze(0)
                         .unsqueeze(0)
                         .to(target_device)
@@ -767,15 +808,19 @@ def denoise_image(
                     else mask
                 )
                 if m_data.ndim == 4:
-                    dyn_mask_txyz = m_data.movedim(mask_time_axis, 0)
+                    m_moved = m_data.movedim(mask_time_axis, 0)
+                    dyn_mask_txyz = m_moved.permute(0, 3, 2, 1) if zero_copy_tzyx else m_moved
                 else:
-                    static_mask_t = m_data.float().unsqueeze(0).unsqueeze(0).to(target_device)
+                    m_spatial = m_data.permute(2, 1, 0) if zero_copy_tzyx else m_data
+                    static_mask_t = m_spatial.float().unsqueeze(0).unsqueeze(0).contiguous().to(target_device)
             elif isinstance(mask, np.ndarray):
                 if mask.ndim == 4:
-                    dyn_mask_txyz = np.moveaxis(mask, mask_time_axis, 0)
+                    m_moved = np.moveaxis(mask, mask_time_axis, 0)
+                    dyn_mask_txyz = np.transpose(m_moved, (0, 3, 2, 1)) if zero_copy_tzyx else m_moved
                 else:
+                    m_spatial = mask.T if zero_copy_tzyx else mask
                     static_mask_t = (
-                        torch.from_numpy(mask.astype(np.float32))
+                        torch.from_numpy(np.ascontiguousarray(m_spatial, dtype=np.float32))
                         .unsqueeze(0)
                         .unsqueeze(0)
                         .to(target_device)
@@ -833,11 +878,15 @@ def denoise_image(
         out_txyz = np.empty((T, *spatial_shape), dtype=np.float32)
         for t0 in range(0, T, chunk_batch_size):
             t1_idx = min(t0 + chunk_batch_size, T)
-            chunk_img_t = (
-                torch.from_numpy(np.ascontiguousarray(vol_txyz[t0:t1_idx], dtype=np.float32))
-                .unsqueeze(1)
-                .to(target_device)
-            )
+            chunk_src = vol_txyz[t0:t1_idx]
+            if chunk_src.dtype == np.float32 and chunk_src.flags["C_CONTIGUOUS"]:
+                chunk_img_t = torch.from_numpy(chunk_src).unsqueeze(1).to(target_device)
+            else:
+                chunk_img_t = (
+                    torch.from_numpy(np.ascontiguousarray(chunk_src, dtype=np.float32))
+                    .unsqueeze(1)
+                    .to(target_device)
+                )
             if dyn_mask_txyz is not None:
                 if isinstance(dyn_mask_txyz, torch.Tensor):
                     chunk_mask_t = (
@@ -848,13 +897,15 @@ def denoise_image(
                         .to(target_device)
                     )
                 else:
-                    chunk_mask_t = (
-                        torch.from_numpy(
-                            np.ascontiguousarray(dyn_mask_txyz[t0:t1_idx], dtype=np.float32)
+                    m_sub = dyn_mask_txyz[t0:t1_idx]
+                    if m_sub.dtype == np.float32 and m_sub.flags["C_CONTIGUOUS"]:
+                        chunk_mask_t = torch.from_numpy(m_sub).unsqueeze(1).to(target_device)
+                    else:
+                        chunk_mask_t = (
+                            torch.from_numpy(np.ascontiguousarray(m_sub, dtype=np.float32))
+                            .unsqueeze(1)
+                            .to(target_device)
                         )
-                        .unsqueeze(1)
-                        .to(target_device)
-                    )
             else:
                 chunk_mask_t = static_mask_t
 
@@ -871,6 +922,15 @@ def denoise_image(
             out_txyz[t0:t1_idx] = den_chunk[:, 0].detach().cpu().numpy()
             del chunk_img_t, den_chunk
 
+        if zero_copy_tzyx:
+            out_img = ants.from_numpy(
+                out_txyz.T,
+                origin=ants_ref.origin,
+                spacing=ants_ref.spacing,
+                direction=ants_ref.direction,
+            )
+            return out_img if ants_ref.pixeltype == "float" else out_img.clone(ants_ref.pixeltype)
+
         out_arr = np.ascontiguousarray(np.moveaxis(out_txyz, 0, actual_time_axis))
         if is_ants_image:
             out_img = ants.from_numpy(
@@ -879,18 +939,30 @@ def denoise_image(
                 spacing=ants_ref.spacing,
                 direction=ants_ref.direction,
             )
-            return out_img.clone(ants_ref.pixeltype)
+            return out_img if ants_ref.pixeltype == "float" else out_img.clone(ants_ref.pixeltype)
         return out_arr.astype(image.dtype, copy=False)
 
     # 2D or 3D image preparation
     spacing = img_spacing
+    p_rad = _parse_radius(p, dim)
+    r_rad = _parse_radius(r, dim)
+    zero_copy_3d = False
     if is_ants_image:
         orig_shape = ants_ref.shape
         if device is None:
             device = get_default_device()
         elif isinstance(device, str):
             device = torch.device(device)
-        img_t = torch.from_numpy(ants_ref.numpy().astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
+        raw_view_3d = ants_ref.view().T if (dim == 3 and hasattr(ants_ref, "view")) else None
+        if raw_view_3d is not None and raw_view_3d.flags["C_CONTIGUOUS"]:
+            zero_copy_3d = True
+            p_rad = p_rad[::-1]
+            r_rad = r_rad[::-1]
+            spacing = img_spacing[::-1]
+            src_3d = raw_view_3d if raw_view_3d.dtype == np.float32 else np.ascontiguousarray(raw_view_3d, dtype=np.float32)
+            img_t = torch.from_numpy(src_3d).unsqueeze(0).unsqueeze(0).to(device)
+        else:
+            img_t = torch.from_numpy(ants_ref.numpy().astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
     elif is_torch_tensor:
         if is_batched:
             img_t = orig_tensor.float()
@@ -911,21 +983,30 @@ def denoise_image(
             device = torch.device(device)
         img_t = torch.from_numpy(image.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
 
-    p_rad = _parse_radius(p, dim)
-    r_rad = _parse_radius(r, dim)
-
     # Parse mask
     mask_t = None
     if mask is not None:
         if ants is not None and isinstance(mask, ants.ANTsImage):
-            mask_t = torch.from_numpy(mask.numpy().astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
+            if zero_copy_3d:
+                m_raw_3d = mask.view().T if hasattr(mask, "view") else mask.numpy().T
+                m_src_3d = m_raw_3d if (m_raw_3d.dtype == np.float32 and m_raw_3d.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(m_raw_3d, dtype=np.float32)
+                mask_t = torch.from_numpy(m_src_3d).unsqueeze(0).unsqueeze(0).to(device)
+            else:
+                mask_t = torch.from_numpy(mask.numpy().astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
         elif isinstance(mask, torch.Tensor):
             if mask.ndim > 3 and mask.shape[0] == 1 and mask.shape[1] == 1:
-                mask_t = mask.float().to(device)
+                m_in = mask.float()
+                if zero_copy_3d:
+                    m_in = m_in.permute(0, 1, 4, 3, 2).contiguous()
+                mask_t = m_in.to(device)
             else:
-                mask_t = mask.float().unsqueeze(0).unsqueeze(0).to(device)
+                m_in = mask.float()
+                if zero_copy_3d and m_in.ndim == 3:
+                    m_in = m_in.permute(2, 1, 0).contiguous()
+                mask_t = m_in.unsqueeze(0).unsqueeze(0).to(device)
         elif isinstance(mask, np.ndarray):
-            mask_t = torch.from_numpy(mask.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
+            m_arr_3d = np.ascontiguousarray(mask.T, dtype=np.float32) if zero_copy_3d else mask.astype(np.float32)
+            mask_t = torch.from_numpy(m_arr_3d).unsqueeze(0).unsqueeze(0).to(device)
 
     denoised_t = _run_denoise_spatial_batch(
         img_t,
@@ -940,13 +1021,15 @@ def denoise_image(
 
     if is_ants_image:
         out_arr = denoised_t.squeeze(0).squeeze(0).detach().cpu().numpy()
+        if zero_copy_3d:
+            out_arr = out_arr.T
         out_img = ants.from_numpy(
             out_arr,
             origin=ants_ref.origin,
             spacing=ants_ref.spacing,
             direction=ants_ref.direction,
         )
-        return out_img.clone(ants_ref.pixeltype)
+        return out_img if ants_ref.pixeltype == "float" else out_img.clone(ants_ref.pixeltype)
     elif is_torch_tensor:
         res_t = denoised_t.to(dtype=orig_tensor.dtype)
         if orig_tensor.ndim <= len(orig_shape):
