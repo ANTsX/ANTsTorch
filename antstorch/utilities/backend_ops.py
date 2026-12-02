@@ -7,11 +7,19 @@ Each ``run_*`` function calls either the ANTsPy (C++) function or its ANTsTorch
 
 from __future__ import annotations
 
+import importlib.util
+import logging
+import os
+import tempfile
 import warnings
 
 import ants
+import numpy as np
 
 from .backend_manager import resolve_backend
+
+_logger = logging.getLogger(__name__)
+_SYNTX_ENCOURAGEMENT_EMITTED = False
 
 # ants.registration transform names -> ANTsTorch transform models.
 # The "Quick" presets map to the nearest ANTsTorch model: the result is
@@ -65,10 +73,96 @@ def run_denoise(image, mask=None, shrink_factor=1, *, backend=None, device=None)
     return ants.denoise_image(image, mask, shrink_factor=shrink_factor)
 
 
+def _emit_syntx_encouragement(*, verbose: bool = False) -> None:
+    """Emit a one-time informational note when optional ``syntx`` acceleration is unavailable."""
+    global _SYNTX_ENCOURAGEMENT_EMITTED
+    if _SYNTX_ENCOURAGEMENT_EMITTED:
+        return
+    _SYNTX_ENCOURAGEMENT_EMITTED = True
+    msg = (
+        "Optional package 'syntx' is not installed; install 'antstorch[syntx]' "
+        "(or 'pip install syntx') to accelerate affine and deformable registration "
+        "with fused Metal/CUDA kernels."
+    )
+    _logger.info(msg)
+    if verbose:
+        print(f"[antstorch] {msg}")
+
+
+def _load_optional_syntx(fixed, moving, fallback_fn, *, verbose: bool = False):
+    """Return the optional ``syntx`` module when eligible for delegation, else ``None``."""
+    if os.environ.get("ANTSTORCH_USE_SYNTX", "1").strip().lower() in ("0", "false", "no"):
+        return None
+    if not (isinstance(fixed, ants.ANTsImage) and isinstance(moving, ants.ANTsImage)):
+        return None
+    if not getattr(fallback_fn, "__module__", "").startswith("antstorch."):
+        return None
+    try:
+        spec = importlib.util.find_spec("syntx")
+    except (ValueError, ImportError):
+        spec = None
+    if spec is None:
+        _emit_syntx_encouragement(verbose=verbose)
+        return None
+    try:
+        import syntx  # optional acceleration backend; antstorch has zero hard dependency on syntx
+
+        return syntx
+    except ImportError:
+        _emit_syntx_encouragement(verbose=verbose)
+        return None
+
+
+def _chain_disp_to_ants_image(field) -> ants.ANTsImage:
+    """Convert a ``syntx.transforms.ContinuousField`` displacement volume into an ANTs vector image."""
+    arr = field.tensor[0].permute(3, 2, 1, 0).contiguous().detach().cpu().numpy().astype(np.float32, copy=False)
+    return ants.from_numpy(
+        np.ascontiguousarray(arr),
+        origin=field.origin,
+        spacing=field.spacing,
+        direction=field.direction,
+        has_components=True,
+    )
+
+
+def _syntx_greedy_to_in_memory_layout(res: dict, fixed: ants.ANTsImage) -> dict:
+    """Populate ``fwdtransforms`` / ``invtransforms`` with in-memory ``ANTsImage`` warps + ``.mat`` affine."""
+    from syntx.spatial import export_ants_affine_transform
+
+    fwd_chain = res.get("fwd_chain")
+    inv_chain = res.get("inv_chain")
+    fwd_els = list(getattr(fwd_chain, "elements", ()) or ())
+    inv_els = list(getattr(inv_chain, "elements", ()) or ())
+
+    fwd_disp = next((_chain_disp_to_ants_image(el.field) for el in fwd_els if el.kind == "displacement" and el.field is not None), None)
+    inv_disp = next((_chain_disp_to_ants_image(el.field) for el in inv_els if el.kind == "inverse_displacement" and el.field is not None), None)
+    aff_el = next((el for el in fwd_els if el.kind in ("affine", "rigid") and el.matrix is not None), None)
+
+    aff_file = None
+    if aff_el is not None:
+        m_phys = np.asarray(aff_el.matrix, dtype=np.float64)
+        t_phys = np.asarray(aff_el.offset, dtype=np.float64)
+        if aff_el.center is not None:
+            c_phys = np.asarray(aff_el.center, dtype=np.float64)
+            t_phys = t_phys + c_phys - m_phys @ c_phys
+        aff_file = tempfile.NamedTemporaryFile(suffix=".mat", delete=False).name
+        export_ants_affine_transform(m_phys, t_phys, dim=int(fixed.dimension), filename=aff_file)
+
+    if fwd_disp is None:
+        raise RuntimeError("syntx.greedy(write_transforms=False) did not populate fwd_chain displacement field")
+
+    res["fwdtransforms"] = [fwd_disp, aff_file] if aff_file is not None else [fwd_disp]
+    if inv_disp is not None:
+        res["invtransforms"] = [aff_file, inv_disp] if aff_file is not None else [inv_disp]
+    elif aff_file is not None:
+        res["invtransforms"] = [aff_file]
+    return res
+
+
 def _antstorch_registration(
     fixed, moving, mapped, device, verbose, *, in_memory_transforms: bool = False
 ):
-    """Run ``mapped`` (a value of ``_SYN_TRANSFORM_MAP``) with an ANTsTorch engine.
+    """Run ``mapped`` (a value of ``_SYN_TRANSFORM_MAP``) with optional ``syntx`` or ANTsTorch engine.
 
     All engines return ``warpedmovout``, ``fwdtransforms`` and ``invtransforms``
     in the ``ants.registration`` layout (``fwd = [warp, affine]`` and
@@ -82,10 +176,28 @@ def _antstorch_registration(
     if mapped == "Affine":
         from ..syn.robust_affine import robust_affine
 
+        syntx_mod = _load_optional_syntx(fixed, moving, robust_affine, verbose=verbose)
+        if syntx_mod is not None:
+            return syntx_mod.robust_affine(
+                fixed, moving, mode="auto", device=str(device), verbose=verbose, write_transforms=True
+            )
         return robust_affine(fixed, moving, mode="auto", device=str(device), verbose=verbose)
     if mapped == "SyN":
         from ..greedy import greedy_registration
 
+        syntx_mod = _load_optional_syntx(fixed, moving, greedy_registration, verbose=verbose)
+        if syntx_mod is not None and int(fixed.dimension) == 3:
+            res = syntx_mod.greedy(
+                fixed,
+                moving,
+                return_inverse=True,
+                write_transforms=not in_memory_transforms,
+                device=str(device),
+                verbose=verbose,
+            )
+            if in_memory_transforms:
+                return _syntx_greedy_to_in_memory_layout(res, fixed)
+            return res
         extra_kw = {"in_memory_transforms": True} if in_memory_transforms else {}
         return greedy_registration(
             fixed, moving, return_inverse=True, device=str(device), verbose=verbose, **extra_kw

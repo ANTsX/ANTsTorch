@@ -202,10 +202,9 @@ def nbm_labeling(t1,
         pred0 = np.concatenate([out0_1.cpu().numpy(), out0_2.cpu().numpy()], axis=0)
 
     nbm_labels = sorted((*nbm_lateral_labels, *nbm_lateral_left_labels, *nbm_lateral_right_labels))
-    probability_images = [None] * len(labels)
- 
-    for i in range(len(nbm_labels)):
-        label = nbm_labels[i]
+    cropped_probs = []
+
+    for label in nbm_labels:
         if label == 0:
             probability_array = pred1[0, 0, :, :, :]
             probability_array_flipped = np.flip(pred1[1, 0, :, :, :], axis=0)
@@ -216,23 +215,48 @@ def nbm_labeling(t1,
                 left_index = nbm_lateral_left_labels.index(label)
                 right_label = nbm_lateral_right_labels[left_index]
                 label_flipped_index = nbm_labels.index(right_label)
-            else:    
+            else:
                 right_index = nbm_lateral_right_labels.index(label)
                 left_label = nbm_lateral_left_labels[right_index]
                 label_flipped_index = nbm_labels.index(left_label)
             probability_array_flipped = np.flip(pred1[1, label_flipped_index, :, :, :], axis=0)
 
-        probability_image = ants.from_numpy_like(0.5 * (probability_array + probability_array_flipped), t1_cropped)
-        probability_image = ants.apply_transforms(fixed=t1,
-             moving=probability_image,
-             transformlist=invtransforms,
-             whichtoinvert=[True] * len(invtransforms), interpolator="linear", singleprecision=True, verbose=verbose)
-        probability_images[i] = probability_image
-   
-    image_matrix = ants.image_list_to_matrix(probability_images, t1 * 0 + 1)
-    segmentation_matrix = np.argmax(image_matrix, axis=0)
-    segmentation_image = ants.matrix_to_images(
-        np.expand_dims(segmentation_matrix, axis=0), t1 * 0 + 1)[0]
+        cropped_probs.append((0.5 * (probability_array + probability_array_flipped)).astype(np.float32, copy=False))
+
+    if getattr(ants.apply_transforms, "__module__", "").startswith("ants"):
+        from ._resample_ops import batch_apply_transforms_channels
+
+        warped_probs = batch_apply_transforms_channels(
+            fixed=t1,
+            moving_ref=t1_cropped,
+            channels_xyz=np.stack(cropped_probs, axis=0),
+            transformlist=invtransforms,
+            whichtoinvert=[True] * len(invtransforms),
+            device=device,
+            interpolator="linear",
+            return_ants_images=False,
+        )
+        probability_images = [
+            ants.from_numpy_like(np.ascontiguousarray(warped_probs[i]), t1)
+            for i in range(len(nbm_labels))
+        ]
+    else:
+        probability_images = [
+            ants.apply_transforms(
+                fixed=t1,
+                moving=ants.from_numpy_like(np.ascontiguousarray(arr), t1_cropped),
+                transformlist=invtransforms,
+                whichtoinvert=[True] * len(invtransforms),
+                interpolator="linear",
+                singleprecision=True,
+                verbose=verbose,
+            )
+            for arr in cropped_probs
+        ]
+        warped_probs = np.stack([im.numpy() for im in probability_images], axis=0)
+
+    segmentation_matrix = np.argmax(warped_probs, axis=0).astype(np.float32)
+    segmentation_image = ants.from_numpy_like(np.ascontiguousarray(segmentation_matrix), t1)
 
     return_dict = {'segmentation_image' : segmentation_image,
                    'probability_images' : probability_images}

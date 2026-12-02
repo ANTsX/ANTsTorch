@@ -279,36 +279,58 @@ def deep_atropos(
     # ----------------------------
     # Reconstruct prob maps and warp back if needed
     # ----------------------------
-    probability_images = []
-    for i, cname in enumerate(classes):
-        if verbose:
-            print("Reconstructing image", cname)
-
-        recon = ants.reconstruct_image_from_patches(
+    recon_images = [
+        ants.reconstruct_image_from_patches(
             predicted_data[..., i],
             domain_image=hcp_t1_template,
-            stride_length=stride_length
+            stride_length=stride_length,
         )
+        for i in range(n_classes)
+    ]
 
-        if do_preprocessing:
-            # Map back to native space of T1
-            recon_native = ants.apply_transforms(
-                fixed=input_images[0],
-                moving=recon,
-                transformlist=reg['invtransforms'],
-                whichtoinvert=[True],
-                interpolator="linear",
-                verbose=verbose
+    if do_preprocessing:
+        if getattr(ants.apply_transforms, "__module__", "").startswith("ants"):
+            from ._resample_ops import batch_apply_transforms_channels
+
+            inv_tx = reg["invtransforms"]
+            channels_xyz = np.stack(
+                [im.numpy().astype(np.float32, copy=False) for im in recon_images],
+                axis=0,
             )
-            probability_images.append(recon_native)
+            warped_probs = batch_apply_transforms_channels(
+                fixed=input_images[0],
+                moving_ref=hcp_t1_template,
+                channels_xyz=channels_xyz,
+                transformlist=inv_tx,
+                whichtoinvert=[True] * len(inv_tx),
+                device=device,
+                interpolator="linear",
+                return_ants_images=False,
+            )
+            probability_images = [
+                ants.from_numpy_like(np.ascontiguousarray(warped_probs[i]), input_images[0])
+                for i in range(n_classes)
+            ]
+            del channels_xyz
         else:
-            probability_images.append(recon)
+            probability_images = [
+                ants.apply_transforms(
+                    fixed=input_images[0],
+                    moving=recon_images[i],
+                    transformlist=reg["invtransforms"],
+                    whichtoinvert=[True],
+                    interpolator="linear",
+                    verbose=verbose,
+                )
+                for i in range(n_classes)
+            ]
+            warped_probs = np.stack([im.numpy() for im in probability_images], axis=0)
+    else:
+        probability_images = recon_images
+        warped_probs = np.stack([im.numpy() for im in probability_images], axis=0)
 
-    image_matrix = ants.image_list_to_matrix(probability_images, input_images[0] * 0 + 1)
-    segmentation_matrix = np.argmax(image_matrix, axis=0)
-    segmentation_image = ants.matrix_to_images(
-        np.expand_dims(segmentation_matrix, axis=0), input_images[0] * 0 + 1
-    )[0]
+    segmentation_matrix = np.argmax(warped_probs, axis=0).astype(np.float32)
+    segmentation_image = ants.from_numpy_like(np.ascontiguousarray(segmentation_matrix), input_images[0])
 
     return_dict = {
         "segmentation_image": segmentation_image,
