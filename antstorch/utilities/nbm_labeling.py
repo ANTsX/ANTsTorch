@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import numpy as np
 import ants
+from ._cropping import crop_image_from_center_point
 import torch
 import torch.nn as nn
 
@@ -138,7 +139,7 @@ def nbm_labeling(t1,
 
     t1_preprocessed = ants.rank_intensity(t1_preprocessed)
 
-    t1_cropped = ants.crop_image_from_center_point(t1_preprocessed, center_of_mass, cropped_template_size)
+    t1_cropped = crop_image_from_center_point(t1_preprocessed, center_of_mass, cropped_template_size)
 
     ################################
     # Build model and load weights

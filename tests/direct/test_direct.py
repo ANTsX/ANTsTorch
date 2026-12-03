@@ -24,6 +24,9 @@ def _synthetic_tensors(size=12):
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
 def test_direct_mps_without_native_3d_sampling(monkeypatch):
     monkeypatch.setenv("ANTSTORCH_MPS_GRID_SAMPLE", "native")
+    # The fused Metal/CUDA DiReCT kernels bypass grid_sample on MPS float32 3-D; disable them so the
+    # CPU-fallback path of _torch_compat.grid_sample is what gets exercised.
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "1")
     from antstorch import _torch_compat
 
     original = _torch_compat.F.grid_sample

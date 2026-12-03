@@ -21,6 +21,23 @@ def _require_central_pyramid():
         pytest.skip("syntx < 6.2: greedy has no central pyramid (antstorch.greedy ports the newer one)")
 
 
+# antstorch.greedy is aligned with syntx 6.44 (canonical_2026_11_20); syntx.greedy changed substantially
+# afterwards (fused kernels, TransformChain, ...), so bitwise parity is only defined against 6.44.x/6.45.x.
+_PARITY_SYNTX = ((6, 44), (6, 46))
+
+
+def _require_parity_syntx_version():
+    import re
+    from importlib.metadata import version
+    try:
+        v = tuple(int(x) for x in re.findall(r"\d+", version("syntx"))[:2])
+    except Exception:
+        pytest.skip("syntx version unknown")
+    lo, hi = _PARITY_SYNTX
+    if not (lo <= v < hi):
+        pytest.skip(f"syntx {version('syntx')} installed; greedy parity is defined against syntx 6.44.x-6.45.x")
+
+
 def _corr(a, b):
     return float(np.corrcoef(a.numpy().ravel(), b.numpy().ravel())[0, 1])
 
@@ -64,6 +81,7 @@ def test_parity_with_syntx_greedy_cpu():
     """Same inputs, no affine: the displacement fields are identical (bit for bit on CPU)."""
     sg = pytest.importorskip("syntx.greedy", reason="syntx not installed")
     _require_central_pyramid()
+    _require_parity_syntx_version()
     fx, mv = _blob((0, 0)), _blob((3, -2))
     kw = dict(reg_iterations=[20, 10, 5], initial_transform=False, device="cpu")
     a = greedy_registration(fx, mv, **kw)
@@ -80,6 +98,7 @@ def test_parity_with_syntx_greedy_cpu_anisotropic():
     """Anisotropic spacing and a moving image on its own grid exercise the spacing-aware 'deformable' pyramid."""
     sg = pytest.importorskip("syntx.greedy", reason="syntx not installed")
     _require_central_pyramid()
+    _require_parity_syntx_version()
     fx = _blob((0, 0), shape=(40, 44, 24)); fx.set_spacing((1.0, 1.0, 3.0))
     mv = _blob((2, -2), shape=(36, 40, 22)); mv.set_spacing((1.2, 1.2, 3.3))
     kw = dict(reg_iterations=[6, 4, 3], initial_transform=False, device="cpu")

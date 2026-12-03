@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import ants
+from ._cropping import crop_image_from_center_point
 from .backend_ops import run_n4, run_registration
 import torch
 import torch.nn as nn
@@ -203,8 +204,8 @@ def cit168_labeling(t1,
                                             
     center_of_mass = list(ants.get_center_of_mass(ants.threshold_image(template_priors, 0, 0, 0, 1)))
     center_of_mass[1] = center_of_mass[1] + 10.0
-    t1_cropped = ants.crop_image_from_center_point(t1_preprocessed, center_of_mass, cropped_template_size)
-    template_priors_cropped = ants.crop_image_from_center_point(template_priors, center_of_mass, cropped_template_size)
+    t1_cropped = crop_image_from_center_point(t1_preprocessed, center_of_mass, cropped_template_size)
+    template_priors_cropped = crop_image_from_center_point(template_priors, center_of_mass, cropped_template_size)
      
     ################################
     # Build model and load weights

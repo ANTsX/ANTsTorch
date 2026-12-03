@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import re
 import tempfile
 import warnings
 
@@ -89,6 +90,22 @@ def _emit_syntx_encouragement(*, verbose: bool = False) -> None:
         print(f"[antstorch] {msg}")
 
 
+# syntx.greedy / syntx.robust_affine gained ``write_transforms=`` and the in-memory
+# ``fwd_chain`` / ``inv_chain`` results in syntx 6.46.0; older versions raise TypeError.
+_SYNTX_MIN_DELEGATION = (6, 46)
+
+
+def _syntx_version() -> tuple:
+    """Installed syntx version as an int tuple, ``(0,)`` when unknown."""
+    try:
+        from importlib.metadata import version
+
+        parts = re.findall(r"\d+", version("syntx"))[:3]
+        return tuple(int(x) for x in parts) or (0,)
+    except Exception:
+        return (0,)
+
+
 def _load_optional_syntx(fixed, moving, fallback_fn, *, verbose: bool = False):
     """Return the optional ``syntx`` module when eligible for delegation, else ``None``."""
     if os.environ.get("ANTSTORCH_USE_SYNTX", "1").strip().lower() in ("0", "false", "no"):
@@ -103,6 +120,13 @@ def _load_optional_syntx(fixed, moving, fallback_fn, *, verbose: bool = False):
         spec = None
     if spec is None:
         _emit_syntx_encouragement(verbose=verbose)
+        return None
+    if _syntx_version() < _SYNTX_MIN_DELEGATION:
+        if verbose:
+            logging.getLogger(__name__).info(
+                "installed syntx is older than %s (no write_transforms / fwd_chain API); "
+                "using the antstorch implementation.", ".".join(map(str, _SYNTX_MIN_DELEGATION))
+            )
         return None
     try:
         import syntx  # optional acceleration backend; antstorch has zero hard dependency on syntx
