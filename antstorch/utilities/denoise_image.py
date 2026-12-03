@@ -131,10 +131,16 @@ def _discrete_gaussian_nd(
     """
     Separable N-dimensional Discrete Gaussian filter matching ITK's
     `DiscreteGaussianImageFilter` with modified Bessel kernels K_n = ive(n, var).
+
+    Each 1-D pass is a weighted sum of ``2*r+1`` shifted views (as in
+    ``_box_filter_sum``) instead of ``F.conv2d``/``F.conv3d``. The per-voxel
+    summation order is then fixed and independent of the batch size: on x86
+    CPUs oneDNN selects a different conv3d algorithm for N=1 than for N=18,
+    which made batched 4-D Rician denoising differ from per-volume 3-D
+    denoising by ~1e-4. It also avoids conv3d's per-call overhead on MPS.
     """
     dim = len(spacing)
     out = tensor
-    device = tensor.device
 
     for i in range(dim):
         var_vox = float(variance) / float(spacing[i] ** 2)
@@ -144,18 +150,17 @@ def _discrete_gaussian_nd(
         n = np.arange(-r, r + 1)
         k = scipy.special.ive(n, var_vox)
         k = k / k.sum()
-        k_t = torch.from_numpy(k).to(device=device, dtype=tensor.dtype)
-
-        shape = [1, 1] + [1] * dim
-        shape[2 + i] = 2 * r + 1
-        k_t = k_t.view(*shape)
+        # Same weights the conv kernel used (rounded to the tensor dtype).
+        weights = torch.from_numpy(k).to(dtype=tensor.dtype).tolist()
 
         radii_i = tuple(r if j == i else 0 for j in range(dim))
         out = _replicate_pad_spatial(out, radii_i)
-        if dim == 2:
-            out = F.conv2d(out, k_t)
-        elif dim == 3:
-            out = F.conv3d(out, k_t)
+        axis = 2 + i
+        out_len = out.shape[axis] - 2 * r
+        acc = out.narrow(axis, 0, out_len) * weights[0]
+        for j in range(1, 2 * r + 1):
+            acc.add_(out.narrow(axis, j, out_len), alpha=weights[j])
+        out = acc
 
     return out
 

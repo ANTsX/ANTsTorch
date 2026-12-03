@@ -95,6 +95,8 @@ def test_run_registration_opt_out_env_uses_antstorch(monkeypatch):
 def test_run_registration_delegates_to_syntx_with_in_memory_parity(tmp_path):
     if importlib.util.find_spec("syntx") is None:
         pytest.skip("Optional syntx not installed")
+    if backend_ops._syntx_version() < backend_ops._SYNTX_MIN_DELEGATION:
+        pytest.skip("installed syntx predates the write_transforms / fwd_chain API (syntx >= 6.46)")
     fx, mv = _synthetic_3d_pair()
     reg_mem = backend_ops.run_registration(
         fx, mv, "SyN", backend="antstorch", device="cpu", write_transforms_to_disk=False
