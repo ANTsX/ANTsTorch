@@ -305,7 +305,7 @@ def test_nbm_labeling_batched_warp_and_argmax_parity(tmp_path, monkeypatch):
     monkeypatch.setattr(utils_pkg, "get_pretrained_network", lambda name: str(tmp_path / "nbm.pt"))
     monkeypatch.setattr(arch_pkg, "create_unet_model_3d", lambda **kw: _DummyUNet(kw["number_of_outputs"]))
     monkeypatch.setattr(torch, "load", lambda *a, **k: {}, raising=False)
-    monkeypatch.setattr(ants, "crop_image_from_center_point", lambda im, com, size: im)
+    monkeypatch.setattr(nbm_mod, "crop_image_from_center_point", lambda im, com, size: im)
     monkeypatch.setattr(ants, "rank_intensity", lambda im: im)
 
     out_batched = nbm_mod.nbm_labeling(
