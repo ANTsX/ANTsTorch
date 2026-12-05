@@ -204,6 +204,9 @@ class HybridViewSpec:
     resample: str = "linear"
     intensity: str = "to01"
     dequantize: int = 0
+    pcf: Optional[bool] = None
+    pcf_alpha: Optional[float] = None
+    pcf_dims: Optional[int] = None
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "HybridViewSpec":
@@ -240,7 +243,24 @@ class HybridViewSpec:
             resample=str(raw.get("resample", "linear")),
             intensity=str(raw.get("intensity", "to01")).lower(),
             dequantize=int(raw.get("dequantize", 0) or 0),
+            pcf=(None if raw.get("pcf") is None else bool(raw["pcf"])),
+            pcf_alpha=_optional_float(raw.get("pcf_alpha")),
+            pcf_dims=(None if raw.get("pcf_dims") is None else int(raw["pcf_dims"])),
         )
+        if spec.pcf_alpha is not None and spec.pcf_alpha < 0.0:
+            raise ValueError(f"View {name!r}: pcf_alpha must be >= 0; got {spec.pcf_alpha}.")
+        if spec.pcf_dims is not None and spec.pcf_dims < 1:
+            raise ValueError(f"View {name!r}: pcf_dims must be >= 1; got {spec.pcf_dims}.")
+        if "pcf_alpha" in spec.model and spec.model["pcf_alpha"] is not None:
+            if float(spec.model["pcf_alpha"]) < 0.0:
+                raise ValueError(
+                    f"View {name!r}: model.pcf_alpha must be >= 0; got {spec.model['pcf_alpha']}."
+                )
+        if "pcf_dims" in spec.model and spec.model["pcf_dims"] is not None:
+            if int(spec.model["pcf_dims"]) < 1:
+                raise ValueError(
+                    f"View {name!r}: model.pcf_dims must be >= 1; got {spec.model['pcf_dims']}."
+                )
         if spec.dequantize:
             if kind not in ("image2d", "image3d") or spec.intensity != "none":
                 raise ValueError(
@@ -424,13 +444,17 @@ def _save_hybrid_metric_plots(csv_path: Path, out_dir: Path) -> None:
              "validation bits per dimension", "val_bpd_by_view.png"),
             ([c for c in ("grad_norm",) if c in frame and frame[c].notna().sum() >= 2],
              "gradient norm before clipping", "grad_norm.png"),
+            ([c for c in frame if c.startswith("pcf_") and c != "pcf_weight" and frame[c].notna().sum() >= 2],
+             "PCF penalty (bits per dimension)", "pcf_by_view.png"),
         ]
         for columns, ylabel, filename in plot_groups:
             if not columns:
                 continue
             figure, axis = plt.subplots()
             for column in columns:
-                axis.plot(frame["iter"], frame[column], label=column)
+                valid = frame[column].notna()
+                if valid.any():
+                    axis.plot(frame.loc[valid, "iter"], frame.loc[valid, column], label=column)
             axis.set_xlabel("iteration")
             axis.set_ylabel(ylabel)
             axis.legend()
@@ -1201,11 +1225,22 @@ class HybridLAMNrTrainer:
                 ])
         self.align_mgr = LatentAlignmentLossManager(args, self.projectors, self.dev)
 
-        # Principal component flow penalty (antstorch/lamnr_flows/misc/pcf_terms.py): applied to
-        # every view unless its config sets "pcf": false. Computed in a separate float32 pass.
-        self.pcf_on = float(getattr(args, "pcf_alpha", 0.0)) > 0.0
+        # Principal component flow penalty (antstorch/lamnr_flows/misc/pcf_terms.py): applied per
+        # view using optional per-view "pcf", "pcf_alpha", and "pcf_dims" overrides in the view
+        # config (top-level or inside "model"), falling back to --pcf-alpha and --pcf-dims.
+        global_pcf_alpha = float(getattr(args, "pcf_alpha", 0.0))
+        if global_pcf_alpha < 0.0:
+            raise ValueError(f"--pcf-alpha must be >= 0; got {global_pcf_alpha}.")
+        self.view_pcf_alphas = [self._view_pcf_alpha(view) for view in self.views]
+        self.view_pcf_dims = [self._view_pcf_dims(view) for view in self.views]
+        self.pcf_on = any(alpha > 0.0 for alpha in self.view_pcf_alphas)
         self.pcf_every = max(1, int(getattr(args, "pcf_every", 1)))
         self._last_pcf: Optional[float] = None
+        self._last_pcf_by_view: List[float] = [float("nan")] * len(self.views)
+        if global_pcf_alpha > 0.0 and not self.pcf_on:
+            raise ValueError(
+                "--pcf-alpha > 0 but every view disables PCF (\"pcf\": false or \"pcf_alpha\": 0)."
+            )
         if self.pcf_on:
             if int(args.pcf_dims) < 1:
                 raise ValueError("--pcf-dims must be >= 1.")
@@ -1214,8 +1249,6 @@ class HybridLAMNrTrainer:
                     "--pcf-alpha is not supported with torchrun/DDP in the hybrid trainer yet "
                     "(the penalty runs outside DDP's forward); use a single process."
                 )
-            if not any(bool(self._cfg(view, "pcf", True)) for view in self.views):
-                raise ValueError("--pcf-alpha > 0 but every view sets \"pcf\": false.")
 
         self.s_nll = self.s_align = None
         parameters = list(self.models.parameters())
@@ -1266,6 +1299,7 @@ class HybridLAMNrTrainer:
             columns.append("grad_norm")   # total gradient norm before clipping
             if self.pcf_on:
                 columns.extend(["pcf", "pcf_weight"])
+                columns.extend(f"pcf_{view.name}" for view in self.views)
             if not self.metrics_path.exists():
                 self.metrics_path.write_text(",".join(columns) + "\n")
             else:
@@ -1415,6 +1449,11 @@ class HybridLAMNrTrainer:
                         {**SIGNAL_AUGMENTATION_DEFAULTS, **view.augmentation}
                         if not self.args.disable_augmentation else "disabled",
                     )
+            if self.pcf_on:
+                add(
+                    f"view[{index}] pcf alpha / dims",
+                    f"{self.view_pcf_alphas[index]} / {self.view_pcf_dims[index]}",
+                )
             add(f"view[{index}] model", view.model)
 
         rows.append("-" * 72)
@@ -1422,6 +1461,39 @@ class HybridLAMNrTrainer:
 
     def _cfg(self, view: HybridViewSpec, name: str, default: Any) -> Any:
         return view.model.get(name, default)
+
+    def _view_pcf_alpha(self, view: HybridViewSpec) -> float:
+        enabled = view.pcf if view.pcf is not None else bool(self._cfg(view, "pcf", True))
+        if not enabled:
+            return 0.0
+        override = (
+            view.pcf_alpha
+            if view.pcf_alpha is not None
+            else self._cfg(view, "pcf_alpha", None)
+        )
+        alpha = (
+            float(getattr(self.args, "pcf_alpha", 0.0))
+            if override is None
+            else float(override)
+        )
+        if alpha < 0.0:
+            raise ValueError(f"View {view.name!r}: pcf_alpha must be >= 0; got {alpha}.")
+        return alpha
+
+    def _view_pcf_dims(self, view: HybridViewSpec) -> int:
+        override = (
+            view.pcf_dims
+            if view.pcf_dims is not None
+            else self._cfg(view, "pcf_dims", None)
+        )
+        dims = (
+            int(getattr(self.args, "pcf_dims", 1))
+            if override is None
+            else int(override)
+        )
+        if dims < 1:
+            raise ValueError(f"View {view.name!r}: pcf_dims must be >= 1; got {dims}.")
+        return dims
 
     def _alignment_pool_size(self, view: HybridViewSpec) -> int:
         """Per-view ``all-pooled`` size; 1D signals keep more temporal bins."""
@@ -1625,28 +1697,39 @@ class HybridLAMNrTrainer:
             masks=alignment_masks,
         )
         self._last_pcf = None
+        self._last_pcf_by_view = [float("nan")] * len(self.views)
         if pcf_step:
             args = self.args
-            pcf_total = torch.zeros((), device=self.dev, dtype=torch.float32)
-            for value, mask, view, model in zip(values, masks, self.views, models):
-                if not bool(self._cfg(view, "pcf", True)):
+            ramp_val = pcf_ramp(iteration, args)
+            pcf_weighted = torch.zeros((), device=self.dev, dtype=torch.float32)
+            pcf_unweighted_sum = 0.0
+            for vi, (value, mask, view, model) in enumerate(
+                zip(values, masks, self.views, models)
+            ):
+                alpha_v = self.view_pcf_alphas[vi]
+                if alpha_v <= 0.0:
                     continue
                 x = self._prepare(value, view)[mask.to(device=self.dev, dtype=torch.bool)]
                 if int(args.pcf_samples) > 0:
                     x = x[: int(args.pcf_samples)]
                 if len(x) == 0:
                     continue
+                dims_v = self.view_pcf_dims[vi]
                 # Float32 pass outside autocast; levels only apply to multiscale (image) flows.
                 with torch.autocast(device_type=self.dev.type, enabled=False):
-                    pcf_total = pcf_total + pcf_penalty_bpd(
-                        self._flow(model), x.detach().float(), int(args.pcf_dims),
+                    pen_v = pcf_penalty_bpd(
+                        self._flow(model), x.detach().float(), dims_v,
                         int(x[0].numel()),
                         num_levels=0 if view.kind in ("tabular", "signal1d")
                         else int(args.pcf_levels_per_step),
                     )
+                pcf_weighted = pcf_weighted + alpha_v * pen_v
+                pen_scalar = float(pen_v.detach())
+                self._last_pcf_by_view[vi] = pen_scalar
+                pcf_unweighted_sum += pen_scalar
             # Lazy regularization: every pcf_every iterations, weight multiplied by pcf_every.
-            loss = loss + float(args.pcf_alpha) * self.pcf_every * pcf_ramp(iteration, args) * pcf_total
-            self._last_pcf = float(pcf_total.detach())
+            loss = loss + self.pcf_every * ramp_val * pcf_weighted
+            self._last_pcf = pcf_unweighted_sum
         return loss, align, bpds
 
     def _sync_bad(self, bad: bool) -> bool:
@@ -1734,6 +1817,8 @@ class HybridLAMNrTrainer:
             self.opt.zero_grad(set_to_none=True)
             loss_sum = align_sum = pcf_sum = 0.0
             pcf_step = self.pcf_on and iteration % self.pcf_every == 0 and pcf_started(iteration, self.args)
+            pcf_view_sum = np.zeros(len(self.views), dtype=np.float64)
+            pcf_view_count = np.zeros(len(self.views), dtype=np.int64)
             bpd_sum = np.zeros(len(self.views), dtype=np.float64)
             bpd_count = np.zeros(len(self.views), dtype=np.int64)
             bad = False
@@ -1762,6 +1847,10 @@ class HybridLAMNrTrainer:
                     align_sum += float(align.detach())
                     if self._last_pcf is not None:
                         pcf_sum += self._last_pcf
+                        for vi, pval in enumerate(self._last_pcf_by_view):
+                            if math.isfinite(pval):
+                                pcf_view_sum[vi] += pval
+                                pcf_view_count[vi] += 1
                     for vi, bpd in enumerate(bpds):
                         if math.isfinite(bpd):
                             bpd_sum[vi] += bpd
@@ -1865,10 +1954,21 @@ class HybridLAMNrTrainer:
                     *bpds, *self.last_val_bpds, float(grad_norm),
                 ]
                 if self.pcf_on:
-                    pcf_weight = float(self.args.pcf_alpha) * pcf_ramp(iteration, self.args)
-                    # penalty (bits/dim, summed over views) on the iterations where it is computed
+                    base_alpha = (
+                        float(self.args.pcf_alpha)
+                        if float(self.args.pcf_alpha) > 0.0
+                        else max(self.view_pcf_alphas)
+                    )
+                    pcf_weight = base_alpha * pcf_ramp(iteration, self.args)
+                    # penalty (bits/dim, summed over active views) on the iterations where it is computed
                     pcf_value = pcf_sum / denom if pcf_step else float("nan")
-                    row += [pcf_value, pcf_weight]
+                    pcf_views = [
+                        float(pcf_view_sum[i] / pcf_view_count[i])
+                        if pcf_step and pcf_view_count[i]
+                        else float("nan")
+                        for i in range(len(self.views))
+                    ]
+                    row += [pcf_value, pcf_weight, *pcf_views]
                     if pcf_step:
                         pbar.set_postfix(loss=f"{disp_loss:.4f}", align=f"{disp_align:.4f}",
                                          pcf=f"{pcf_value:.4f}")
@@ -2021,19 +2121,20 @@ class HybridLAMNrTrainer:
             for field_name in ("kind", "shape", "channels", "columns", "model"):
                 current_value = getattr(current, field_name)
                 ckpt_value = raw.get(field_name)
-                # Export-only diagnostics may deliberately tighten these
-                # parameter-free numerical guards on an existing checkpoint.
-                # Keep strict matching for resumed training, where changing
-                # the transform semantics mid-run would be unsafe.
-                if field_name == "model" and self.args.export_only:
-                    diagnostic_keys = {"shift_cap", "gen_clamp"}
+                if field_name == "model":
+                    # Non-architectural regularizer keys may be changed on resume
+                    # (e.g. enabling or retuning PCF when fine-tuning an isotropic checkpoint).
+                    ignored_keys = {"pcf", "pcf_alpha", "pcf_dims"}
+                    # Export-only diagnostics may also tighten parameter-free numerical guards.
+                    if self.args.export_only:
+                        ignored_keys |= {"shift_cap", "gen_clamp"}
                     current_value = {
                         k: v for k, v in current_value.items()
-                        if k not in diagnostic_keys
+                        if k not in ignored_keys
                     }
                     ckpt_value = {
                         k: v for k, v in (ckpt_value or {}).items()
-                        if k not in diagnostic_keys
+                        if k not in ignored_keys
                     }
                 if current_value != ckpt_value:
                     view_mismatches.append((name, field_name, current_value, ckpt_value))
