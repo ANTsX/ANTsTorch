@@ -660,3 +660,192 @@ def test_dequantize_is_stochastic_for_training_only(tmp_path):
     assert float(val[0][0][0][1, 3, 3]) == pytest.approx(49.5 / 50)
     assert float(val[0][0][0][2, 0, 0]) == pytest.approx(10.5 / 50)
 
+
+# ---------------------------------------------------------------------------
+# per-view principal component flow (pcf_alpha / pcf_dims / pcf)
+# ---------------------------------------------------------------------------
+
+def test_per_view_pcf_spec_validation():
+    spec = HybridViewSpec.from_dict({
+        "name": "seg", "type": "image2d", "path_column": "seg", "channels": 2,
+        "shape": [8, 8], "pcf": True, "pcf_alpha": 0.5, "pcf_dims": 2,
+    })
+    assert spec.pcf is True
+    assert spec.pcf_alpha == pytest.approx(0.5)
+    assert spec.pcf_dims == 2
+
+    with pytest.raises(ValueError, match="pcf_alpha must be >= 0"):
+        HybridViewSpec.from_dict({
+            "name": "seg", "type": "image2d", "path_column": "seg",
+            "shape": [8, 8], "pcf_alpha": -0.1,
+        })
+    with pytest.raises(ValueError, match="pcf_dims must be >= 1"):
+        HybridViewSpec.from_dict({
+            "name": "seg", "type": "image2d", "path_column": "seg",
+            "shape": [8, 8], "pcf_dims": 0,
+        })
+    with pytest.raises(ValueError, match="model.pcf_alpha must be >= 0"):
+        HybridViewSpec.from_dict({
+            "name": "tab", "type": "tabular", "columns": ["a", "b"],
+            "model": {"pcf_alpha": -1.0},
+        })
+    with pytest.raises(ValueError, match="model.pcf_dims must be >= 1"):
+        HybridViewSpec.from_dict({
+            "name": "tab", "type": "tabular", "columns": ["a", "b"],
+            "model": {"pcf_dims": 0},
+        })
+
+
+def _make_small_hybrid_fixture(tmp_path):
+    rng = np.random.default_rng(0)
+    rows = []
+    for i in range(6):
+        path = tmp_path / f"img_{i}.npy"
+        np.save(path, rng.uniform(0.1, 0.9, size=(2, 8, 8)).astype("float32"))
+        rows.append({
+            "subject": f"s{i}",
+            "img": str(path),
+            "b1": float(rng.normal()),
+            "b2": float(rng.normal()),
+        })
+    manifest = tmp_path / "manifest.csv"
+    pd.DataFrame(rows).to_csv(manifest, index=False)
+    return manifest
+
+
+def test_per_view_pcf_alpha_and_dims_weighting_and_logging(tmp_path):
+    manifest = _make_small_hybrid_fixture(tmp_path)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "subject_column": "subject",
+        "views": [
+            {
+                "name": "img", "type": "image2d", "path_column": "img",
+                "channels": 2, "shape": [8, 8], "intensity": "none",
+                "augmentation": {"enabled": False},
+                "pcf_alpha": 0.5, "pcf_dims": 2,
+                "model": {"L": 1, "K": [1], "hidden": [4]},
+            },
+            {
+                "name": "tab", "type": "tabular", "columns": ["b1", "b2"],
+                "pcf_alpha": 0.1, "pcf_dims": 2,
+                "model": {"K": 1, "hidden": 4, "base_distribution": "DiagGaussian"},
+            },
+        ],
+    }))
+    # CLI --pcf-alpha stays 0.0: per-view pcf_alpha alone activates PCF.
+    args = _build_args([
+        "--manifest", str(manifest), "--config", str(config),
+        "--out-dir", str(tmp_path / "run"), "--batch-size", "2",
+        "--max-iter", "4", "--eval-interval", "4", "--align-warmup", "0",
+        "--proj-dim", "4", "--proj-hidden", "8", "--devices", "cpu",
+        "--precision", "float", "--sample-mode", "off",
+        "--pcf-alpha", "0.0", "--pcf-dims", "1", "--pcf-every", "2",
+        "--pcf-samples", "2", "--pcf-warmup", "0",
+    ])
+    trainer = HybridLAMNrTrainer()
+    trainer.setup(args)
+    assert trainer.pcf_on is True
+    assert trainer.view_pcf_alphas == [pytest.approx(0.5), pytest.approx(0.1)]
+    assert trainer.view_pcf_dims == [2, 2]
+
+    summary = (tmp_path / "run" / "run_config.txt").read_text()
+    assert "view[0] pcf alpha / dims" in summary and "0.5 / 2" in summary
+    assert "view[1] pcf alpha / dims" in summary and "0.1 / 2" in summary
+
+    # Verify exact weighting: loss(pcf_step=True) - loss(pcf_step=False) ==
+    # pcf_every * (0.5 * pen_img + 0.1 * pen_tab).
+    batch = next(iter(trainer.train_loader))
+    torch.manual_seed(123)
+    loss_off, _, _ = trainer._batch_loss(batch, iteration=2, pcf_step=False)
+    torch.manual_seed(123)
+    loss_on, _, _ = trainer._batch_loss(batch, iteration=2, pcf_step=True)
+    pen_img, pen_tab = trainer._last_pcf_by_view
+    assert np.isfinite(pen_img) and np.isfinite(pen_tab)
+    assert trainer._last_pcf == pytest.approx(pen_img + pen_tab, rel=1e-6)
+    expected_delta = 2.0 * (0.5 * pen_img + 0.1 * pen_tab)
+    assert float((loss_on - loss_off).detach()) == pytest.approx(expected_delta, rel=1e-5, abs=1e-5)
+
+    trainer.opt.zero_grad(set_to_none=True)
+    trainer.train()
+
+    df = pd.read_csv(tmp_path / "run" / "metrics.csv")
+    assert {"pcf", "pcf_weight", "pcf_img", "pcf_tab"}.issubset(df.columns)
+    by_iter = df.set_index("iter")
+    assert pd.isna(by_iter.loc[1, "pcf"])
+    assert pd.isna(by_iter.loc[1, "pcf_img"]) and pd.isna(by_iter.loc[1, "pcf_tab"])
+    assert pd.notna(by_iter.loc[2, "pcf_img"]) and pd.notna(by_iter.loc[2, "pcf_tab"])
+    assert by_iter.loc[2, "pcf"] == pytest.approx(
+        by_iter.loc[2, "pcf_img"] + by_iter.loc[2, "pcf_tab"], rel=1e-5
+    )
+    assert (tmp_path / "run" / "pcf_by_view.png").exists()
+
+
+def test_per_view_pcf_resume_from_isotropic_checkpoint(tmp_path):
+    manifest = _make_small_hybrid_fixture(tmp_path)
+    base_cfg = tmp_path / "base.json"
+    base_cfg.write_text(json.dumps({
+        "subject_column": "subject",
+        "views": [
+            {
+                "name": "img", "type": "image2d", "path_column": "img",
+                "channels": 2, "shape": [8, 8], "intensity": "none",
+                "augmentation": {"enabled": False},
+                "model": {"L": 1, "K": [1], "hidden": [4]},
+            },
+            {
+                "name": "tab", "type": "tabular", "columns": ["b1", "b2"],
+                "model": {"K": 1, "hidden": 4, "base_distribution": "DiagGaussian"},
+            },
+        ],
+    }))
+    iso_dir = tmp_path / "iso"
+    iso_args = _build_args([
+        "--manifest", str(manifest), "--config", str(base_cfg),
+        "--out-dir", str(iso_dir), "--batch-size", "2",
+        "--max-iter", "2", "--eval-interval", "2", "--align-warmup", "0",
+        "--proj-dim", "4", "--proj-hidden", "8", "--devices", "cpu",
+        "--precision", "float", "--sample-mode", "off",
+    ])
+    iso = HybridLAMNrTrainer()
+    iso.setup(iso_args)
+    iso.train()
+
+    # Resume with per-view PCF overrides (both top-level and inside model): must not fail mismatch check.
+    ft_cfg = tmp_path / "ft.json"
+    ft_cfg.write_text(json.dumps({
+        "subject_column": "subject",
+        "views": [
+            {
+                "name": "img", "type": "image2d", "path_column": "img",
+                "channels": 2, "shape": [8, 8], "intensity": "none",
+                "augmentation": {"enabled": False},
+                "pcf_alpha": 0.5, "pcf_dims": 2,
+                "model": {"L": 1, "K": [1], "hidden": [4]},
+            },
+            {
+                "name": "tab", "type": "tabular", "columns": ["b1", "b2"],
+                "model": {"K": 1, "hidden": 4, "base_distribution": "DiagGaussian",
+                          "pcf": False},
+            },
+        ],
+    }))
+    ft_dir = tmp_path / "ft"
+    ft_args = _build_args([
+        "--manifest", str(manifest), "--config", str(ft_cfg),
+        "--out-dir", str(ft_dir), "--resume", str(iso_dir / "training_state.pt"),
+        "--batch-size", "2", "--max-iter", "4", "--eval-interval", "2",
+        "--align-warmup", "0", "--proj-dim", "4", "--proj-hidden", "8",
+        "--devices", "cpu", "--precision", "float", "--sample-mode", "off",
+        "--pcf-alpha", "0.1", "--pcf-start", "2", "--pcf-every", "2",
+    ])
+    ft = HybridLAMNrTrainer()
+    ft.setup(ft_args)
+    assert ft.view_pcf_alphas == [pytest.approx(0.5), 0.0]
+    assert ft.view_pcf_dims == [2, 1]
+    ft.train()
+
+    df = pd.read_csv(ft_dir / "metrics.csv").set_index("iter")
+    assert pd.notna(df.loc[4, "pcf_img"]) and pd.isna(df.loc[4, "pcf_tab"])
+
+
