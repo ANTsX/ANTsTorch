@@ -477,7 +477,7 @@ Agreement against ANTsPy (RMSE, `float32`; Pearson correlation ≥ 0.99999999 in
 | `fit_bspline_displacement_field`, scattered (`500,000` pts, comp. 0 / 1 / 2) | 6.40e-6 / 1.42e-5 / 1.55e-5 | 6.40e-6 / 1.42e-5 / 1.55e-5 |
 | `fit_bspline_displacement_field`, dense (`128³×3`, comp. 0 / 1 / 2) | 5.46e-8 / 5.40e-8 / 5.27e-8 | 5.46e-8 / 5.40e-8 / 5.27e-8 |
 
-On small 2-D inputs (e.g., `--image r16` or legacy `48×40` synthetic problems), ANTs CPU completes in milliseconds (`~24–112 ms` on `r16`, `1.1–5.4 ms` on `48×40`), so GPU dispatch overhead masks accelerator throughput; the 3-D volumetric defaults above reflect the scale of neuroimaging workflows where GPU acceleration delivers `2.59×–9.44×` (MPS) and `12.26×–35.44×` (CUDA) speedups over two-thread ANTs CPU (and `3.21×–4.35×` / `11.42×–46.98×` over PyTorch CPU).
+Across this 3-D volumetric suite, GPU execution delivers `2.59×–9.44×` (MPS) and `12.26×–35.44×` (CUDA) speedups over two-thread ANTs CPU (and `3.21×–4.35×` / `11.42×–46.98×` over ANTsTorch CPU) while maintaining `r ≥ 0.99999999`.
 
 ---
 
