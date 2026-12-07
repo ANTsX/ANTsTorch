@@ -849,3 +849,69 @@ def test_per_view_pcf_resume_from_isotropic_checkpoint(tmp_path):
     assert pd.notna(df.loc[4, "pcf_img"]) and pd.isna(df.loc[4, "pcf_tab"])
 
 
+def test_split_seed_decouples_manifest_split_from_training_seed(tmp_path):
+    rng = np.random.default_rng(0)
+    rows = []
+    for i in range(20):
+        path = tmp_path / f"img_{i}.npy"
+        np.save(path, rng.uniform(0.1, 0.9, size=(2, 8, 8)).astype("float32"))
+        rows.append({
+            "subject": f"s{i:02d}",
+            "img": str(path),
+            "b1": float(rng.normal()),
+            "b2": float(rng.normal()),
+        })
+    manifest = tmp_path / "manifest.csv"
+    pd.DataFrame(rows).to_csv(manifest, index=False)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "subject_column": "subject",
+        "views": [
+            {
+                "name": "img", "type": "image2d", "path_column": "img",
+                "channels": 2, "shape": [8, 8], "intensity": "none",
+                "augmentation": {"enabled": False},
+                "model": {"L": 1, "K": [1], "hidden": [4]},
+            },
+            {
+                "name": "tab", "type": "tabular", "columns": ["b1", "b2"],
+                "model": {"K": 1, "hidden": 4, "base_distribution": "DiagGaussian"},
+            },
+        ],
+    }))
+
+    def _setup(name, extra_args):
+        args = _build_args([
+            "--manifest", str(manifest), "--config", str(config),
+            "--out-dir", str(tmp_path / name), "--batch-size", "2",
+            "--val-fraction", "0.2", "--max-iter", "1", "--eval-interval", "1",
+            "--proj-dim", "4", "--proj-hidden", "8", "--devices", "cpu",
+            "--precision", "float", "--sample-mode", "off", *extra_args,
+        ])
+        tr = HybridLAMNrTrainer()
+        tr.setup(args)
+        return tr
+
+    t_s0 = _setup("s0", ["--seed", "0"])
+    t_s1_default = _setup("s1_default", ["--seed", "1"])
+    t_s1_fixed = _setup("s1_fixed", ["--seed", "1", "--split-seed", "0"])
+
+    val_s0 = set(t_s0.val_dataset.frame["subject"])
+    val_s1_default = set(t_s1_default.val_dataset.frame["subject"])
+    val_s1_fixed = set(t_s1_fixed.val_dataset.frame["subject"])
+
+    assert t_s0.split_seed == 0
+    assert t_s1_default.split_seed == 1
+    assert t_s1_fixed.split_seed == 0
+    assert val_s1_default != val_s0
+    assert val_s1_fixed == val_s0
+    assert set(t_s1_fixed.train_dataset.frame["subject"]) == set(t_s0.train_dataset.frame["subject"])
+    # Training seed still differs (different random initialization of the tabular flow).
+    assert any(
+        not torch.equal(a, b)
+        for a, b in zip(t_s0.models[1].parameters(), t_s1_fixed.models[1].parameters())
+    )
+    assert "split seed: 0" in (tmp_path / "s1_fixed" / "run_config.txt").read_text()
+
+
+

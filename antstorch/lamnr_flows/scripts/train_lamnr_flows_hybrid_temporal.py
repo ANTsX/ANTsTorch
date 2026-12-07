@@ -723,12 +723,14 @@ class HybridTemporalLAMNrTrainer:
         for c in self.annots:
             self.meta[c] = full.loc[first_row, c].to_numpy()
         split = self.meta.split.to_numpy().copy()
+        split_seed = a.seed if getattr(a, "split_seed", None) is None else int(a.split_seed)
+        self.split_seed = split_seed
         if "val" not in set(split):
             subs = np.array(sorted(set(self.meta.subject_id[split == "train"])))
             nv = min(max(0, int(round(a.val_fraction * len(subs)))), max(len(subs) - 1, 0))
             if nv == 0 and len(subs) > 1:
                 nv = 1
-            vs = set(np.random.default_rng(a.seed).choice(subs, nv, replace=False)) if nv else set()
+            vs = set(np.random.default_rng(split_seed).choice(subs, nv, replace=False)) if nv else set()
             split = np.where(self.meta.subject_id.isin(vs) & (split == "train"), "val", split)
         self.split = split
         self.train_ix, self.val_ix = np.flatnonzero(split == "train"), np.flatnonzero(split == "val")
@@ -1417,6 +1419,8 @@ def _build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--annotations", default="", help="Manifest columns exported per sequence and per frame (e.g. phase,speed,jacket).")
     p.add_argument("--devices", default="cpu")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--split-seed", type=int, default=None,
+                   help="Random seed for the fallback train/val subject split when the manifest has no 'val' split (defaults to --seed).")
     p.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--batch-size", type=int, default=32, help="Positions per batch.")
     p.add_argument("--val-fraction", type=float, default=0.1)

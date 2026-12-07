@@ -1067,8 +1067,14 @@ class HybridLAMNrTrainer:
             else:
                 frame = frame.iloc[: args.subject_limit].reset_index(drop=True)
             self.full_frame = frame.reset_index(drop=True)
+        split_seed = (
+            args.seed
+            if getattr(args, "split_seed", None) is None
+            else int(args.split_seed)
+        )
+        self.split_seed = split_seed
         train_frame, val_frame = _split_manifest(
-            frame, args.val_fraction, args.seed, subject_column
+            frame, args.val_fraction, split_seed, subject_column
         )
         self.normalizers: Dict[str, Any] = {}
         for view in self.views:
@@ -1370,6 +1376,7 @@ class HybridLAMNrTrainer:
         add("views", len(self.views))
         add("precision / amp_dtype", f"{args.precision} / {args.amp_dtype}")
         add("num_workers / seed", f"{args.num_workers} / {args.seed}")
+        add("split seed", self.split_seed)
         add("batch local per GPU", args.batch_size)
         add("grad_accum", args.accum_steps)
         add("effective global batch", effective_global_batch)
@@ -2449,6 +2456,12 @@ def _build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--subject-column", default="")
     parser.add_argument("--devices", default="cpu")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--split-seed", type=int, default=None,
+        help="Random seed for the internal train/val manifest split "
+             "(defaults to --seed). Keep fixed across training-seed replicates "
+             "or when resuming a checkpoint with a new --seed.",
+    )
     parser.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=True,
         help="cuDNN deterministic kernels (default). --no-deterministic enables cuDNN autotuning (faster, not bit-reproducible).")
     parser.add_argument("--batch-size", type=int, default=4)

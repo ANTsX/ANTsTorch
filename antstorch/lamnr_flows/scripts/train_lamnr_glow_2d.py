@@ -163,6 +163,7 @@ def build_loaders_from_globs(
     aug_schedules=None,
     disable_aug_anneal: bool = False,
     seed: int = 0,
+    split_seed: Optional[int] = None,
     is_ddp: bool = False,
     rank: int = 0,
     world_size: int = 1,
@@ -180,7 +181,8 @@ def build_loaders_from_globs(
             channels_per_view=channels_per_view, split_manifest=split_manifest,
             allow_missing=allow_missing, slice_idx=slice_idx,
             do_aug=do_aug, aug_schedules=aug_schedules, disable_aug_anneal=disable_aug_anneal,
-            seed=seed, is_ddp=is_ddp, rank=rank, world_size=world_size, intensity=intensity)
+            seed=seed, split_seed=split_seed, is_ddp=is_ddp, rank=rank, world_size=world_size,
+            intensity=intensity)
     raw_intensity = str(intensity).lower() != "to01"
     if raw_intensity:
         # Signed / absolute values: no flip, noise, clamp or ANTs augmentation.
@@ -300,7 +302,7 @@ def build_loaders_from_globs(
         raise RuntimeError("No images assembled from --view globs.")
 
     n_subj = len(images_by_subject)
-    rng    = np.random.default_rng(seed)
+    rng    = np.random.default_rng(seed if split_seed is None else int(split_seed))
     idx    = np.arange(n_subj)
     rng.shuffle(idx)
     n_val  = min(max(0, int(round(float(val_frac) * n_subj))), n_subj - 1)
@@ -515,6 +517,7 @@ class LAMNrGlow2DTrainer(BaseLAMNrTrainer):
             aug_schedules=(args.aug_schedules if not args.disable_aug_anneal else None),
             disable_aug_anneal=args.disable_aug_anneal,
             seed=args.seed,
+            split_seed=getattr(args, "split_seed", None),
             is_ddp=self.is_ddp,
             rank=self.rank,
             world_size=self.world_size,
@@ -627,6 +630,9 @@ def _build_args(argv=None) -> argparse.Namespace:
         choices=["double", "float", "mixed"])
     ap.add_argument("--amp-dtype", type=str, default="bf16", choices=["bf16", "fp16"])
     ap.add_argument("--seed",      type=int, default=0)
+    ap.add_argument("--split-seed", type=int, default=None,
+        help="Random seed for the internal train/val split when --split-manifest is not used "
+             "(defaults to --seed). Keep fixed across training-seed replicates or when resuming with a new --seed.")
     ap.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=True,
         help="cuDNN deterministic kernels (default). --no-deterministic enables cuDNN autotuning (faster, not bit-reproducible).")
 

@@ -224,3 +224,42 @@ def test_tabular_trainer_export_iris(tmp_path, monkeypatch):
     assert (out_dir_path / "view_1_latent_z.csv").exists(), "Le fichier Z pour la vue 1 est manquant."
     assert (out_dir_path / "view_0_reconstructed_x.csv").exists(), "Le fichier Recon pour la vue 0 est manquant."
     assert (out_dir_path / "view_1_reconstructed_x.csv").exists(), "Le fichier Recon pour la vue 1 est manquant."
+
+
+def test_tabular_split_seed_decouples_val_split_from_training_seed(tmp_path, monkeypatch):
+    import sys
+    from antstorch.lamnr_flows.scripts.train_lamnr_flows_tabular import _build_args
+
+    rng = np.random.default_rng(0)
+    v0 = tmp_path / "v0.csv"
+    v1 = tmp_path / "v1.csv"
+    pd.DataFrame({"a": rng.normal(size=40), "b": rng.normal(size=40)}).to_csv(v0, index=False)
+    pd.DataFrame({"c": rng.normal(size=40), "d": rng.normal(size=40)}).to_csv(v1, index=False)
+
+    def _build(extra):
+        monkeypatch.setattr(sys, "argv", [
+            "train_lamnr_flows_tabular.py",
+            "--views", str(v0), str(v1),
+            "--out-dir", str(tmp_path / "out"),
+            "--batch-size", "8", "--val-fraction", "0.25",
+            *extra,
+        ])
+        args = _build_args()
+        tr = TabularLAMNrTrainer()
+        tr.args = args
+        tr.rank = 0
+        train_loader, val_loader, _ = tr.build_loaders(args)
+        val_vals = torch.stack(
+            [val_loader.dataset[i][0] for i in range(len(val_loader.dataset))]
+        ).numpy()
+        return tr, val_vals
+
+    t_s0, val_s0 = _build(["--seed", "0"])
+    t_s1, val_s1 = _build(["--seed", "1"])
+    t_s1_fixed, val_s1_fixed = _build(["--seed", "1", "--split-seed", "0"])
+
+    assert t_s0.split_seed == 0
+    assert t_s1.split_seed == 1
+    assert t_s1_fixed.split_seed == 0
+    assert not np.allclose(val_s1, val_s0)
+    np.testing.assert_allclose(val_s1_fixed, val_s0)
