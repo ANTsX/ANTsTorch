@@ -4,47 +4,50 @@
 Compares ``antstorch.fit_bspline_object_to_scattered_data`` and
 ``antstorch.fit_bspline_displacement_field`` against their ANTsPy
 counterparts (``ants.fit_bspline_object_to_scattered_data`` /
-``ants.fit_bspline_displacement_field``), the same comparison methodology
-as ``tools/benchmarks/compare_n4_bias_field_correction.py``.
+``ants.fit_bspline_displacement_field``), following the same repeated,
+synchronized protocol as ``tools/benchmarks/compare_n4_bias_field_correction.py``.
 
-Three independent comparisons run by default:
+By default, all three comparisons run at realistic 3-D volumetric scales
+(128x128x128 domain, 4 fitting levels, float32, vectorized accumulation) so
+that GPU acceleration on MPS and CUDA is exercised beyond kernel-launch
+overhead:
 
-1. ``fit_bspline_object_to_scattered_data`` on scalar data -- either an
-   image's own pixel grid (every pixel a point) or a random subsample of
-   it (genuinely scattered, off-grid points).
-2. ``fit_bspline_displacement_field`` from scattered displacement points
-   (random locations and random displacement vectors).
-3. ``fit_bspline_displacement_field`` from a dense displacement field
-   (best-effort: some ANTsPy builds do not export the underlying
-   ``fitBsplineDisplacementFieldD*`` library symbol for this input mode --
-   if so, this comparison is skipped with a clear message instead of
-   crashing the whole run).
+1. ``fit_bspline_object_to_scattered_data`` on 3-D scalar scattered data
+   (1,000,000 off-grid points on a 128x128x128 domain, base mesh 4x4x4; or an
+   input ``--image`` pixel/voxel grid when supplied).
+2. ``fit_bspline_displacement_field`` from scattered 3-D displacement vectors
+   (500,000 off-grid points on a 128x128x128 domain, base mesh 2x2x2).
+3. ``fit_bspline_displacement_field`` from a dense 3-D displacement field
+   (128x128x128x3 voxels, base mesh 2x2x2; best-effort on ANTsPy builds that
+   export the underlying dense-field symbol).
 
-Both implementations return this package's ``(N, C, *reversed(size))``
-tensor convention, which is the ANTsPy/ITK array with every spatial axis
-reversed (see ``fit_bspline_object_to_scattered_data``'s docstring) --
-this script accounts for that before comparing.
+Both ANTsTorch functions return this package's ``(N, C, *reversed(size))``
+tensor convention, which reverses every spatial axis relative to ANTsPy/ITK
+order while keeping vector components in physical x-y-z order; this script
+reorders before computing RMSE, MAE, and Pearson correlation.
 
 Examples
 --------
-Synthetic scattered data, no image or network access required::
+Default 3-D volumetric GPU benchmark (auto-selects CUDA -> MPS -> CPU)::
 
-    python tools/benchmarks/compare_bspline_scattered_data.py
+    ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=2 python tools/benchmarks/compare_bspline_scattered_data.py
 
-Use the bundled 2-D ``r16`` image's pixel grid::
+Explicitly compare ANTs CPU, ANTsTorch CPU, and ANTsTorch MPS/CUDA::
 
-    python tools/benchmarks/compare_bspline_scattered_data.py --image r16
+    ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=2 python tools/benchmarks/compare_bspline_scattered_data.py \
+        --device mps --also-torch-cpu --output-prefix ""
 
-Use 2000 random (off-grid) pixels from an image as scattered points::
+CUDA float64 precision audit::
 
-    python tools/benchmarks/compare_bspline_scattered_data.py --image r16 --num-points 2000
+    python tools/benchmarks/compare_bspline_scattered_data.py --device cuda --dtype float64
 
-3-D synthetic data with a finer mesh and CUDA::
+Legacy 2-D bundled ``r16`` image check::
 
-    python tools/benchmarks/compare_bspline_scattered_data.py --dimension 3 --mesh-size 3 3 3 --device cuda
+    python tools/benchmarks/compare_bspline_scattered_data.py --image r16 --mesh-size 4 4
 """
 
 import argparse
+import os
 from pathlib import Path
 
 import ants
@@ -56,14 +59,34 @@ import antstorch
 from benchmark_timing import measure, write_timings
 
 
+DEFAULT_SIZES = {
+    2: (256, 256),
+    3: (128, 128, 128),
+}
+DEFAULT_SCALAR_POINTS = {
+    2: 100_000,
+    3: 1_000_000,
+}
+DEFAULT_DISPLACEMENT_POINTS = {
+    2: 50_000,
+    3: 500_000,
+}
+DEFAULT_SCALAR_MESH = {
+    2: (4, 4),
+    3: (4, 4, 4),
+}
+DEFAULT_DISPLACEMENT_MESH = {
+    2: (2, 2),
+    3: (2, 2, 2),
+}
+
+
 def reverse_axes(array: np.ndarray) -> np.ndarray:
     """This package's ``(N, C, *reversed(size))`` convention <-> ANTsPy/ITK's
     direct ``(size_x, size_y[, size_z])`` array order: a full reversal of
-    every spatial axis (``.T`` in 2-D; not a literal ``.T`` in 3-D). See
-    ``fit_bspline_object_to_scattered_data``'s docstring. Only valid for a
-    purely spatial (scalar) array -- use ``vector_to_ants_order`` for a
-    ``(D, *spatial)`` vector field, where the leading component axis must
-    NOT be reversed along with the spatial ones.
+    every spatial axis (``.T`` in 2-D; not a literal ``.T`` in 3-D). Only valid
+    for a purely spatial (scalar) array -- use ``vector_to_ants_order`` for a
+    ``(D, *spatial)`` vector field.
     """
     return np.ascontiguousarray(np.transpose(array, tuple(range(array.ndim - 1, -1, -1))))
 
@@ -79,18 +102,44 @@ def vector_to_ants_order(array: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.moveaxis(reordered, 0, -1))
 
 
-def working_dtype(device: torch.device) -> torch.dtype:
-    """float64 where supported; MPS has no float64, so it runs in float32 and
-    its differences from ANTs (float64) include float32 round-off."""
-    return torch.float32 if device.type == "mps" else torch.float64
+def resolve_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
+    """Resolve requested working dtype; MPS supports float32 only."""
+    if dtype_name == "float64":
+        if device.type == "mps":
+            print("NOTE: MPS does not support float64; falling back to float32 on MPS.")
+            return torch.float32
+        return torch.float64
+    return torch.float32
 
 
 def synchronize(device: torch.device) -> None:
     """Wait for asynchronous accelerator work before timing boundaries."""
     if device.type == "cuda":
-        torch.cuda.synchronize(device)
+        with torch.cuda.device(device):
+            torch.cuda.synchronize()
     elif device.type == "mps":
         torch.mps.synchronize()
+
+
+def reset_cuda_peak_memory(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    try:
+        with torch.cuda.device(device):
+            torch.cuda.reset_peak_memory_stats()
+        return True
+    except (RuntimeError, TypeError):
+        return False
+
+
+def read_cuda_peak_mib(device: torch.device):
+    if device.type != "cuda":
+        return None
+    try:
+        with torch.cuda.device(device):
+            return torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+    except (RuntimeError, TypeError):
+        return None
 
 
 def report(label: str, ants_array: np.ndarray, torch_array: np.ndarray) -> None:
@@ -116,13 +165,50 @@ def load_image_or_none(name: str):
 def grid_parametric_points(size):
     """Every index of a ``size``-shaped (ITK order) grid, as ``(P, dim)``
     points -- ``indexing="ij"`` keeps flatten order consistent with a
-    ``size``-shaped NumPy array's own ``.ravel()`` order, so ``arr.reshape(-1,
-    1)`` and this function's output describe the same points in the same
-    order.
+    ``size``-shaped NumPy array's own ``.ravel()`` order.
     """
     axes = [np.arange(s) for s in size]
     mesh = np.meshgrid(*axes, indexing="ij")
     return np.column_stack([m.ravel() for m in mesh]).astype(np.float64)
+
+
+def evaluate_smooth_scalar(points: np.ndarray, size: tuple[int, ...]) -> np.ndarray:
+    """Smooth analytic 2-D/3-D test function evaluated at arbitrary coordinates."""
+    scaled = np.empty_like(points, dtype=np.float64)
+    for d, s in enumerate(size):
+        scaled[:, d] = 2.0 * (points[:, d] / float(max(s - 1, 1))) - 1.0
+    values = np.sin(2.0 * scaled[:, 0]) * np.cos(2.0 * scaled[:, 1])
+    if points.shape[1] == 3:
+        values = values * np.cos(1.5 * scaled[:, 2])
+    return values[:, None]
+
+
+def target_devices(args, primary: torch.device) -> list[torch.device]:
+    devices = []
+    if args.also_torch_cpu and primary.type != "cpu":
+        devices.append(torch.device("cpu"))
+    devices.append(primary)
+    return devices
+
+
+def resolve_mesh_size(requested, dimension: int, defaults: dict[int, tuple[int, ...]]) -> list[int]:
+    if not requested:
+        return list(defaults[dimension])
+    if len(requested) == 1:
+        return [requested[0]] * dimension
+    if len(requested) < dimension:
+        raise ValueError(f"--mesh-size expected 1 or {dimension} values for {dimension}-D, got {requested}")
+    return list(requested[:dimension])
+
+
+def resolve_size(requested, dimension: int) -> tuple[int, ...]:
+    if not requested:
+        return DEFAULT_SIZES[dimension]
+    if len(requested) == 1:
+        return (requested[0],) * dimension
+    if len(requested) < dimension:
+        raise ValueError(f"--size expected 1 or {dimension} values for {dimension}-D, got {requested}")
+    return tuple(requested[:dimension])
 
 
 def compare_object_to_scattered_data(args, rng: np.random.Generator, device: torch.device) -> None:
@@ -130,86 +216,113 @@ def compare_object_to_scattered_data(args, rng: np.random.Generator, device: tor
     image = load_image_or_none(args.image)
     if image is not None:
         size = tuple(int(v) for v in image.shape)
+        dimension = len(size)
         values = image.numpy().astype(np.float64)
         origin = tuple(float(v) for v in image.origin)
         spacing = tuple(float(v) for v in image.spacing)
+        scattered_full = values.reshape(-1, 1)
+        if args.num_points and args.num_points < scattered_full.shape[0]:
+            points = rng.uniform(0.0, np.array(size, dtype=np.float64) - 1.0, size=(args.num_points, dimension))
+            indices = np.rint(points).astype(np.int64)
+            for d in range(dimension):
+                indices[:, d] = np.clip(indices[:, d], 0, size[d] - 1)
+            flat_indices = np.ravel_multi_index(indices.T, size)
+            scattered_data = scattered_full[flat_indices]
+            parametric_data = points
+        else:
+            scattered_data = scattered_full
+            parametric_data = grid_parametric_points(size)
     else:
-        size = tuple(args.size[: args.dimension]) if args.size else (48, 40, 32)[: args.dimension]
-        axes = [np.linspace(-1, 1, s) for s in size]
-        mesh = np.meshgrid(*axes, indexing="ij")
-        values = np.sin(2.0 * mesh[0]) * np.cos(2.0 * mesh[1])
-        if args.dimension == 3:
-            values = values * np.cos(1.5 * mesh[2])
-        origin = (0.0,) * args.dimension
-        spacing = (1.0,) * args.dimension
-    dimension = len(size)
-
-    parametric_full = grid_parametric_points(size)
-    scattered_full = values.reshape(-1, 1)
-    if args.num_points and args.num_points < scattered_full.shape[0]:
-        # Genuinely scattered (off-grid) points: sample continuous
-        # parametric locations, not just a subset of the grid indices.
-        points = rng.uniform(0.0, np.array(size, dtype=np.float64) - 1.0, size=(args.num_points, dimension))
-        # Nearest-neighbor lookup into the dense grid gives a well-defined
-        # scalar value at each off-grid parametric location without
-        # requiring interpolation machinery in this comparison script.
-        indices = np.rint(points).astype(np.int64)
-        for d in range(dimension):
-            indices[:, d] = np.clip(indices[:, d], 0, size[d] - 1)
-        flat_indices = np.ravel_multi_index(indices.T, size)
-        scattered_data = scattered_full[flat_indices]
-        parametric_data = points
-    else:
-        scattered_data = scattered_full
-        parametric_data = parametric_full
+        dimension = args.dimension
+        size = resolve_size(args.size, dimension)
+        origin = (0.0,) * dimension
+        spacing = (1.0,) * dimension
+        point_count = args.num_points if args.num_points is not None else DEFAULT_SCALAR_POINTS[dimension]
+        parametric_data = rng.uniform(0.0, np.array(size, dtype=np.float64) - 1.0, size=(point_count, dimension))
+        scattered_data = evaluate_smooth_scalar(parametric_data, size)
 
     weights = rng.uniform(0.5, 1.5, size=scattered_data.shape[0]) if args.random_weights else None
+    mesh_size = resolve_mesh_size(args.mesh_size, dimension, DEFAULT_SCALAR_MESH)
 
     kwargs = dict(
         parametric_domain_origin=list(origin),
         parametric_domain_spacing=list(spacing),
         parametric_domain_size=list(size),
         number_of_fitting_levels=args.number_of_fitting_levels,
-        mesh_size=args.mesh_size[:dimension] if args.mesh_size else 4,
+        mesh_size=mesh_size,
     )
 
     def run_ants():
-        ants_result = ants.fit_bspline_object_to_scattered_data(scattered_data, parametric_data, data_weights=weights, **kwargs)
-        return ants_result
+        return ants.fit_bspline_object_to_scattered_data(
+            scattered_data, parametric_data, data_weights=weights, **kwargs
+        )
 
     ants_result, ants_seconds = measure(
-        "ANTs compare_object_to_scattered_data", run_ants, args.repeats, args.timing_records, None)
+        "ANTs compare_object_to_scattered_data", run_ants, args.repeats, args.timing_records, None
+    )
     ants_array = ants_result.numpy().astype(np.float64)
 
-    torch_device = device
-    synchronize(torch_device)
-    def run_antstorch():
-        torch_dense = antstorch.fit_bspline_object_to_scattered_data(
-            scattered_data, parametric_data, data_weights=weights, device=torch_device, dtype=working_dtype(torch_device), **kwargs
-        )
+    print(
+        f"  points={scattered_data.shape[0]}, size={size}, mesh_size={mesh_size}, "
+        f"levels={kwargs['number_of_fitting_levels']}, stable_accumulation={args.stable_accumulation}"
+    )
+    print(f"  ANTs runtime (CPU):           {ants_seconds:.3f} s")
+
+    torch_cpu_seconds = None
+    last_torch_array = None
+    for torch_device in target_devices(args, device):
+        dtype = resolve_dtype(args.dtype, torch_device)
+        scattered_t = torch.as_tensor(scattered_data, dtype=dtype, device=torch_device)
+        parametric_t = torch.as_tensor(parametric_data, dtype=dtype, device=torch_device)
+        weights_t = None if weights is None else torch.as_tensor(weights, dtype=dtype, device=torch_device)
         synchronize(torch_device)
-        return torch_dense
+        has_cuda_mem = reset_cuda_peak_memory(torch_device)
 
-    torch_dense, torch_seconds = measure(
-        "ANTsTorch compare_object_to_scattered_data", run_antstorch, args.repeats, args.timing_records, device)
-    torch_array = reverse_axes(torch_dense[0, 0].detach().cpu().numpy().astype(np.float64))
+        def run_antstorch():
+            return antstorch.fit_bspline_object_to_scattered_data(
+                scattered_t,
+                parametric_t,
+                data_weights=weights_t,
+                device=torch_device,
+                dtype=dtype,
+                stable_accumulation=args.stable_accumulation,
+                **kwargs,
+            )
 
-    print(f"  points={scattered_data.shape[0]}, size={size}, mesh_size={kwargs['mesh_size']}, levels={kwargs['number_of_fitting_levels']}")
-    print(f"  ANTs runtime:      {ants_seconds:.3f} s")
-    print(f"  ANTsTorch runtime: {torch_seconds:.3f} s on {torch_device}")
-    report("scattered fit", ants_array, torch_array)
+        label = f"ANTsTorch ({torch_device}) compare_object_to_scattered_data"
+        torch_dense, torch_seconds = measure(label, run_antstorch, args.repeats, args.timing_records, torch_device)
+        peak_mib = read_cuda_peak_mib(torch_device) if has_cuda_mem else None
+        torch_array = reverse_axes(torch_dense[0, 0].detach().cpu().numpy().astype(np.float64))
+        last_torch_array = torch_array
+        if torch_device.type == "cpu":
+            torch_cpu_seconds = torch_seconds
 
-    if args.output_prefix:
+        ratio = ants_seconds / torch_seconds if torch_seconds > 0 else float("inf")
+        speedup_parts = [f"{ratio:.2f}x vs ANTs CPU"]
+        if torch_device.type != "cpu" and torch_cpu_seconds is not None and torch_seconds > 0:
+            speedup_parts.append(f"{torch_cpu_seconds / torch_seconds:.2f}x vs ANTsTorch CPU")
+        mem_note = f"  peak_CUDA={peak_mib:.1f} MiB" if peak_mib is not None else ""
+        print(
+            f"  ANTsTorch runtime ({torch_device}, {dtype}): {torch_seconds:.3f} s  "
+            f"({', '.join(speedup_parts)}){mem_note}"
+        )
+        report(f"scattered fit [{torch_device}]", ants_array, torch_array)
+
+    if args.output_prefix and last_torch_array is not None:
         prefix = Path(args.output_prefix)
+        prefix.parent.mkdir(parents=True, exist_ok=True)
         ants.image_write(ants_result, f"{prefix}_ants_scattered_fit.nii.gz")
-        ants.image_write(ants.from_numpy(torch_array, origin=origin, spacing=spacing), f"{prefix}_antstorch_scattered_fit.nii.gz")
+        ants.image_write(
+            ants.from_numpy(last_torch_array, origin=origin, spacing=spacing),
+            f"{prefix}_antstorch_scattered_fit.nii.gz",
+        )
 
 
 def compare_displacement_field_from_points(args, rng: np.random.Generator, device: torch.device) -> None:
     print("\n=== fit_bspline_displacement_field (scattered points) ===")
     dimension = args.dimension
-    size = tuple(args.size[:dimension]) if args.size else (60, 45, 32)[:dimension]
-    point_count = args.num_points or 200
+    size = resolve_size(args.size, dimension)
+    point_count = args.num_points if args.num_points is not None else DEFAULT_DISPLACEMENT_POINTS[dimension]
     margin = 5.0
     lower = np.full(dimension, margin)
     upper = np.array(size, dtype=np.float64) - 1.0 - margin
@@ -219,21 +332,19 @@ def compare_displacement_field_from_points(args, rng: np.random.Generator, devic
 
     if args.enforce_stationary_boundary:
         print(
-            "  NOTE: --enforce-stationary-boundary is on. ANTsTorch applies it as a "
-            "post-hoc edge mask, while ITK adds high-weight zero observations during "
-            "the fit -- a documented simplification (see fit_bspline_displacement_field's "
-            "docstring). Expect a larger disagreement than with it off; pass "
-            "--no-enforce-stationary-boundary to validate the fit itself."
+            "  NOTE: --enforce-stationary-boundary is on; boundary voxels receive "
+            "high-weight zero observations during the fit."
         )
 
+    mesh_size = resolve_mesh_size(args.mesh_size, dimension, DEFAULT_DISPLACEMENT_MESH)
     kwargs = dict(
         number_of_fitting_levels=args.number_of_fitting_levels,
-        mesh_size=args.mesh_size[:dimension] if args.mesh_size else 1,
+        mesh_size=mesh_size,
         enforce_stationary_boundary=args.enforce_stationary_boundary,
     )
 
     def run_ants():
-        ants_result = ants.fit_bspline_displacement_field(
+        return ants.fit_bspline_displacement_field(
             displacement_origins=points,
             displacements=deltas,
             displacement_weights=weights,
@@ -243,41 +354,65 @@ def compare_displacement_field_from_points(args, rng: np.random.Generator, devic
             direction=np.eye(dimension),
             **kwargs,
         )
-        return ants_result
 
     ants_result, ants_seconds = measure(
-        "ANTs compare_displacement_field_from_points", run_ants, args.repeats, args.timing_records, None)
+        "ANTs compare_displacement_field_from_points", run_ants, args.repeats, args.timing_records, None
+    )
     ants_array = ants_result.numpy().astype(np.float64)
-
-    torch_device = device
     domain = antstorch.ImageDomain(size=size, spacing=(1.0,) * dimension, origin=(0.0,) * dimension)
-    synchronize(torch_device)
-    def run_antstorch():
-        torch_dense = antstorch.fit_bspline_displacement_field(
-            displacement_origins=torch.as_tensor(points, dtype=working_dtype(torch_device), device=torch_device),
-            displacements=torch.as_tensor(deltas, dtype=working_dtype(torch_device), device=torch_device),
-            displacement_weights=None if weights is None else torch.as_tensor(weights, dtype=working_dtype(torch_device), device=torch_device),
-            domain=domain,
-            **kwargs,
-        )
+
+    print(
+        f"  points={point_count}, size={size}, mesh_size={mesh_size}, "
+        f"levels={kwargs['number_of_fitting_levels']}, stable_accumulation={args.stable_accumulation}"
+    )
+    print(f"  ANTs runtime (CPU):           {ants_seconds:.3f} s")
+
+    torch_cpu_seconds = None
+    last_torch_array = None
+    for torch_device in target_devices(args, device):
+        dtype = resolve_dtype(args.dtype, torch_device)
+        points_t = torch.as_tensor(points, dtype=dtype, device=torch_device)
+        deltas_t = torch.as_tensor(deltas, dtype=dtype, device=torch_device)
+        weights_t = None if weights is None else torch.as_tensor(weights, dtype=dtype, device=torch_device)
         synchronize(torch_device)
-        return torch_dense
+        has_cuda_mem = reset_cuda_peak_memory(torch_device)
 
-    torch_dense, torch_seconds = measure(
-        "ANTsTorch compare_displacement_field_from_points", run_antstorch, args.repeats, args.timing_records, device)
-    torch_array = vector_to_ants_order(torch_dense[0].detach().cpu().numpy().astype(np.float64))
+        def run_antstorch():
+            return antstorch.fit_bspline_displacement_field(
+                displacement_origins=points_t,
+                displacements=deltas_t,
+                displacement_weights=weights_t,
+                domain=domain,
+                stable_accumulation=args.stable_accumulation,
+                **kwargs,
+            )
 
-    print(f"  points={point_count}, size={size}, mesh_size={kwargs['mesh_size']}, levels={kwargs['number_of_fitting_levels']}")
-    print(f"  ANTs runtime:      {ants_seconds:.3f} s")
-    print(f"  ANTsTorch runtime: {torch_seconds:.3f} s on {torch_device}")
-    for component in range(dimension):
-        report(f"component {component}", ants_array[..., component], torch_array[..., component])
+        label = f"ANTsTorch ({torch_device}) compare_displacement_field_from_points"
+        torch_dense, torch_seconds = measure(label, run_antstorch, args.repeats, args.timing_records, torch_device)
+        peak_mib = read_cuda_peak_mib(torch_device) if has_cuda_mem else None
+        torch_array = vector_to_ants_order(torch_dense[0].detach().cpu().numpy().astype(np.float64))
+        last_torch_array = torch_array
+        if torch_device.type == "cpu":
+            torch_cpu_seconds = torch_seconds
 
-    if args.output_prefix:
+        ratio = ants_seconds / torch_seconds if torch_seconds > 0 else float("inf")
+        speedup_parts = [f"{ratio:.2f}x vs ANTs CPU"]
+        if torch_device.type != "cpu" and torch_cpu_seconds is not None and torch_seconds > 0:
+            speedup_parts.append(f"{torch_cpu_seconds / torch_seconds:.2f}x vs ANTsTorch CPU")
+        mem_note = f"  peak_CUDA={peak_mib:.1f} MiB" if peak_mib is not None else ""
+        print(
+            f"  ANTsTorch runtime ({torch_device}, {dtype}): {torch_seconds:.3f} s  "
+            f"({', '.join(speedup_parts)}){mem_note}"
+        )
+        for component in range(dimension):
+            report(f"component {component} [{torch_device}]", ants_array[..., component], torch_array[..., component])
+
+    if args.output_prefix and last_torch_array is not None:
         prefix = Path(args.output_prefix)
+        prefix.parent.mkdir(parents=True, exist_ok=True)
         ants.image_write(ants_result, f"{prefix}_ants_displacement_points.nii.gz")
         ants.image_write(
-            ants.from_numpy(torch_array, origin=[0.0] * dimension, spacing=[1.0] * dimension, has_components=True),
+            ants.from_numpy(last_torch_array, origin=[0.0] * dimension, spacing=[1.0] * dimension, has_components=True),
             f"{prefix}_antstorch_displacement_points.nii.gz",
         )
 
@@ -285,21 +420,21 @@ def compare_displacement_field_from_points(args, rng: np.random.Generator, devic
 def compare_displacement_field_from_dense_field(args, rng: np.random.Generator, device: torch.device) -> None:
     print("\n=== fit_bspline_displacement_field (dense field) ===")
     dimension = args.dimension
-    size = tuple(args.size[:dimension]) if args.size else (40, 32, 24)[:dimension]
-    # ants.from_numpy(..., has_components=True) expects the array shaped
-    # directly in ITK order (size_x, size_y[, size_z], components).
+    size = resolve_size(args.size, dimension)
     field = rng.normal(scale=0.1, size=size + (dimension,))
 
+    mesh_size = resolve_mesh_size(args.mesh_size, dimension, DEFAULT_DISPLACEMENT_MESH)
     kwargs = dict(
         number_of_fitting_levels=args.number_of_fitting_levels,
-        mesh_size=args.mesh_size[:dimension] if args.mesh_size else 1,
+        mesh_size=mesh_size,
         enforce_stationary_boundary=args.enforce_stationary_boundary,
     )
 
     try:
         ants_field_image = ants.from_numpy(field, spacing=(1.0,) * dimension, has_components=True)
+
         def run_ants_dense():
-            ants_result = ants.fit_bspline_displacement_field(
+            return ants.fit_bspline_displacement_field(
                 displacement_field=ants_field_image,
                 origin=[0.0] * dimension,
                 spacing=[1.0] * dimension,
@@ -307,60 +442,140 @@ def compare_displacement_field_from_dense_field(args, rng: np.random.Generator, 
                 direction=np.eye(dimension),
                 **kwargs,
             )
-            return ants_result
 
         ants_result, ants_seconds = measure(
-            "ANTs compare_displacement_field_from_dense_field", run_ants_dense,
-            args.repeats, args.timing_records)
+            "ANTs compare_displacement_field_from_dense_field",
+            run_ants_dense,
+            args.repeats,
+            args.timing_records,
+        )
     except (RuntimeError, AttributeError) as error:
         print(f"  SKIPPED: this ANTsPy build could not run the dense-field path ({error}).")
         return
     ants_array = ants_result.numpy().astype(np.float64)
 
-    torch_device = device
-    # ANTsPy stores vector fields as ``(*size, D)`` in direct ITK order,
-    # whereas ANTsTorch uses ``(N, D, *reversed(size))``.
-    component_first_reversed = np.transpose(
-        field, (field.ndim - 1,) + tuple(range(field.ndim - 2, -1, -1))
+    component_first_reversed = np.ascontiguousarray(
+        np.transpose(field, (field.ndim - 1,) + tuple(range(field.ndim - 2, -1, -1)))
     )
-    field_torch = torch.as_tensor(
-        np.ascontiguousarray(component_first_reversed), dtype=working_dtype(torch_device), device=torch_device
-    ).unsqueeze(0)
     domain = antstorch.ImageDomain(size=size, spacing=(1.0,) * dimension, origin=(0.0,) * dimension)
-    synchronize(torch_device)
-    def run_antstorch():
-        torch_dense = antstorch.fit_bspline_displacement_field(displacement_field=field_torch, domain=domain, **kwargs)
+
+    print(
+        f"  size={size} ({int(np.prod(size))} voxels), mesh_size={mesh_size}, "
+        f"levels={kwargs['number_of_fitting_levels']}, stable_accumulation={args.stable_accumulation}"
+    )
+    print(f"  ANTs runtime (CPU):           {ants_seconds:.3f} s")
+
+    torch_cpu_seconds = None
+    for torch_device in target_devices(args, device):
+        dtype = resolve_dtype(args.dtype, torch_device)
+        field_torch = torch.as_tensor(component_first_reversed, dtype=dtype, device=torch_device).unsqueeze(0)
         synchronize(torch_device)
-        return torch_dense
+        has_cuda_mem = reset_cuda_peak_memory(torch_device)
 
-    torch_dense, torch_seconds = measure(
-        "ANTsTorch compare_displacement_field_from_dense_field", run_antstorch, args.repeats, args.timing_records, device)
-    torch_array = vector_to_ants_order(torch_dense[0].detach().cpu().numpy().astype(np.float64))
+        def run_antstorch():
+            return antstorch.fit_bspline_displacement_field(
+                displacement_field=field_torch,
+                domain=domain,
+                stable_accumulation=args.stable_accumulation,
+                **kwargs,
+            )
 
-    print(f"  size={size}, mesh_size={kwargs['mesh_size']}, levels={kwargs['number_of_fitting_levels']}")
-    print(f"  ANTs runtime:      {ants_seconds:.3f} s")
-    print(f"  ANTsTorch runtime: {torch_seconds:.3f} s on {torch_device}")
-    for component in range(dimension):
-        report(f"component {component}", ants_array[..., component], torch_array[..., component])
+        label = f"ANTsTorch ({torch_device}) compare_displacement_field_from_dense_field"
+        torch_dense, torch_seconds = measure(label, run_antstorch, args.repeats, args.timing_records, torch_device)
+        peak_mib = read_cuda_peak_mib(torch_device) if has_cuda_mem else None
+        torch_array = vector_to_ants_order(torch_dense[0].detach().cpu().numpy().astype(np.float64))
+        if torch_device.type == "cpu":
+            torch_cpu_seconds = torch_seconds
+
+        ratio = ants_seconds / torch_seconds if torch_seconds > 0 else float("inf")
+        speedup_parts = [f"{ratio:.2f}x vs ANTs CPU"]
+        if torch_device.type != "cpu" and torch_cpu_seconds is not None and torch_seconds > 0:
+            speedup_parts.append(f"{torch_cpu_seconds / torch_seconds:.2f}x vs ANTsTorch CPU")
+        mem_note = f"  peak_CUDA={peak_mib:.1f} MiB" if peak_mib is not None else ""
+        print(
+            f"  ANTsTorch runtime ({torch_device}, {dtype}): {torch_seconds:.3f} s  "
+            f"({', '.join(speedup_parts)}){mem_note}"
+        )
+        for component in range(dimension):
+            report(f"component {component} [{torch_device}]", ants_array[..., component], torch_array[..., component])
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repeats", type=int, default=5, help="Timed runs per engine (default: 5; first sample cold).")
-    parser.add_argument("--image", default=None, help="Image path, or a bundled ANTsPy test image name (e.g. r16). Omit for synthetic data.")
-    parser.add_argument("--dimension", type=int, default=2, choices=(2, 3), help="Dimension for synthetic data (ignored when --image is given).")
-    parser.add_argument("--size", type=int, nargs="+", default=None, help="Domain size for synthetic data, ITK order.")
-    parser.add_argument("--num-points", type=int, default=None, help="Random/off-grid point count (comparison 1) or scattered point count (comparison 2). Default: full grid for comparison 1, 200 for comparison 2.")
-    parser.add_argument("--mesh-size", type=int, nargs="+", default=None, help="B-spline mesh size, ITK order (default: 4 for comparison 1, 1 for comparisons 2-3).")
+    parser.add_argument(
+        "--image",
+        default=None,
+        help="Image path, or a bundled ANTsPy test image name (e.g. r16). Omit for synthetic 3-D/2-D data.",
+    )
+    parser.add_argument(
+        "--dimension",
+        type=int,
+        default=None,
+        choices=(2, 3),
+        help="Dimension for synthetic data (default: image dimension if --image is given, else 3).",
+    )
+    parser.add_argument(
+        "--size",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Domain size for synthetic data, ITK order (default: 128 128 128 in 3-D, 256 256 in 2-D).",
+    )
+    parser.add_argument(
+        "--num-points",
+        type=int,
+        default=None,
+        help="Scattered point count (default in 3-D: 1,000,000 for scalar, 500,000 for displacement).",
+    )
+    parser.add_argument(
+        "--mesh-size",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Base B-spline mesh size, ITK order (default: 4 per axis for scalar, 2 per axis for displacement).",
+    )
     parser.add_argument("--number-of-fitting-levels", type=int, default=4)
     parser.add_argument("--random-weights", action="store_true", help="Use random per-point weights instead of uniform.")
-    parser.add_argument("--device", default=None, help="PyTorch device, e.g. cpu, mps or cuda (default: antstorch.get_default_device()).")
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="PyTorch device, e.g. cpu, mps or cuda (default: antstorch.get_default_device()).",
+    )
+    parser.add_argument(
+        "--also-torch-cpu",
+        action="store_true",
+        help="When --device is a GPU, also benchmark ANTsTorch on CPU for direct CPU-vs-GPU comparison.",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=("float32", "float64"),
+        default="float32",
+        help="Working dtype for ANTsTorch (default: float32; MPS always uses float32).",
+    )
+    parser.add_argument(
+        "--stable-accumulation",
+        dest="stable_accumulation",
+        action="store_true",
+        default=False,
+        help="Use deterministic chunked one-hot accumulation instead of vectorized scatter_add_.",
+    )
+    parser.add_argument(
+        "--no-stable-accumulation",
+        dest="stable_accumulation",
+        action="store_false",
+        help="Use vectorized scatter_add_ accumulation (default; much faster on 3-D MPS).",
+    )
     parser.add_argument("--enforce-stationary-boundary", dest="enforce_stationary_boundary", action="store_true", default=False)
     parser.add_argument("--no-enforce-stationary-boundary", dest="enforce_stationary_boundary", action="store_false")
     parser.add_argument("--skip-object-to-scattered-data", action="store_true")
     parser.add_argument("--skip-displacement-points", action="store_true")
     parser.add_argument("--skip-displacement-dense-field", action="store_true")
-    parser.add_argument("--output-prefix", default="bspline_scattered_comparison", help="Prefix for written .nii.gz outputs, or '' to skip writing files.")
+    parser.add_argument(
+        "--output-prefix",
+        default="bspline_scattered_comparison",
+        help="Prefix for written .nii.gz outputs and timings JSON, or '' to skip writing files.",
+    )
     parser.add_argument("--seed", type=int, default=1729)
     return parser.parse_args()
 
@@ -376,8 +591,19 @@ def main() -> None:
     if device.type == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError("--device mps was requested, but MPS is not available")
     rng = np.random.default_rng(args.seed)
-    if working_dtype(device) == torch.float32:
-        print(f"NOTE: {device} does not support float64; ANTsTorch runs in float32, ANTs in float64.")
+
+    if args.dimension is None:
+        if args.image is not None:
+            image_probe = load_image_or_none(args.image)
+            args.dimension = len(image_probe.shape)
+        else:
+            args.dimension = 3
+
+    itk_threads = os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "default")
+    print(
+        f"B-spline scattered-data benchmark: device={device}, dtype={args.dtype}, "
+        f"repeats={args.repeats}, ITK_threads={itk_threads}, stable_accumulation={args.stable_accumulation}"
+    )
 
     if not args.skip_object_to_scattered_data:
         compare_object_to_scattered_data(args, rng, device)
@@ -387,7 +613,9 @@ def main() -> None:
         compare_displacement_field_from_dense_field(args, rng, device)
 
     if args.output_prefix:
-        write_timings(f"{args.output_prefix}_timings.json", args.timing_records)
+        prefix = Path(args.output_prefix)
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        write_timings(f"{prefix}_timings.json", args.timing_records)
 
 
 if __name__ == "__main__":
