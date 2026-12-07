@@ -52,13 +52,16 @@ from antstorch.lamnr_flows.misc.latent_alignment import (
     flatten_latents,
 )
 from antstorch.lamnr_flows.misc.pcf_terms import (
+    add_clipped_reg_grad,
     add_pcf_args,
+    add_pcf_grad_clip_args,
     axis_loss_from_magnitudes,
     axis_row_magnitudes,
     grad_norm_decomposition,
     pcf_ramp,
     pcf_started,
     ramp,
+    reg_grad_flat,
 )
 
 
@@ -769,7 +772,7 @@ def _save_samples_grid(
 
 
 METRIC_COLUMNS = ["iter", "loss", "sum_bpd", "lr", "align", "pcf", "pcf_weight", "axis", "objective",
-                  "grad_norm", "grad_norm_main", "grad_norm_reg", "grad_cos"]
+                  "grad_norm", "grad_norm_main", "grad_norm_reg", "grad_cos", "reg_scale"]
 """Columns of metrics.csv (Glow and tabular LAMNr trainers).
 
 loss       : value optimized at this iteration (on lazy PCF iterations it includes the
@@ -786,6 +789,8 @@ grad_norm_main, grad_norm_reg, grad_cos : with --grad-norm-every N, every N iter
              gradient norms of the main objective (likelihood + alignment) and of the
              regularizer terms as weighted in the loss (PCF, axis), and their cosine (first
              micro-batch, rank 0, before clipping; empty otherwise).
+reg_scale  : with --pcf-grad-clip-ratio, on the iterations where the regularizer gradient is
+             computed, the factor applied to it (1 = not clipped, 0 = dropped as non-finite).
 """
 
 
@@ -801,9 +806,9 @@ def _fmt_metric(v) -> str:
 
 def _metrics_row(it, loss, sum_bpd, lr, align=None, pcf=None, pcf_weight=None,
                  axis=None, objective=None, grad_norm=None, grad_norm_main=None,
-                 grad_norm_reg=None, grad_cos=None) -> str:
+                 grad_norm_reg=None, grad_cos=None, reg_scale=None) -> str:
     vals = [loss, sum_bpd, lr, align, pcf, pcf_weight, axis, objective,
-            grad_norm, grad_norm_main, grad_norm_reg, grad_cos]
+            grad_norm, grad_norm_main, grad_norm_reg, grad_cos, reg_scale]
     return ",".join([str(int(it))] + [_fmt_metric(v) for v in vals]) + "\n"
 
 
@@ -1038,6 +1043,7 @@ def screen_dump_run_config(
     add("pcf_alpha / dims / warmup", f"{cfg.get('pcf_alpha', 0.0)} / {cfg.get('pcf_dims', 1)} / {cfg.get('pcf_warmup', 0)}")
     add("pcf_start", f"{cfg.get('pcf_start', 0)}")
     add("pcf every / samples / levels", f"{cfg.get('pcf_every', 1)} / {cfg.get('pcf_samples', 0)} / {cfg.get('pcf_levels_per_step', 0)}")
+    add("pcf_grad_clip_ratio", f"{cfg.get('pcf_grad_clip_ratio', 0.0)}")
     add("axis_beta / dims / warmup", f"{cfg.get('axis_beta', 0.0)} / {cfg.get('axis_dims', 1)} / {cfg.get('axis_warmup', 0)}")
 
     # CCA Screening
@@ -2053,6 +2059,14 @@ class BaseLAMNrTrainer(abc.ABC):
                 ) from ex
         grad_diag_every = max(0, int(getattr(args, "grad_norm_every", 0)))
         pcf_every = max(1, int(getattr(args, "pcf_every", 1)))
+        # --pcf-grad-clip-ratio: regularizer gradient computed apart and clipped against the
+        # likelihood gradient before the two are added (see pcf_terms.add_clipped_reg_grad).
+        reg_clip_ratio = float(getattr(args, "pcf_grad_clip_ratio", 0.0) or 0.0)
+        if reg_clip_ratio < 0.0:
+            raise ValueError("--pcf-grad-clip-ratio must be >= 0.")
+        if reg_clip_ratio > 0.0 and self.scaler.is_enabled():
+            raise ValueError("--pcf-grad-clip-ratio is not supported with fp16 loss scaling; "
+                             "use --precision mixed with bf16 (default) or fp32.")
         pcf_base_kwargs = {}
         if pcf_on:
             pcf_base_kwargs["pcf_dims"] = int(args.pcf_dims)
@@ -2134,6 +2148,8 @@ class BaseLAMNrTrainer(abc.ABC):
             bpd_views_acc: Optional[List[float]] = None
 
             bad_update = False
+            reg_flat_acc = None    # regularizer gradient (--pcf-grad-clip-ratio), summed over micro-batches
+            reg_scale_log = None
             x_last     = None
             w_nll, w_align = 1.0, 0.0
 
@@ -2363,8 +2379,16 @@ class BaseLAMNrTrainer(abc.ABC):
                         tqdm.write(f"[warn] --grad-norm-every disabled: {_e}")
                         grad_diag_every = 0
 
-                # Backward
-                loss_scaled = loss_total / float(grad_accum)
+                # Backward. With --pcf-grad-clip-ratio the regularizer gradient is taken apart
+                # (averaged over ranks) and only the main objective goes through backward().
+                if reg_clip_ratio > 0.0 and reg_term is not None and reg_term.requires_grad:
+                    _rparams = [p for g in self.opt.param_groups for p in g["params"] if p.requires_grad]
+                    _rf = reg_grad_flat(reg_term / float(grad_accum), _rparams, ddp=self.is_ddp)
+                    reg_flat_acc = _rf if reg_flat_acc is None else reg_flat_acc + _rf
+                    del _rf
+                    loss_scaled = (loss_total - reg_term) / float(grad_accum)
+                else:
+                    loss_scaled = loss_total / float(grad_accum)
                 if self.scaler.is_enabled():
                     self.scaler.scale(loss_scaled).backward()
                 else:
@@ -2406,6 +2430,13 @@ class BaseLAMNrTrainer(abc.ABC):
             if self.scaler.is_enabled():
                 self.scaler.unscale_(self.opt)
             all_params = [p for g in self.opt.param_groups for p in g["params"]]
+            if reg_flat_acc is not None:
+                _rparams = [p for p in all_params if p.requires_grad]
+                _n_main, _n_reg, reg_scale_log = add_clipped_reg_grad(_rparams, reg_flat_acc, reg_clip_ratio)
+                if reg_scale_log == 0.0 and self.rank == 0:
+                    tqdm.write(f"[pcf] non-finite regularizer gradient dropped at iter {it}")
+                del reg_flat_acc
+                reg_flat_acc = None
             total_norm = torch.nn.utils.clip_grad_norm_(
                 all_params, max_norm=float(getattr(args, "grad_clip", 2.0))
             )
@@ -2842,6 +2873,7 @@ class BaseLAMNrTrainer(abc.ABC):
                         grad_norm_main=grad_diag[0] if grad_diag else None,
                         grad_norm_reg=grad_diag[1] if grad_diag else None,
                         grad_cos=grad_diag[2] if grad_diag else None,
+                        reg_scale=reg_scale_log,
                     ))
 
             # Eval + checkpoint. _run_eval must be called by *every* rank

@@ -181,6 +181,67 @@ def grad_norm_decomposition(main_loss: torch.Tensor, reg_loss, params):
     return n_main, n_reg, cos
 
 
+def reg_grad_flat(reg_loss: torch.Tensor, params, ddp: bool = False) -> torch.Tensor:
+    """Gradient of the regularizer terms alone, flattened in float32 (for --pcf-grad-clip-ratio).
+
+    Uses torch.autograd.grad with retain_graph=True: nothing is accumulated in .grad and
+    DistributedDataParallel's reducer hooks are not triggered, so with DDP the gradient is
+    averaged over ranks here explicitly (all_reduce), like the likelihood gradient that DDP
+    averages in backward(). ``params`` must be the list used later by add_clipped_reg_grad.
+    """
+    g = torch.autograd.grad(reg_loss, params, retain_graph=True, allow_unused=True)
+    flat = torch.cat([(gi if gi is not None else torch.zeros_like(p)).reshape(-1).float()
+                      for gi, p in zip(g, params)])
+    if ddp:
+        import torch.distributed as dist
+        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        flat /= float(dist.get_world_size())
+    return flat
+
+
+def add_clipped_reg_grad(params, reg_flat: torch.Tensor, ratio: float):
+    """Add the regularizer gradient to the parameters' .grad (which hold the main gradient:
+    likelihood + alignment, already averaged over ranks and unscaled), after scaling it so
+    that its norm is at most ratio * ||main gradient||.
+
+    Returns (norm_main, norm_reg, scale). A non-finite regularizer gradient is dropped
+    (scale 0) instead of poisoning the step.
+    """
+    flats = [(p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1).float() for p in params]
+    n_main = float(torch.cat(flats).norm()) if flats else 0.0
+    n_reg = float(reg_flat.norm())
+    if not math.isfinite(n_reg):
+        scale = 0.0
+    elif n_reg <= ratio * n_main or n_reg == 0.0:
+        scale = 1.0
+    else:
+        scale = ratio * n_main / n_reg
+    if scale > 0.0:
+        off = 0
+        for p in params:
+            k = p.numel()
+            g = reg_flat[off:off + k].view_as(p).to(p.dtype) * scale
+            if p.grad is None:
+                p.grad = g.clone()
+            else:
+                p.grad.add_(g)
+            off += k
+    return n_main, n_reg, scale
+
+
+def add_pcf_grad_clip_args(ap) -> None:
+    """--pcf-grad-clip-ratio (Glow trainers)."""
+    ap.add_argument("--pcf-grad-clip-ratio", type=float, default=0.0, metavar="R",
+        help="Clip the gradient of the regularizer terms (PCF, axis) on its own, before adding it "
+             "to the likelihood gradient: its norm is limited to R times the norm of the "
+             "likelihood (+ alignment) gradient of the same step. A heavy-tailed PCF estimate "
+             "(a nearly null encoder row makes log||dz_k/dx|| dive) can otherwise give a gradient "
+             "orders of magnitude larger than the likelihood's, which then sets the whole step "
+             "direction even after --grad-clip. A non-finite regularizer gradient is dropped for "
+             "that step. Costs one extra backward pass through the regularizer graph on PCF "
+             "iterations. The applied scale is logged in metrics.csv (reg_scale). 0 (default): off.")
+
+
 def add_grad_norm_args(ap) -> None:
     """--grad-norm-every: gradient-norm diagnostics (all LAMNr trainers)."""
     g = ap.add_argument_group("gradient diagnostics")
