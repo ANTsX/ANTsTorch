@@ -387,7 +387,7 @@ How to read the numbers:
 
 - ANTs always runs on the CPU of the host it ran on, and the two hosts differ. Speed ratios are therefore meaningful within a column, not between MPS and CUDA.
 - ``ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=2``.
-- MPS has no float64. `compare_bspline_scattered_data.py` runs ANTsTorch in float32 on MPS and in float64 elsewhere; N4, denoising and cortical thickness use the library's own dtype handling.
+- MPS has no float64. `compare_bspline_scattered_data.py` defaults to `float32` and vectorized accumulation (`--no-stable-accumulation`) across CPU, MPS, and CUDA (pass `--dtype float64` for a float64 audit on CPU/CUDA); N4, denoising and cortical thickness use the library's own dtype handling.
 - Ratio = ANTs time / ANTsTorch time.
 
 ### Run time
@@ -416,8 +416,8 @@ Timing dispersion (seconds; Q1–Q3, N=5):
 | Cortical thickness | CUDA | 639.168 [638.706, 639.690] | 31.372 [31.315, 31.380] |
 
 - Cortical thickness: Deep Atropos is run once and shared by both engines; it is excluded from these times (86.1 s on MPS, 37.2 s on CUDA).
-- Peak ANTsTorch CUDA memory: 3332 MiB (denoising), 544.9 MiB (N4).
-- B-spline fitting is not in the table: the problems are tiny (MPS medians: ANTs 1.1–2.7 ms; ANTsTorch 10–48 ms; CUDA medians: ANTs 1.7–5.4 ms; ANTsTorch 11–64 ms), so start-up overhead strongly affects individual measurements; all five samples are retained in the run records.
+- Peak ANTsTorch CUDA memory: 3332 MiB (denoising), 544.9 MiB (N4); 3-D B-spline fitting peaks at 2917.6 MiB (1M scalar points), 1890.1 MiB (500k displacement points), and 7152.4 MiB (128³×3 dense field).
+- B-spline fitting uses its own synthetic 3-D volumetric suite (`128³`, 4 levels, `float32`, `--no-stable-accumulation`) rather than `S_template3` and is tabulated separately below together with direct ANTsTorch CPU vs. GPU (`--also-torch-cpu`) timings.
 
 ### Agreement with ANTs
 
@@ -449,15 +449,35 @@ Observations:
 
 ### B-spline fitting on scattered data
 
-Synthetic 2-D data, 4 fitting levels; RMSE against ANTsPy.
+Synthetic 3-D volumetric suite (`128×128×128` domain, 4 fitting levels, `float32`, `--no-stable-accumulation`, `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=2`, `N=5` with cold first run), run with `--also-torch-cpu` to compare ANTs CPU, ANTsTorch CPU, and ANTsTorch GPU on the same host:
 
-| Comparison | MPS (float32) | CUDA (float64) |
+```bash
+ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=2 python tools/benchmarks/compare_bspline_scattered_data.py \
+    --device mps --also-torch-cpu --repeats 5 --output-prefix ""
+ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=2 python tools/benchmarks/compare_bspline_scattered_data.py \
+    --device cuda:0 --also-torch-cpu --repeats 5 --output-prefix ""
+```
+
+Run time (median `[Q1, Q3]` in seconds, `N=5`):
+
+| Task (3-D `128³`, 4 levels) | Host / GPU | ANTs CPU (s) | ANTsTorch CPU (s) | ANTsTorch GPU (s) | GPU vs. ANTs CPU | GPU vs. Torch CPU | Peak CUDA |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Scalar scattered (`1,000,000` pts, mesh `4³`) | Apple M4 (MPS) | 6.520 `[6.519, 7.060]` | 2.616 `[2.564, 2.737]` | 0.691 `[0.646, 0.766]` | 9.44× | 3.79× | — |
+| | RTX A6000 (CUDA) | 8.450 `[8.433, 8.501]` | 2.724 `[2.602, 2.746]` | 0.238 `[0.238, 0.239]` | 35.44× | 11.42× | 2917.6 MiB |
+| Displacement, scattered (`500,000` pts, mesh `2³`) | Apple M4 (MPS) | 2.096 `[2.094, 2.251]` | 2.595 `[2.547, 2.606]` | 0.810 `[0.806, 0.839]` | 2.59× | 3.21× | — |
+| | RTX A6000 (CUDA) | 3.106 `[3.105, 3.110]` | 11.901 `[11.785, 11.920]` | 0.253 `[0.253, 0.253]` | 12.26× | 46.98× | 1890.1 MiB |
+| Displacement, dense (`128³×3`, mesh `2³`) | Apple M4 (MPS) | 3.255 `[3.228, 3.282]` | 4.979 `[4.941, 5.129]` | 1.143 `[1.083, 1.175]` | 2.85× | 4.35× | — |
+| | RTX A6000 (CUDA) | 6.223 `[6.120, 6.462]` | 13.734 `[13.723, 13.818]` | 0.362 `[0.362, 0.362]` | 17.20× | 37.95× | 7152.4 MiB |
+
+Agreement against ANTsPy (RMSE, `float32`; Pearson correlation ≥ 0.99999999 in every case):
+
+| Comparison | MPS (`float32`) | CUDA (`float32`) |
 |---|---:|---:|
-| `fit_bspline_object_to_scattered_data` (1920 points, mesh 4) | 3.45e-6 | 3.22e-6 |
-| `fit_bspline_displacement_field`, scattered points, component 0 / 1 | 8.20e-5 / 7.87e-5 | 8.19e-5 / 7.85e-5 |
-| `fit_bspline_displacement_field`, dense field, component 0 / 1 | 1.33e-6 / 6.68e-7 | 1.33e-6 / 6.68e-7 |
+| `fit_bspline_object_to_scattered_data` (`1,000,000` pts, mesh `4³`) | 4.76e-6 | 3.97e-6 |
+| `fit_bspline_displacement_field`, scattered (`500,000` pts, comp. 0 / 1 / 2) | 6.40e-6 / 1.42e-5 / 1.55e-5 | 6.40e-6 / 1.42e-5 / 1.55e-5 |
+| `fit_bspline_displacement_field`, dense (`128³×3`, comp. 0 / 1 / 2) | 5.46e-8 / 5.40e-8 / 5.27e-8 | 5.46e-8 / 5.40e-8 / 5.27e-8 |
 
-The correlation is ≥ 0.99999999 in every case. The float32 run on MPS is within about 7 % of the float64 run on CUDA, so the remaining difference from ANTs is not float32 round-off.
+On small 2-D inputs (e.g., `--image r16` or legacy `48×40` synthetic problems), ANTs CPU completes in milliseconds (`~24–112 ms` on `r16`, `1.1–5.4 ms` on `48×40`), so GPU dispatch overhead masks accelerator throughput; the 3-D volumetric defaults above reflect the scale of neuroimaging workflows where GPU acceleration delivers `2.59×–9.44×` (MPS) and `12.26×–35.44×` (CUDA) speedups over two-thread ANTs CPU (and `3.21×–4.35×` / `11.42×–46.98×` over PyTorch CPU).
 
 ---
 
