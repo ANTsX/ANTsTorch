@@ -126,8 +126,8 @@ def read_channels(paths, size, slice_idx=0):
 def build_channel_loaders(view_specs, size, train_samples, val_samples, batch, num_workers,
                           val_frac, subject_limit, channels_per_view=1, split_manifest=None,
                           allow_missing=False, slice_idx=0, do_aug=True, aug_schedules=None,
-                          disable_aug_anneal=False, seed=0, is_ddp=False, rank=0,
-                          world_size=1, intensity='to01'):
+                          disable_aug_anneal=False, seed=0, split_seed=None, is_ddp=False,
+                          rank=0, world_size=1, intensity='to01'):
     if channels_per_view < 1 or len(view_specs) % channels_per_view:
         raise ValueError('channels_per_view must divide the number of --view specifications')
     samples, split, missing = assemble_channel_paths(view_specs, split_manifest, allow_missing)
@@ -144,7 +144,7 @@ def build_channel_loaders(view_specs, size, train_samples, val_samples, batch, n
     else:
         # Repeated acquisitions stay together during a random split too.
         groups = sorted({key.rsplit('-', 1)[0] if re.fullmatch(r'CTC\d+-\d+-\d+', key) else key for key in keys})
-        rng = np.random.default_rng(seed)
+        rng = np.random.default_rng(seed if split_seed is None else int(split_seed))
         rng.shuffle(groups)
         count = min(max(0, round(val_frac * len(groups))), len(groups) - 1)
         held_out = set(groups[:count])

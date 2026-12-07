@@ -95,3 +95,70 @@ def test_glow_trainer_3d(dummy_args):
     assert views[0].shape == (1, 1, 32, 32, 32)
 
     print("Test 3D: Initialisation réussie.")
+
+
+def test_split_seed_cli_and_forwarding_across_glow_and_temporal(tmp_path, monkeypatch):
+    from antstorch.lamnr_flows.scripts import train_lamnr_glow_2d as g2
+    from antstorch.lamnr_flows.scripts import train_lamnr_glow_3d as g3
+    from antstorch.lamnr_flows.scripts import train_lamnr_flows_hybrid_temporal as ht
+
+    # CLI defaults and explicit overrides across 2D, 3D, and temporal trainers
+    a2_def = g2._build_args(["--view", "a", "--view", "b", "--seed", "3"])
+    a2_set = g2._build_args(["--view", "a", "--view", "b", "--seed", "3", "--split-seed", "0"])
+    assert a2_def.split_seed is None and a2_set.split_seed == 0
+
+    a3_def = g3._build_args(["--view", "a", "--view", "b", "--seed", "3"])
+    a3_set = g3._build_args(["--view", "a", "--view", "b", "--seed", "3", "--split-seed", "0"])
+    assert a3_def.split_seed is None and a3_set.split_seed == 0
+
+    at_def = ht._build_args(["--manifest", "m.csv", "--config", "c.json", "--seed", "3"])
+    at_set = ht._build_args(["--manifest", "m.csv", "--config", "c.json", "--seed", "3", "--split-seed", "0"])
+    assert at_def.split_seed is None and at_set.split_seed == 0
+
+    # Verify build_loaders forwards split_seed on 2D and 3D trainers
+    seen = {}
+    packed_2d = [torch.randn(2, 2, 8, 8)]
+    packed_3d = [torch.randn(2, 2, 8, 8, 8)]
+
+    def fake_2d(**kwargs):
+        seen["2d"] = (kwargs["seed"], kwargs["split_seed"])
+        return packed_2d, packed_2d, object()
+
+    def fake_3d(**kwargs):
+        seen["3d"] = (kwargs["seed"], kwargs["split_seed"])
+        return packed_3d, packed_3d, object()
+
+    monkeypatch.setattr(g2, "build_loaders_from_globs", fake_2d)
+    monkeypatch.setattr(g3, "build_loaders_from_globs_3d", fake_3d)
+
+    t2 = LAMNrGlow2DTrainer()
+    t2.is_ddp, t2.rank, t2.world_size = False, 0, 1
+    a2_set.num_views = 2
+    t2.build_loaders(a2_set)
+
+    t3 = LAMNrGlow3DTrainer()
+    t3.is_ddp, t3.rank, t3.world_size = False, 0, 1
+    a3_set.num_views = 2
+    t3.build_loaders(a3_set)
+
+    assert seen["2d"] == (3, 0)
+    assert seen["3d"] == (3, 0)
+
+    # Verify build_channel_loaders honours split_seed independently of seed
+    from antstorch.lamnr_flows.core.image_channel_loaders import build_channel_loaders
+    from tests.lamnr_flows.core.test_glow_image_channels import cohort
+
+    views, _, _, _ = cohort(tmp_path)
+    tr0, val0, _ = build_channel_loaders(
+        views, (8, 8), train_samples=2, val_samples=2, batch=1, num_workers=0,
+        val_frac=0.4, subject_limit=None, channels_per_view=1, slice_idx=5,
+        do_aug=False, seed=0,
+    )
+    tr1_fixed, val1_fixed, _ = build_channel_loaders(
+        views, (8, 8), train_samples=2, val_samples=2, batch=1, num_workers=0,
+        val_frac=0.4, subject_limit=None, channels_per_view=1, slice_idx=5,
+        do_aug=False, seed=1, split_seed=0,
+    )
+    assert tr1_fixed.dataset.used_subject_ids == tr0.dataset.used_subject_ids
+    assert val1_fixed.dataset.used_subject_ids == val0.dataset.used_subject_ids
+

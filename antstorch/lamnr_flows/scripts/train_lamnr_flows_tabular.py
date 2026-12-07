@@ -389,7 +389,13 @@ class TabularLAMNrTrainer(BaseLAMNrTrainer):
         Sets self._view_dims and self.normalizers for use by build_models()
         and save_checkpoint().
         """
-        rng   = np.random.default_rng(args.seed)
+        split_seed = (
+            args.seed
+            if getattr(args, "split_seed", None) is None
+            else int(args.split_seed)
+        )
+        self.split_seed = split_seed
+        rng   = np.random.default_rng(split_seed)
         dfs   = _load_views(args.views)
         N     = len(dfs[0])
         idx   = np.arange(N)
@@ -1193,6 +1199,9 @@ def _build_args() -> argparse.Namespace:
     ap.add_argument("--devices", type=str, default="cpu",
         help="Device string, e.g. 'cpu', 'cuda:0', 'mps'.")
     ap.add_argument("--seed",    type=int, default=0)
+    ap.add_argument("--split-seed", type=int, default=None,
+        help="Random seed for the internal train/val split (defaults to --seed). "
+             "Keep fixed across training-seed replicates or when resuming with a new --seed.")
     ap.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=True,
         help="cuDNN deterministic kernels (default). --no-deterministic enables cuDNN autotuning (faster, not bit-reproducible).")
 
