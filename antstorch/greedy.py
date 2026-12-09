@@ -1023,41 +1023,56 @@ def greedy_registration(
         else:
             restr_t_zyx = None
 
-    # 7b. Physical inverse and/or digital-diffeomorphism finish (syntx >= 6.36, default on), both on the tensor
-    # layout (axes AND components reversed).
+    # 7b. Digital-diffeomorphism finish and physical inverse, both on the tensor layout (axes AND components
+    # reversed), in syntx >= 6.45.1's order: the forward displacement is polished ALONE (unidirectional, no
+    # stationary boundary), the inverse is then solved from the polished field (Anderson, free outer layer) and
+    # polished alone in turn. return_inverse therefore never alters the forward field, and no artificial Dirichlet
+    # rim is imposed on a field that is not zero at the domain faces. (Until 2026-12-08 antstorch polished the
+    # (forward, inverse) PAIR with a stationary boundary, syntx <= 6.45.0: on Mindboggle it left
+    # small folds on 41/90 pairs of greedy/navier and broke greedy_regadam on MPS.)
     from .syn.bridge import displacement_zyx_to_ants_image
     _dd_on = digital_diffeomorphism and sum(reg_iterations) > 0
     _dd_kw = dict(spacing=fixed.spacing, origin=fixed.origin, direction=fixed.direction,
                   jac_floor=digital_diffeomorphism_floor, steps=digital_diffeomorphism_steps,
-                  stationary_boundary=(padding_mode == "border"))
+                  stationary_boundary=False)
+
+    def _require_finite(field: torch.Tensor, what: str) -> None:
+        if not bool(torch.isfinite(field).all()):
+            raise FloatingPointError(
+                f"antstorch.greedy: the {what} displacement field contains NaN/Inf after optimisation "
+                f"(optimizer={model.optimizer!r}, regularizer={reg_mode!r}); the registration diverged.")
+
+    def _dd_unidirectional(field: torch.Tensor) -> torch.Tensor:
+        from .syn.core.digital_diffeomorphism import enforce_digital_diffeomorphism_nd
+        out = enforce_digital_diffeomorphism_nd(field, None, **_dd_kw)
+        return out[0] if isinstance(out, tuple) else out
+
+    _require_finite(disp_t, "forward")
+    if _dd_on:
+        disp_t = _dd_unidirectional(disp_t)
+        if restr_t_zyx is not None:
+            with torch.no_grad():
+                disp_t = disp_t * restr_t_zyx
+    disp_img = displacement_zyx_to_ants_image(disp_t, fixed)
+
     inv_disp_img = None
     t1_inv = 0.0
     if return_inverse:
         t0_inv = time.time()
         if verbose:
             print("[greedy] Computing physical inverse displacement field with Anderson acceleration...")
+        # syntx switches to its fixed-point solver above 16.7 M voxels (memory); antstorch keeps Anderson.
         inv_disp_t = update_inverse_field_nd_anderson(
             W_disp=disp_t, W_inv_disp=None, steps=max(anderson_steps, 15), m=anderson_m,
-            spacing=fixed.spacing, origin=fixed.origin, direction=fixed.direction)
+            spacing=fixed.spacing, origin=fixed.origin, direction=fixed.direction, stationary_boundary=False)
+        _require_finite(inv_disp_t, "inverse")
         if _dd_on:
-            from .syn.core.digital_diffeomorphism import enforce_digital_diffeomorphism_nd
-            disp_t, inv_disp_t = enforce_digital_diffeomorphism_nd(disp_t, inv_disp_t, ice_tol=0.30, **_dd_kw)
+            inv_disp_t = _dd_unidirectional(inv_disp_t)
         if restr_t_zyx is not None:
             with torch.no_grad():
-                disp_t = disp_t * restr_t_zyx
                 inv_disp_t = inv_disp_t * restr_t_zyx
-        disp_img = displacement_zyx_to_ants_image(disp_t, fixed)
         inv_disp_img = displacement_zyx_to_ants_image(inv_disp_t, fixed)
         t1_inv = time.time() - t0_inv
-    else:
-        if _dd_on:
-            from .syn.core.digital_diffeomorphism import enforce_digital_diffeomorphism_nd
-            disp_t = enforce_digital_diffeomorphism_nd(disp_t, None, **_dd_kw)
-            disp_t = disp_t[0] if isinstance(disp_t, tuple) else disp_t
-            if restr_t_zyx is not None:
-                with torch.no_grad():
-                    disp_t = disp_t * restr_t_zyx
-        disp_img = displacement_zyx_to_ants_image(disp_t, fixed)
 
     affine_file = None
     if aff_tx is not None:

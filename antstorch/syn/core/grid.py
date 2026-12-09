@@ -551,3 +551,9 @@ def resize_field(field: torch.Tensor, size, mode: str = None) -> torch.Tensor:
     field_cf = torch.movedim(field, -1, 1)                                       # (B, dim, *spatial)
     resized_cf = F.interpolate(field_cf, size=size, mode=mode, align_corners=True)
     return torch.movedim(resized_cf, 1, -1)                                       # (B, *size, dim)
+
+
+def physical_disp_to_normalized_fast(x_phys_base, disp, M, b, subtract: bool = False):
+    """``(x_phys_base +/- disp) @ M + b`` (port of ``syntx.spatial.physical_disp_to_normalized_fast``; syntx's fused
+    Metal / CUDA path is not ported, this is its PyTorch fallback)."""
+    return physical_to_normalized_fast((x_phys_base - disp) if subtract else (x_phys_base + disp), M, b)

@@ -636,7 +636,7 @@ def integrate_time_varying_velocity_field(
 
 def update_inverse_field_nd_anderson(
     W_disp: torch.Tensor,
-    W_inv_disp: torch.Tensor,
+    W_inv_disp: torch.Tensor = None,
     steps: int = 30,
     m: int = 5,
     smoothing_sigma: float = 0.0,
@@ -645,7 +645,8 @@ def update_inverse_field_nd_anderson(
     spacing=None,
     origin=None,
     direction=None,
-    X_phys=None
+    X_phys=None,
+    stationary_boundary: bool = True,
 ) -> torch.Tensor:
     """Anderson-accelerated fixed-point inversion of a displacement field.
 
@@ -675,6 +676,9 @@ def update_inverse_field_nd_anderson(
         coordinate space if any is missing.
     X_phys : torch.Tensor, optional
         Precomputed physical-coordinate grid.
+    stationary_boundary : bool, default True
+        Keep the inverse at zero on every face of the domain (ITK). ``False`` (syntx >= 6.45.1, used by
+        :func:`antstorch.greedy.greedy_registration`) leaves the outermost voxel layer free.
 
     Returns
     -------
@@ -706,7 +710,7 @@ def update_inverse_field_nd_anderson(
     if use_physical:
         if X_phys is None:
             X_phys = get_physical_grid_torch(spatial, spacing, origin, direction, device=device, dtype=dtype)
-        boundary_mask = get_boundary_mask(spatial, device, dtype)
+        boundary_mask = get_boundary_mask(spatial, device, dtype) if stationary_boundary else None
         spacing_rev = tuple(reversed(spacing))
         origin_rev = tuple(reversed(origin))
         dir_arr = np.asarray(direction)
@@ -722,7 +726,7 @@ def update_inverse_field_nd_anderson(
         grids = [torch.linspace(-1, 1, size, device=device, dtype=dtype) for size in spatial]
         meshgrid = torch.meshgrid(*grids, indexing='ij')
         identity = torch.stack(list(reversed(meshgrid)), dim=-1).unsqueeze(0).expand(B, *([-1] * (dim + 1)))
-        boundary_mask = get_boundary_mask(spatial, device, dtype)
+        boundary_mask = get_boundary_mask(spatial, device, dtype) if stationary_boundary else None
         voxel_scale = torch.tensor(
             [float((s - 1) / 2.0) for s in reversed(spatial)],
             device=device, dtype=dtype
@@ -772,7 +776,8 @@ def update_inverse_field_nd_anderson(
             else:
                 v_new = separable_gaussian_filter(v_new, smoothing_sigma)
 
-        v_new = v_new * boundary_mask
+        if boundary_mask is not None:
+            v_new = v_new * boundary_mask
         return v_new, max_error_norm, mean_error_norm, residual_fp_sq
 
     v_k = W_inv_disp.clone()
@@ -843,7 +848,8 @@ def update_inverse_field_nd_anderson(
                 del column
 
             v_candidate = v_new_flat.reshape(W_inv_disp.shape)
-            v_candidate = v_candidate * boundary_mask
+            if boundary_mask is not None:
+                v_candidate = v_candidate * boundary_mask
             del v_new_flat
 
             if use_physical:
