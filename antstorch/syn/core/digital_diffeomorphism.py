@@ -1,7 +1,7 @@
 """
 Digital diffeomorphism constraint & post-composition projection.
 
-Port of ``syntx.core.digital_diffeomorphism`` (syntx v6.39.0, 2026-11-18), PyTorch functions only
+Port of ``syntx.core.digital_diffeomorphism`` (syntx v6.61.0, re-ported 2026-12-08), PyTorch functions only
 (the JAX wrapper and the ANTs-image convenience wrapper of syntx are not ported). Used by
 :func:`antstorch.syn.syn.syn_registration` and :func:`antstorch.greedy.greedy_registration`
 (``digital_diffeomorphism=True``, the syntx-aligned default). The numerics are kept line for line;
@@ -55,6 +55,7 @@ from .grid import (
     get_physical_grid_torch,
     get_physical_to_normalized_affine,
     physical_to_normalized_fast,
+    physical_disp_to_normalized_fast,
     sample_field_cf,
 )
 from .inverse import (
@@ -62,6 +63,234 @@ from .inverse import (
     _solve_spd_lm_torch,
 )
 from .smoothing import get_boundary_mask
+
+
+def _deterministic_index_add_0_(
+    dst_2d: torch.Tensor,
+    idx_1d: torch.Tensor,
+    src_2d: torch.Tensor,
+) -> None:
+    """Collision-free deterministic ``dst_2d.index_add_(0, idx_1d, src_2d)`` on MPS & CUDA."""
+    if idx_1d.numel() == 0:
+        return
+    if dst_2d.device.type == "cpu":
+        dst_2d.index_add_(0, idx_1d, src_2d)
+        return
+    if dst_2d.dtype == torch.float32 and src_2d.dtype == torch.float32 and dst_2d.is_contiguous():
+        from ._dd_kernels import fused_deterministic_scatter_add_f32
+
+        if fused_deterministic_scatter_add_f32(dst_2d, idx_1d, src_2d, add_into_dst=True):
+            return
+    order = torch.argsort(idx_1d, stable=True)
+    s_idx = idx_1d[order]
+    s_src = src_2d[order]
+    n = int(s_idx.shape[0])
+    is_first = torch.ones((n,), dtype=torch.bool, device=s_idx.device)
+    if n > 1:
+        is_first[1:] = s_idx[1:] != s_idx[:-1]
+    uniq_idx = s_idx[is_first]
+    n_uniq = int(uniq_idx.shape[0])
+    if n_uniq == n:
+        dst_2d.index_add_(0, s_idx, s_src)
+        return
+    pos = torch.arange(n, device=s_idx.device)
+    seg_id = torch.cumsum(is_first.to(torch.long), dim=0) - 1
+    rank = pos - pos[is_first][seg_id]
+    d_max = int(rank.amax().item()) + 1
+    c_dim = int(s_src.shape[1])
+    for r0 in range(0, d_max, 32):
+        w = min(32, d_max - r0)
+        buf = s_src.new_zeros((n_uniq * w, c_dim))
+        if d_max <= 32:
+            buf.index_copy_(0, seg_id * w + rank, s_src)
+        else:
+            m = (rank >= r0) & (rank < r0 + w)
+            buf.index_copy_(0, seg_id[m] * w + (rank[m] - r0), s_src[m])
+        dst_2d.index_add_(0, uniq_idx, buf.view(n_uniq, w, c_dim).sum(dim=1))
+
+
+def _build_static_gather_plan(idx: torch.Tensor, k_rows: int) -> dict:
+    """Precompute a zero-atomic, zero-sentinel-contention gather/adjoint plan for fixed ``idx``."""
+    out_shape = idx.shape
+    idx_flat = idx.reshape(-1)
+    n_flat = int(idx_flat.numel())
+    valid = (idx_flat >= 0) & (idx_flat < k_rows)
+    safe_idx = idx_flat.clamp(0, max(k_rows - 1, 0))
+    src_v = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+    if src_v.numel() == 0 or k_rows <= 0:
+        return {
+            "empty": True,
+            "out_shape": out_shape,
+            "k_rows": k_rows,
+        }
+    tgt_v = idx_flat[src_v]
+    if idx.device.type == "cpu":
+        return {
+            "empty": False,
+            "cpu": True,
+            "out_shape": out_shape,
+            "k_rows": k_rows,
+            "safe_idx": safe_idx,
+            "valid_f": valid.unsqueeze(-1),
+            "src_v": src_v,
+            "tgt_v": tgt_v,
+        }
+    order = torch.argsort(tgt_v, stable=True)
+    src_s = src_v[order]
+    tgt_s = tgt_v[order]
+    n = int(tgt_s.shape[0])
+    is_first = torch.ones((n,), dtype=torch.bool, device=idx.device)
+    if n > 1:
+        is_first[1:] = tgt_s[1:] != tgt_s[:-1]
+    uniq_idx = tgt_s[is_first]
+    n_uniq = int(uniq_idx.shape[0])
+    inv_src = None
+    if n_uniq == n:
+        d_max = 1
+        seg_id = None
+        rank = None
+    else:
+        pos = torch.arange(n, device=idx.device)
+        seg_id = torch.cumsum(is_first.to(torch.long), dim=0) - 1
+        rank = pos - pos[is_first][seg_id]
+        d_max = int(rank.amax().item()) + 1
+        if d_max <= 64:
+            inv_src = torch.full((k_rows, d_max), n_flat, dtype=torch.long, device=idx.device)
+            inv_src[tgt_s, rank] = src_s
+    return {
+        "empty": False,
+        "cpu": False,
+        "out_shape": out_shape,
+        "k_rows": k_rows,
+        "safe_idx": safe_idx,
+        "valid_f": valid.unsqueeze(-1),
+        "src_s": src_s,
+        "uniq_idx": uniq_idx,
+        "n_uniq": n_uniq,
+        "d_max": d_max,
+        "inv_src": inv_src,
+        "seg_id": seg_id,
+        "rank": rank,
+    }
+
+
+class _StaticSentinelGather0(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, plan: dict) -> torch.Tensor:
+        ctx.plan = plan
+        c_dim = int(x.shape[1])
+        out_sh = (*plan["out_shape"], c_dim)
+        if plan["empty"]:
+            return x.new_zeros(out_sh)
+        gathered = x[plan["safe_idx"]] * plan["valid_f"].to(x.dtype)
+        return gathered.view(out_sh)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        plan = ctx.plan
+        c_dim = int(grad_out.shape[-1])
+        k_rows = int(plan["k_rows"])
+        if plan["empty"]:
+            return grad_out.new_zeros((k_rows, c_dim)), None
+        g_flat = grad_out.reshape(-1, c_dim)
+        if plan["cpu"]:
+            grad_x = grad_out.new_zeros((k_rows, c_dim))
+            grad_x.index_add_(0, plan["tgt_v"], g_flat[plan["src_v"]])
+            return grad_x, None
+        inv_src = plan["inv_src"]
+        if inv_src is not None:
+            g_pad = torch.cat([g_flat, grad_out.new_zeros((1, c_dim))], dim=0)
+            return g_pad[inv_src].sum(dim=1), None
+        grad_x = grad_out.new_zeros((k_rows, c_dim))
+        g_s = g_flat[plan["src_s"]]
+        d_max = int(plan["d_max"])
+        if d_max == 1:
+            grad_x[plan["uniq_idx"]] = g_s
+            return grad_x, None
+        n_uniq = int(plan["n_uniq"])
+        seg_id = plan["seg_id"]
+        rank = plan["rank"]
+        uniq_idx = plan["uniq_idx"]
+        for r0 in range(0, d_max, 32):
+            w = min(32, d_max - r0)
+            buf = g_s.new_zeros((n_uniq, w, c_dim))
+            if d_max <= 32:
+                buf[seg_id, rank] = g_s
+            else:
+                m = (rank >= r0) & (rank < r0 + w)
+                buf[seg_id[m], rank[m] - r0] = g_s[m]
+            grad_x.index_add_(0, uniq_idx, buf.sum(dim=1))
+        return grad_x, None
+
+
+class _DynamicSentinelGather0(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, a_idx: torch.Tensor) -> torch.Tensor:
+        k_rows = int(x.shape[0])
+        c_dim = int(x.shape[1])
+        out_sh = (*a_idx.shape, c_dim)
+        if k_rows <= 0 or a_idx.numel() == 0:
+            ctx.empty = True
+            ctx.k_rows = k_rows
+            return x.new_zeros(out_sh)
+        valid = (a_idx >= 0) & (a_idx < k_rows)
+        ctx.empty = False
+        ctx.k_rows = k_rows
+        ctx.save_for_backward(a_idx, valid)
+        safe = a_idx.clamp(0, k_rows - 1)
+        return (x[safe] * valid.unsqueeze(-1).to(x.dtype)).view(out_sh)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        k_rows = int(ctx.k_rows)
+        c_dim = int(grad_out.shape[-1])
+        grad_x = grad_out.new_zeros((k_rows, c_dim))
+        if ctx.empty:
+            return grad_x, None
+        a_idx, valid = ctx.saved_tensors
+        g_flat = grad_out.reshape(-1, c_dim)
+        if grad_out.device.type == "cpu":
+            v_flat = valid.reshape(-1)
+            idx_v = a_idx.reshape(-1)[v_flat]
+            if idx_v.numel() > 0:
+                grad_x.index_add_(0, idx_v, g_flat[v_flat])
+            return grad_x, None
+        if grad_x.dtype == torch.float32:
+            from ._dd_kernels import fused_deterministic_scatter_add_f32
+
+            idx_q64 = torch.where(valid, a_idx, -1).reshape(-1)
+            if fused_deterministic_scatter_add_f32(grad_x, idx_q64, g_flat, add_into_dst=False):
+                return grad_x, None
+        idx_clamped = torch.where(valid, a_idx, k_rows).reshape(-1)
+        order = torch.argsort(idx_clamped, stable=True)
+        n_valid = int(valid.sum().item())
+        if n_valid <= 0:
+            return grad_x, None
+        ord_v = order[:n_valid]
+        s_idx = idx_clamped[ord_v]
+        s_src = g_flat[ord_v]
+        is_first = torch.ones((n_valid,), dtype=torch.bool, device=s_idx.device)
+        if n_valid > 1:
+            is_first[1:] = s_idx[1:] != s_idx[:-1]
+        uniq_idx = s_idx[is_first]
+        n_uniq = int(uniq_idx.shape[0])
+        if n_uniq == n_valid:
+            grad_x.index_add_(0, s_idx, s_src)
+            return grad_x, None
+        pos = torch.arange(n_valid, device=s_idx.device)
+        seg_id = torch.cumsum(is_first.to(torch.long), dim=0) - 1
+        rank = pos - pos[is_first][seg_id]
+        d_max = int(rank.amax().item()) + 1
+        for r0 in range(0, d_max, 32):
+            w = min(32, d_max - r0)
+            buf = s_src.new_zeros((n_uniq * w, c_dim))
+            if d_max <= 32:
+                buf.index_copy_(0, seg_id * w + rank, s_src)
+            else:
+                m = (rank >= r0) & (rank < r0 + w)
+                buf.index_copy_(0, seg_id[m] * w + (rank[m] - r0), s_src[m])
+            grad_x.index_add_(0, uniq_idx, buf.view(n_uniq, w, c_dim).sum(dim=1))
+        return grad_x, None
 
 
 def _cofactor_transpose_nd(F_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -114,6 +343,12 @@ def _physical_fd_det_only(
     """Fast 1-pass physical central-difference ``det(I + (du/d_axis) @ D_rev_inv)`` without
     allocating cofactor tensors or running the 3-axis adjoint gradient pass."""
     dim = u.shape[-1]
+    if dim == 3:
+        from ._dd_kernels import fused_jacobian_det_3d
+
+        fast_det = fused_jacobian_det_3d(u, steps_rev, D_rev_inv)
+        if fast_det is not None:
+            return fast_det
     grads = torch.gradient(u, spacing=steps_rev, dim=tuple(range(1, dim + 1)))
     G = torch.stack(grads, dim=-1)  # (B, *spatial, comp_i, axis_j)
     del grads
@@ -151,10 +386,17 @@ def _det_from_rows_nd(rows: list[torch.Tensor], s_D: float) -> torch.Tensor:
 def _d_rev_t_and_scale(D_rev_inv: torch.Tensor) -> tuple[torch.Tensor, float]:
     """Invert tiny ``(dim, dim)`` ``D_rev_inv`` on CPU in float64 to obtain ``D_rev.T`` and
     ``s_D = det(D_rev_inv)`` so ``det(diff.T @ D_rev_inv + I) == s_D * det(D_rev.T + diff)``."""
+    cached = getattr(D_rev_inv, "_cached_d_rev_t_scale", None)
+    if cached is not None and cached[0] == D_rev_inv._version:
+        return cached[1], cached[2]
     d_inv_np = D_rev_inv.detach().cpu().numpy().astype(np.float64)
     d_rev_np = np.linalg.inv(d_inv_np)
     s_D = float(np.linalg.det(d_inv_np))
     D_rev_T = torch.as_tensor(d_rev_np.T.copy(), device=D_rev_inv.device, dtype=D_rev_inv.dtype)
+    try:
+        D_rev_inv._cached_d_rev_t_scale = (D_rev_inv._version, D_rev_T, s_D)
+    except AttributeError:
+        pass
     return D_rev_T, s_D
 
 
@@ -171,6 +413,17 @@ def _eval_dual_fd_det_min_fast(
     using the exact determinant identity ``det(I + G D_rev^-1) = s_D * det(D_rev^T + G_ax)``."""
     dim = u.shape[-1]
     u_fd = u if use_physical else torch.flip(u, dims=[-1])
+    if (
+        dim == 3
+        and u_fd.ndim == 5
+        and u_fd.dtype == torch.float32
+        and not (u_fd.requires_grad and torch.is_grad_enabled())
+    ):
+        from ._dd_kernels import fused_dual_fd_jacobian_min_3d
+
+        fast_min = fused_dual_fd_jacobian_min_3d(u_fd, steps_rev, D_rev_T, s_D, include_4th=include_4th)
+        if fast_min is not None:
+            return fast_min
     r2_list: list[torch.Tensor] = []
     r4_list: list[torch.Tensor] = []
     view_bcast_base = [1] * (u_fd.ndim - 1) + [dim]
@@ -208,14 +461,114 @@ def _eval_dual_fd_det_min_fast(
     return torch.minimum(det2, det4)
 
 
+def _eval_dual_fd_det_min_scalar_slabbed(
+    u: torch.Tensor,
+    steps_rev: list[float],
+    D_rev_T: torch.Tensor,
+    s_D: float,
+    include_4th: bool,
+    use_physical: bool,
+    max_slab_voxels: int = 16_777_216,
+) -> torch.Tensor:
+    """Evaluate exact global ``amin(_eval_dual_fd_det_min_fast(u, ...))`` in slabs along axis 0
+    without allocating full-volume ``6 x 3N`` neighbor tensors on micro-CT grids."""
+    dim = u.shape[-1]
+    u_fd = u if use_physical else torch.flip(u, dims=[-1])
+    n0 = int(u_fd.shape[1])
+    plane_vox = max(1, int(np.prod(u_fd.shape[2:-1])))
+    slab_z = max(4, int(max_slab_voxels) // plane_vox)
+    if slab_z >= n0:
+        return _eval_dual_fd_det_min_fast(u, steps_rev, D_rev_T, s_D, include_4th, use_physical).amin()
+
+    view_bcast_base = [1] * (u_fd.ndim - 1) + [dim]
+    h0 = float(steps_rev[0])
+    d_row0 = D_rev_T[0].view(*view_bcast_base)
+    min_det: Optional[torch.Tensor] = None
+
+    for s0 in range(0, n0, slab_z):
+        s1 = min(n0, s0 + slab_z)
+        slen = s1 - s0
+        r2_list: list[torch.Tensor] = []
+        r4_list: list[torch.Tensor] = []
+        u_slab = u_fd.narrow(1, s0, slen)
+
+        if n0 <= 1:
+            z_row0 = d_row0.expand_as(u_slab)
+            r2_list.append(z_row0)
+            if include_4th:
+                r4_list.append(z_row0)
+        else:
+            idx0 = torch.arange(s0, s1, device=u_fd.device)
+            im1_0 = (idx0 - 1).clamp(0, n0 - 1)
+            ip1_0 = (idx0 + 1).clamp(0, n0 - 1)
+            u_m1_0 = torch.index_select(u_fd, 1, im1_0)
+            u_p1_0 = torch.index_select(u_fd, 1, ip1_0)
+            span2_0 = ((ip1_0 - im1_0).to(u_fd.dtype) * h0).clamp(min=1e-12)
+            sh_0 = [1] * u_fd.ndim
+            sh_0[1] = slen
+            r2_list.append(d_row0 + (u_p1_0 - u_m1_0) * (1.0 / span2_0).view(*sh_0))
+            if include_4th:
+                im2_0 = (idx0 - 2).clamp(0, n0 - 1)
+                ip2_0 = (idx0 + 2).clamp(0, n0 - 1)
+                u_m2_0 = torch.index_select(u_fd, 1, im2_0)
+                u_p2_0 = torch.index_select(u_fd, 1, ip2_0)
+                inv_12h0 = 1.0 / max(12.0 * h0, 1e-12)
+                r4_list.append(d_row0 + (u_m2_0 - 8.0 * u_m1_0 + 8.0 * u_p1_0 - u_p2_0) * inv_12h0)
+                del u_m2_0, u_p2_0
+            del u_m1_0, u_p1_0
+
+        for ax in range(1, dim):
+            n = int(u_slab.shape[ax + 1])
+            h = float(steps_rev[ax])
+            d_row = D_rev_T[ax].view(*view_bcast_base)
+            if n <= 1:
+                z_row = d_row.expand_as(u_slab)
+                r2_list.append(z_row)
+                if include_4th:
+                    r4_list.append(z_row)
+                continue
+            idx = torch.arange(n, device=u_slab.device)
+            im1 = (idx - 1).clamp(0, n - 1)
+            ip1 = (idx + 1).clamp(0, n - 1)
+            u_m1 = torch.index_select(u_slab, ax + 1, im1)
+            u_p1 = torch.index_select(u_slab, ax + 1, ip1)
+            span2 = ((ip1 - im1).to(u_slab.dtype) * h).clamp(min=1e-12)
+            sh_ax = [1] * u_slab.ndim
+            sh_ax[ax + 1] = n
+            r2_list.append(d_row + (u_p1 - u_m1) * (1.0 / span2).view(*sh_ax))
+            if include_4th:
+                im2 = (idx - 2).clamp(0, n - 1)
+                ip2 = (idx + 2).clamp(0, n - 1)
+                u_m2 = torch.index_select(u_slab, ax + 1, im2)
+                u_p2 = torch.index_select(u_slab, ax + 1, ip2)
+                inv_12h = 1.0 / max(12.0 * h, 1e-12)
+                r4_list.append(d_row + (u_m2 - 8.0 * u_m1 + 8.0 * u_p1 - u_p2) * inv_12h)
+                del u_m2, u_p2
+            del u_m1, u_p1
+
+        det_s = _det_from_rows_nd(r2_list, s_D)
+        if include_4th:
+            det_s = torch.minimum(det_s, _det_from_rows_nd(r4_list, s_D))
+        slab_min = det_s.amin()
+        del det_s, r2_list, r4_list
+        min_det = slab_min if min_det is None else torch.minimum(min_det, slab_min)
+
+    assert min_det is not None
+    return min_det
+
+
 def _physical_fd4_det_only(
     u: torch.Tensor,
     steps_rev: list[float],
     D_rev_inv: torch.Tensor,
+    *,
+    D_rev_T: Optional[torch.Tensor] = None,
+    s_D: Optional[float] = None,
 ) -> torch.Tensor:
     """Exact 4th-order 5-point central-difference physical Jacobian determinant matching ITK/ANTs
     ``CreateJacobianDeterminantImage`` (``ZeroFluxNeumann`` clamped indices ``i-2, i-1, i+1, i+2``)."""
-    D_rev_T, s_D = _d_rev_t_and_scale(D_rev_inv)
+    if D_rev_T is None or s_D is None:
+        D_rev_T, s_D = _d_rev_t_and_scale(D_rev_inv)
     dim = u.shape[-1]
     r4_list: list[torch.Tensor] = []
     view_bcast_base = [1] * (u.ndim - 1) + [dim]
@@ -305,12 +658,42 @@ def _physical_fd_det_and_grad(
     return det, energy, grad_u
 
 
+_DILATE_L1_KERNEL_CACHE: dict[tuple, tuple[torch.Tensor, tuple[int, ...]]] = {}
+
+
 def _dilate_mask_nd(mask: torch.Tensor, radius: int) -> torch.Tensor:
-    """Binary dilation of ``(B, *spatial)`` boolean mask with Chebyshev radius ``radius``
-    without using 5-D ``F.pad`` (safe on MPS and CPU)."""
+    """Binary L1-diamond dilation of ``(B, *spatial)`` boolean mask with radius ``radius``
+    without using 5-D ``F.pad`` (100% bitwise identical across CPU, MPS, and CUDA)."""
     if radius <= 0:
         return mask
     dim = mask.ndim - 1
+    if mask.device.type != "cpu" and dim in (2, 3) and mask.numel() <= 67_108_864:
+        kshape = tuple(1 if int(s) <= 1 else 3 for s in mask.shape[1:])
+        key = (str(mask.device), kshape)
+        cached = _DILATE_L1_KERNEL_CACHE.get(key)
+        if cached is None:
+            pad = tuple(0 if k == 1 else 1 for k in kshape)
+            w = torch.zeros((1, 1, *kshape), device=mask.device, dtype=torch.float32)
+            ctr = tuple(k // 2 for k in kshape)
+            w[(0, 0, *ctr)] = 1.0
+            for ax, k in enumerate(kshape):
+                if k == 3:
+                    lo = list(ctr)
+                    hi = list(ctr)
+                    lo[ax] = 0
+                    hi[ax] = 2
+                    w[(0, 0, *lo)] = 1.0
+                    w[(0, 0, *hi)] = 1.0
+            if len(_DILATE_L1_KERNEL_CACHE) >= 32:
+                _DILATE_L1_KERNEL_CACHE.clear()
+            cached = (w, pad)
+            _DILATE_L1_KERNEL_CACHE[key] = cached
+        w_l1, pad_l1 = cached
+        cur_f = mask.unsqueeze(1).to(torch.float32)
+        for _ in range(int(radius)):
+            conv = F.conv3d(cur_f, w_l1, padding=pad_l1) if dim == 3 else F.conv2d(cur_f, w_l1, padding=pad_l1)
+            cur_f = (conv > 0.5).to(torch.float32)
+        return cur_f.squeeze(1) > 0.5
     out = mask.clone()
     for _ in range(radius):
         cur = out
@@ -590,6 +973,7 @@ def _build_sparse_dual_fd_stencil(
         "inv_sb_ax": [s.unsqueeze(-1) for s in inv_span_bwd_list],
         "sten_batch": sten_coords[:, 0],
     }
+    combined_slots = [*ip1_act_list, *im1_act_list]
     if include_4th:
         out["im2"] = torch.stack(im2_list, dim=-1)
         out["ip2"] = torch.stack(ip2_list, dim=-1)
@@ -598,10 +982,40 @@ def _build_sparse_dual_fd_stencil(
         out["ip2_ax"] = ip2_list
         out["im2_act_ax"] = im2_act_list
         out["ip2_act_ax"] = ip2_act_list
+        combined_slots.extend(ip2_act_list)
+        combined_slots.extend(im2_act_list)
         out["inv_12h_s"] = [
             0.0 if spatial[ax] <= 1 else (1.0 / max(12.0 * float(steps_fd[ax]), 1e-12))
             for ax in range(dim)
         ]
+    combined_slots.append(sten_in_act)
+    from ._dd_kernels import has_gpu_kernel_backend
+
+    if dim == 3 and dtype == torch.float32 and has_gpu_kernel_backend(device):
+        def _to_act_i32(t_idx: torch.Tensor) -> torch.Tensor:
+            return torch.where(t_idx < k_act, t_idx, -1).to(torch.int32)
+
+        neg1 = (
+            torch.full((sten_in_act.shape[0],), -1, dtype=torch.int32, device=device)
+            if not include_4th
+            else None
+        )
+        slots13 = [
+            *[_to_act_i32(t) for t in ip1_act_list],
+            *[_to_act_i32(t) for t in im1_act_list],
+            *(
+                [*[_to_act_i32(t) for t in ip2_act_list], *[_to_act_i32(t) for t in im2_act_list]]
+                if include_4th
+                else [neg1, neg1, neg1, neg1, neg1, neg1]
+            ),
+            _to_act_i32(sten_in_act),
+        ]
+        out["idx13_i32"] = torch.stack(slots13, dim=-1).contiguous()
+        out["scales9_f32"] = torch.cat(
+            [out["inv_span2"], out["inv_span_fwd"], out["inv_span_bwd"]], dim=-1
+        ).contiguous()
+    elif sten_in_act.device.type != "cpu":
+        out["combined_act_plan"] = _build_static_gather_plan(torch.stack(combined_slots, dim=0), k_act)
     return out
 
 
@@ -637,7 +1051,16 @@ def _precompute_sparse_row_bases(
         if include_cell:
             mp.append((d_row + (hi1 - uc) * stencil["inv_sf_ax"][ax]).contiguous())
             mm.append((d_row + (uc - lo1) * stencil["inv_sb_ax"][ax]).contiguous())
-    return {"m2": m2, "m4": m4, "mp": mp, "mm": mm}
+    res = {"m2": m2, "m4": m4, "mp": mp, "mm": mm}
+    if "idx13_i32" in stencil and u_fd.dtype == torch.float32:
+        from ._dd_kernels import _cached_zero_vec3
+
+        z3 = _cached_zero_vec3(u_fd.device)
+        res["m2_9"] = torch.cat(m2, dim=-1).contiguous()
+        res["m4_9"] = torch.cat(m4, dim=-1).contiguous() if inc4 else z3
+        res["mp_9"] = torch.cat(mp, dim=-1).contiguous() if include_cell else z3
+        res["mm_9"] = torch.cat(mm, dim=-1).contiguous() if include_cell else z3
+    return res
 
 
 def _eval_sparse_row_step(
@@ -652,22 +1075,56 @@ def _eval_sparse_row_step(
     smoothness ``sm`` from perturbation ``delta`` ``(K_act, dim)`` using direct sentinel-row
     active indexing (zero ``z_pool.index_add`` atomic scatter on forward/backward)."""
     d_fd = delta if use_physical else torch.flip(delta, dims=[-1])
-    dp = torch.cat([d_fd, d_fd.new_zeros((1, d_fd.shape[-1]))], dim=0)
-    dc = dp[stencil["sten_in_act"]]
     dim = d_fd.shape[-1]
     inc4 = stencil["include_4th"]
+    if dim == 3 and d_fd.dtype == torch.float32 and "idx13_i32" in stencil and "m2_9" in row_bases:
+        from ._dd_kernels import FusedDDSparseRowStep3D
+
+        inv12_key = ("_inv12h_sd", float(s_D))
+        inv12_sd = stencil.get(inv12_key)
+        if inv12_sd is None:
+            inv12_vals = stencil["inv_12h_s"] if inc4 else [0.0, 0.0, 0.0]
+            inv12_sd = torch.tensor([*inv12_vals, float(s_D)], device=d_fd.device, dtype=torch.float32)
+            stencil[inv12_key] = inv12_sd
+        return FusedDDSparseRowStep3D.apply(
+            d_fd,
+            stencil["idx13_i32"],
+            row_bases["m2_9"],
+            row_bases["m4_9"],
+            row_bases["mp_9"],
+            row_bases["mm_9"],
+            stencil["scales9_f32"],
+            inv12_sd,
+            inc4,
+            include_cell,
+        )
+    use_gpu_plan = d_fd.device.type != "cpu" and "combined_act_plan" in stencil
+    if use_gpu_plan:
+        all_g = _StaticSentinelGather0.apply(d_fd, stencil["combined_act_plan"])
+        dc = all_g[-1]
+    else:
+        dp = torch.cat([d_fd, d_fd.new_zeros((1, dim))], dim=0)
+        dc = dp[stencil["sten_in_act"]]
     r2, r4, rp, rm = [], [], [], []
     sm = d_fd.new_zeros(())
     for ax in range(dim):
-        hi1 = dp[stencil["ip1_act_ax"][ax]]
-        lo1 = dp[stencil["im1_act_ax"][ax]]
+        if use_gpu_plan:
+            hi1 = all_g[ax]
+            lo1 = all_g[dim + ax]
+        else:
+            hi1 = dp[stencil["ip1_act_ax"][ax]]
+            lo1 = dp[stencil["im1_act_ax"][ax]]
         fd = hi1 - dc
         bd = dc - lo1
         sm = sm + (fd.square() + bd.square() + 0.5 * (fd - bd).square()).sum()
         r2.append(row_bases["m2"][ax] + (hi1 - lo1) * stencil["inv_s2_ax"][ax])
         if inc4:
-            hi2 = dp[stencil["ip2_act_ax"][ax]]
-            lo2 = dp[stencil["im2_act_ax"][ax]]
+            if use_gpu_plan:
+                hi2 = all_g[2 * dim + ax]
+                lo2 = all_g[3 * dim + ax]
+            else:
+                hi2 = dp[stencil["ip2_act_ax"][ax]]
+                lo2 = dp[stencil["im2_act_ax"][ax]]
             r4.append(
                 row_bases["m4"][ax]
                 + (lo2 - 8.0 * lo1 + 8.0 * hi1 - hi2) * stencil["inv_12h_s"][ax]
@@ -758,10 +1215,16 @@ def _gather_multilinear_sparse(
     val = u0_flat[c_idx]
     k_act = int(delta_act.shape[0])
     if k_act > 0 and lut_act.numel() > 0:
-        d_pad = torch.cat([delta_act, delta_act.new_zeros((1, delta_act.shape[-1]))], dim=0)
         a_idx = lut_act[c_idx]
-        a_safe = torch.where(a_idx >= 0, a_idx, k_act)
-        val = val + d_pad[a_safe]
+        if delta_act.device.type == "cpu":
+            d_pad = torch.cat([delta_act, delta_act.new_zeros((1, delta_act.shape[-1]))], dim=0)
+            a_safe = torch.where(a_idx >= 0, a_idx, k_act)
+            val = val + d_pad[a_safe]
+        elif not (delta_act.requires_grad and torch.is_grad_enabled()):
+            valid = (a_idx >= 0) & (a_idx < k_act)
+            val = val + delta_act[a_idx.clamp(0, k_act - 1)] * valid.unsqueeze(-1).to(dtype)
+        else:
+            val = val + _DynamicSentinelGather0.apply(delta_act, a_idx)
     wv = w_c.unsqueeze(-1) * val
     out = wv[:, 0]
     for ci in range(1, wv.shape[1]):
@@ -866,10 +1329,10 @@ def _splat_multilinear_grad_inplace(
         omy, omx = 1.0 - ty, 1.0 - tx
 
         flat = grad_grid.view(-1, 2)
-        flat.index_add_(0, iy0 * W + ix0, weights * (omy * omx))
-        flat.index_add_(0, iy0 * W + ix1, weights * (omy * tx))
-        flat.index_add_(0, iy1 * W + ix0, weights * (ty * omx))
-        flat.index_add_(0, iy1 * W + ix1, weights * (ty * tx))
+        _deterministic_index_add_0_(flat, iy0 * W + ix0, weights * (omy * omx))
+        _deterministic_index_add_0_(flat, iy0 * W + ix1, weights * (omy * tx))
+        _deterministic_index_add_0_(flat, iy1 * W + ix0, weights * (ty * omx))
+        _deterministic_index_add_0_(flat, iy1 * W + ix1, weights * (ty * tx))
         return
 
     Z, Y, X, _ = grad_grid.shape
@@ -889,14 +1352,14 @@ def _splat_multilinear_grad_inplace(
 
     flat = grad_grid.view(-1, 3)
     sz, sy = Y * X, X
-    flat.index_add_(0, iz0 * sz + iy0 * sy + ix0, weights * (omz * omy * omx))
-    flat.index_add_(0, iz0 * sz + iy0 * sy + ix1, weights * (omz * omy * tx))
-    flat.index_add_(0, iz0 * sz + iy1 * sy + ix0, weights * (omz * ty * omx))
-    flat.index_add_(0, iz0 * sz + iy1 * sy + ix1, weights * (omz * ty * tx))
-    flat.index_add_(0, iz1 * sz + iy0 * sy + ix0, weights * (tz * omy * omx))
-    flat.index_add_(0, iz1 * sz + iy0 * sy + ix1, weights * (tz * omy * tx))
-    flat.index_add_(0, iz1 * sz + iy1 * sy + ix0, weights * (tz * ty * omx))
-    flat.index_add_(0, iz1 * sz + iy1 * sy + ix1, weights * (tz * ty * tx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy0 * sy + ix0, weights * (omz * omy * omx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy0 * sy + ix1, weights * (omz * omy * tx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy1 * sy + ix0, weights * (omz * ty * omx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy1 * sy + ix1, weights * (omz * ty * tx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy0 * sy + ix0, weights * (tz * omy * omx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy0 * sy + ix1, weights * (tz * omy * tx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy1 * sy + ix0, weights * (tz * ty * omx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy1 * sy + ix1, weights * (tz * ty * tx))
 
 
 def _smooth_max_nd(
@@ -1189,13 +1652,18 @@ def _unfold_field_adaptive_smooth(
     D_rev_T, s_D = _d_rev_t_and_scale(D_rev_inv)
 
     if use_partner:
-        X_flat = X_base.expand(B, *spatial, dim).reshape(-1, dim)
+        X_flat = X_base.reshape(-1, dim) if B == 1 else X_base.expand(B, *spatial, dim).reshape(-1, dim)
         partner_flat = partner_field.reshape(-1, dim)
+        partner_flat_c = partner_flat if partner_flat.is_contiguous() else partner_flat.contiguous()
         vox_hi_t = torch.tensor(
             [float(max(s - 1, 0)) for s in spatial], device=device, dtype=dtype
         )
         empty_lut = torch.empty((0,), dtype=torch.long, device=device)
+        empty_lut_i32 = torch.empty((1,), dtype=torch.int32, device=device)
         empty_delta = u_orig.new_zeros((0, dim))
+        A_vox_c = A_to_vox.contiguous()
+        b_vox_c = b_to_vox.contiguous()
+        err_mat_c = err_to_vox_mat.contiguous()
 
     max_passes = 10 if int(steps) >= 8 else 1
     lr_base = 0.075 * mean_sp * max(min(float(step_size) / 0.30, 2.0), 0.25)
@@ -1210,11 +1678,9 @@ def _unfold_field_adaptive_smooth(
 
     for p_idx in range(max_passes):
         rem_defects = (det_min_cur < float(jac_floor)) | cur_ice_defects
-        if not bool(rem_defects.any().item()):
-            break
         rad_p = int(dilation_radius) + min(p_idx // 2, 1)
         act_mask = _dilate_mask_nd(rem_defects, rad_p) & dom_b
-        if not bool(act_mask.any().item()):
+        if not bool((rem_defects.any() & act_mask.any()).item()):
             break
 
         stencil = _build_sparse_dual_fd_stencil(
@@ -1222,13 +1688,15 @@ def _unfold_field_adaptive_smooth(
         )
         sten_flat = stencil["sten_flat"]
         sten_prev = det_min_cur.view(-1)[sten_flat].clone()
-        init_min_sten = float(sten_prev.amin().item()) if sten_prev.numel() > 0 else float("inf")
+        sten_min_t = (
+            sten_prev.amin() if sten_prev.numel() > 0 else det_min_cur.new_full((), float("inf"))
+        )
         if sten_flat.shape[0] < det_min_cur.numel():
             det_min_cur.view(-1)[sten_flat] = float("inf")
-            ext_min = float(det_min_cur.amin().item())
+            ext_min_u_t = det_min_cur.amin()
             det_min_cur.view(-1)[sten_flat] = sten_prev
         else:
-            ext_min = float("inf")
+            ext_min_u_t = det_min_cur.new_full((), float("inf"))
 
         u_base_pool = u_cur.reshape(-1, dim)[stencil["pool_flat"]].clone()
         row_bases = _precompute_sparse_row_bases(
@@ -1239,13 +1707,20 @@ def _unfold_field_adaptive_smooth(
             u_cur.reshape(-1, dim)[act_flat] - orig_flat[act_flat]
         ).contiguous()
 
-        init_v_ice = 0.0
+        from ._dd_kernels import has_gpu_kernel_backend
+
         strict_ice_u = float(ice_tol) if ice_strict_tol is None else float(ice_strict_tol)
         if use_partner:
             ice_flat = act_flat
             ice_batch = stencil["act_coords"][:, 0]
             X_ice = X_flat[ice_flat].contiguous()
-            u_ice_base = u_cur.reshape(-1, dim)[ice_flat].clone()
+            u_ice_base = u_cur.reshape(-1, dim)[ice_flat].clone().contiguous()
+            use_gpu_partner_ice = (
+                dim == 3 and dtype == torch.float32 and has_gpu_kernel_backend(device)
+            )
+            if use_gpu_partner_ice:
+                ice_act_i32 = torch.arange(ice_flat.shape[0], device=device, dtype=torch.int32)
+                ice_batch_i32 = ice_batch.to(torch.int32).contiguous()
             local_ice_cap = float(ice_tol) * 0.70
             yv0_p = (X_ice + u_ice_base) @ A_to_vox + b_to_vox
             iny0_p = (((yv0_p >= 0.0) & (yv0_p <= vox_hi_t)).all(dim=-1)).to(dtype)
@@ -1254,7 +1729,10 @@ def _unfold_field_adaptive_smooth(
             )
             r0_p = (u_ice_base + py0_p) @ err_to_vox_mat
             n0_p = (torch.sqrt((r0_p * r0_p).sum(dim=-1) + 1e-12) - 1e-6) * iny0_p
-            init_v_ice = float(F.relu(n0_p - strict_ice_u).amax().item()) if n0_p.numel() > 0 else 0.0
+            init_vice_t = F.relu(n0_p - strict_ice_u).amax() if n0_p.numel() > 0 else det_min_cur.new_zeros(())
+        else:
+            use_gpu_partner_ice = False
+            init_vice_t = det_min_cur.new_zeros(())
 
         n_act = int(act_flat.shape[0])
         if int(steps) >= 8 and n_act > 40_000 and p_idx == 0:
@@ -1274,16 +1752,30 @@ def _unfold_field_adaptive_smooth(
         mem_scale = 0.15 if use_partner else 0.35
         anc_scale = 0.25 * float(anchor_weight)
 
-        init_min_tot = min(ext_min, init_min_sten)
-        ext_min_u_t = torch.tensor(ext_min, device=device, dtype=dtype)
-        best_min_t = torch.tensor(init_min_tot, device=device, dtype=dtype)
-        best_feas_t = torch.tensor(init_min_tot >= float(jac_floor), device=device, dtype=torch.bool)
-        best_vice_t = torch.tensor(
-            init_v_ice if (init_min_tot >= float(jac_floor)) else 1e9, device=device, dtype=dtype
-        )
+        init_min_tot_t = torch.minimum(ext_min_u_t, sten_min_t)
+        best_min_t = init_min_tot_t.clone()
+        best_feas_t = init_min_tot_t >= float(jac_floor)
+        best_vice_t = torch.where(best_feas_t, init_vice_t, det_min_cur.new_full((), 1e9))
         imp_t = torch.tensor(False, device=device, dtype=torch.bool)
         ever_done_u = torch.tensor(False, device=device, dtype=torch.bool)
         jac_fl_t = float(jac_floor)
+
+        use_fused_hinge_u = dtype == torch.float32 and has_gpu_kernel_backend(device)
+        if use_fused_hinge_u:
+            from ._dd_kernels import FusedDDHingeLSE1D
+
+            thr_jac_u = torch.full((2 if include_4th else 1,), float(target_det), device=device, dtype=torch.float32)
+            thr_cell_u = torch.full((2,), float(cell_floor), device=device, dtype=torch.float32)
+            thr_cap_u = (
+                torch.full((1,), float(max_det_cap), device=device, dtype=torch.float32)
+                if max_det_cap is not None
+                else None
+            )
+            thr_ice_pen_u = (
+                torch.full((1,), float(local_ice_cap), device=device, dtype=torch.float32)
+                if use_partner
+                else None
+            )
 
         with torch.enable_grad():
             df = torch.zeros(
@@ -1305,33 +1797,133 @@ def _unfold_field_adaptive_smooth(
                     d2_s, d4_s, dp_s, dm_s, sm_df = _eval_sparse_row_step(
                         df, stencil, row_bases, s_D, use_physical, include_cell=True
                     )
-                dmin_s = torch.minimum(d2_s, d4_s) if include_4th else d2_s
 
                 e_ice = df.new_zeros(())
                 v_ice_strict = None
                 if use_partner:
-                    u_ice = u_ice_base + df
-                    yv = (X_ice + u_ice) @ A_to_vox + b_to_vox
-                    iny = (((yv >= 0.0) & (yv <= vox_hi_t)).all(dim=-1)).to(dtype)
-                    py = _gather_multilinear_sparse(
-                        partner_flat, empty_lut, empty_delta, ice_batch, yv, spatial
+                    if use_gpu_partner_ice:
+                        from ._dd_kernels import FusedDDChordMov3D
+
+                        n_ice = FusedDDChordMov3D.apply(
+                            df,
+                            empty_delta,
+                            u_ice_base,
+                            ice_act_i32,
+                            X_ice,
+                            partner_flat_c,
+                            empty_lut_i32,
+                            ice_batch_i32,
+                            A_vox_c,
+                            b_vox_c,
+                            err_mat_c,
+                            spatial,
+                        )
+                        v_ice_strict = F.relu(n_ice - strict_ice_u)
+                        if use_fused_hinge_u:
+                            e_ice_h, _, _ = FusedDDHingeLSE1D.apply(
+                                n_ice.unsqueeze(0), thr_ice_pen_u, False, False, 25.0, 28.0, 12.0, 0.0
+                            )
+                            e_ice = e_ice_h + 0.02 * (n_ice * (n_ice + 2e-6)).sum()
+                        else:
+                            v_ice_pen = F.relu(n_ice - local_ice_cap)
+                            e_ice = (
+                                28.0 * _active_lse(v_ice_pen, 25.0)
+                                + 12.0 * (v_ice_pen * v_ice_pen).sum()
+                                + 0.02 * (n_ice * (n_ice + 2e-6)).sum()
+                            )
+                    else:
+                        u_ice = u_ice_base + df
+                        yv = (X_ice + u_ice) @ A_to_vox + b_to_vox
+                        iny = (((yv >= 0.0) & (yv <= vox_hi_t)).all(dim=-1)).to(dtype)
+                        py = _gather_multilinear_sparse(
+                            partner_flat, empty_lut, empty_delta, ice_batch, yv, spatial
+                        )
+                        r_vox = (u_ice + py) @ err_to_vox_mat
+                        n_ice = (torch.sqrt((r_vox * r_vox).sum(dim=-1) + 1e-12) - 1e-6) * iny
+                        v_ice_strict = F.relu(n_ice - strict_ice_u)
+                        v_ice_pen = F.relu(n_ice - local_ice_cap)
+                        e_ice = (
+                            28.0 * _active_lse(v_ice_pen, 25.0)
+                            + 12.0 * (v_ice_pen * v_ice_pen).sum()
+                            + 0.02 * (r_vox * r_vox * iny.unsqueeze(-1)).sum()
+                        )
+
+                if use_fused_hinge_u:
+                    d_jac_u = torch.stack([d2_s, d4_s], dim=0) if include_4th else d2_s.unsqueeze(0)
+                    e_jh, _, xmin_ju = FusedDDHingeLSE1D.apply(
+                        d_jac_u,
+                        thr_jac_u,
+                        True,
+                        False,
+                        25.0,
+                        75.0 if use_partner else 30.0,
+                        0.5 * float(jac_weight),
+                        0.15 * float(jac_weight),
                     )
-                    r_vox = (u_ice + py) @ err_to_vox_mat
-                    n_ice = (torch.sqrt((r_vox * r_vox).sum(dim=-1) + 1e-12) - 1e-6) * iny
-                    v_ice_strict = F.relu(n_ice - strict_ice_u)
-                    v_ice_pen = F.relu(n_ice - local_ice_cap)
-                    e_ice = (
-                        28.0 * _active_lse(v_ice_pen, 25.0)
-                        + 12.0 * (v_ice_pen * v_ice_pen).sum()
-                        + 0.02 * (r_vox * r_vox * iny.unsqueeze(-1)).sum()
-                    )
+                    e_lse = e_jh
+                    e_hng = df.new_zeros(())
+                    if not use_partner:
+                        e_cell, _, _ = FusedDDHingeLSE1D.apply(
+                            torch.stack([dp_s, dm_s], dim=0),
+                            thr_cell_u,
+                            True,
+                            False,
+                            20.0,
+                            15.0,
+                            0.25 * float(jac_weight),
+                            0.0,
+                        )
+                    else:
+                        e_cell = df.new_zeros(())
+                    if thr_cap_u is not None:
+                        e_cap, _, _ = FusedDDHingeLSE1D.apply(
+                            d2_s.unsqueeze(0), thr_cap_u, False, False, 1.0, 0.0, 0.25, 0.0
+                        )
+                    else:
+                        e_cap = df.new_zeros(())
+                    dmin_val_t = xmin_ju.amin() if d2_s.numel() > 0 else ext_min_u_t
+                else:
+                    dmin_s = torch.minimum(d2_s, d4_s) if include_4th else d2_s
+                    dmin_val_t = dmin_s.amin() if dmin_s.numel() > 0 else ext_min_u_t
+                    v2 = F.relu(target_det - d2_s)
+                    if include_4th:
+                        v4 = F.relu(target_det - d4_s)
+                        if not use_partner:
+                            vp_c = F.relu(cell_floor - dp_s)
+                            vm_c = F.relu(cell_floor - dm_s)
+                            e_lse = (
+                                30.0 * _active_lse_batched(torch.stack([v2, v4], dim=0), 25.0)
+                                + 15.0 * _active_lse_batched(torch.stack([vp_c, vm_c], dim=0), 20.0)
+                            )
+                            e_cell = 0.25 * float(jac_weight) * (vp_c.square().sum() + vm_c.square().sum())
+                        else:
+                            e_lse = 75.0 * _active_lse_batched(torch.stack([v2, v4], dim=0), 25.0)
+                            e_cell = df.new_zeros(())
+                        e_hng = float(jac_weight) * (
+                            0.5 * (v2.square().sum() + v4.square().sum())
+                            + 0.15 * (v2.sum() + v4.sum())
+                        )
+                    else:
+                        if not use_partner:
+                            vp_c = F.relu(cell_floor - dp_s)
+                            vm_c = F.relu(cell_floor - dm_s)
+                            e_lse = (
+                                30.0 * _active_lse(v2, 25.0)
+                                + 15.0 * _active_lse_batched(torch.stack([vp_c, vm_c], dim=0), 20.0)
+                            )
+                            e_cell = 0.25 * float(jac_weight) * (vp_c.square().sum() + vm_c.square().sum())
+                        else:
+                            e_lse = 75.0 * _active_lse(v2, 25.0)
+                            e_cell = df.new_zeros(())
+                        e_hng = float(jac_weight) * (0.5 * v2.square().sum() + 0.15 * v2.sum())
+
+                    e_cap = df.new_zeros(())
+                    if max_det_cap is not None:
+                        c2 = F.relu(d2_s - float(max_det_cap))
+                        e_cap = 0.25 * c2.square().sum()
 
                 with torch.no_grad():
-                    s_min_t = (
-                        torch.minimum(ext_min_u_t, dmin_s.amin())
-                        if dmin_s.numel() > 0
-                        else ext_min_u_t
-                    )
+                    s_min_t = torch.minimum(ext_min_u_t, dmin_val_t)
                     max_vi_t = (
                         v_ice_strict.amax()
                         if (v_ice_strict is not None and v_ice_strict.numel() > 0)
@@ -1351,46 +1943,9 @@ def _unfold_field_adaptive_smooth(
                     best_min_t = torch.where(take, s_min_t, best_min_t)
                     imp_t = imp_t | take
                     ever_done_u = ever_done_u | done_u
-                    if (_it & 7) == 7 or _it == iters_p - 1:
+                    if (_it & 31) == 31 or _it == iters_p - 1:
                         if bool(ever_done_u.item()):
                             break
-
-                v2 = F.relu(target_det - d2_s)
-                if include_4th:
-                    v4 = F.relu(target_det - d4_s)
-                    if not use_partner:
-                        vp_c = F.relu(cell_floor - dp_s)
-                        vm_c = F.relu(cell_floor - dm_s)
-                        e_lse = (
-                            30.0 * _active_lse_batched(torch.stack([v2, v4], dim=0), 25.0)
-                            + 15.0 * _active_lse_batched(torch.stack([vp_c, vm_c], dim=0), 20.0)
-                        )
-                        e_cell = 0.25 * float(jac_weight) * (vp_c.square().sum() + vm_c.square().sum())
-                    else:
-                        e_lse = 75.0 * _active_lse_batched(torch.stack([v2, v4], dim=0), 25.0)
-                        e_cell = df.new_zeros(())
-                    e_hng = float(jac_weight) * (
-                        0.5 * (v2.square().sum() + v4.square().sum())
-                        + 0.15 * (v2.sum() + v4.sum())
-                    )
-                else:
-                    if not use_partner:
-                        vp_c = F.relu(cell_floor - dp_s)
-                        vm_c = F.relu(cell_floor - dm_s)
-                        e_lse = (
-                            30.0 * _active_lse(v2, 25.0)
-                            + 15.0 * _active_lse_batched(torch.stack([vp_c, vm_c], dim=0), 20.0)
-                        )
-                        e_cell = 0.25 * float(jac_weight) * (vp_c.square().sum() + vm_c.square().sum())
-                    else:
-                        e_lse = 75.0 * _active_lse(v2, 25.0)
-                        e_cell = df.new_zeros(())
-                    e_hng = float(jac_weight) * (0.5 * v2.square().sum() + 0.15 * v2.sum())
-
-                e_cap = df.new_zeros(())
-                if max_det_cap is not None:
-                    c2 = F.relu(d2_s - float(max_det_cap))
-                    e_cap = 0.25 * c2.square().sum()
 
                 tot_vox = (df if base_shift is None else (base_shift + df)) @ err_to_vox_mat
                 e_reg = mem_scale * sm_df + anc_scale * tot_vox.square().sum()
@@ -1401,7 +1956,7 @@ def _unfold_field_adaptive_smooth(
                 sched.step()
 
         moved_act = best_df.abs().amax(dim=-1) > 1e-7
-        if bool(imp_t.item()) and bool(moved_act.any().item()):
+        if bool((imp_t & moved_act.any()).item()):
             u_cur.view(-1, dim).index_add_(0, act_flat[moved_act], best_df[moved_act])
             ever_active.view(-1)[act_flat[moved_act]] = True
             steps_taken += 1
@@ -1415,7 +1970,7 @@ def _unfold_field_adaptive_smooth(
             )
             dmin_end = torch.minimum(d2_end, d4_end) if include_4th else d2_end
             det_min_cur.view(-1)[stencil["sten_flat"]] = dmin_end
-            cur_global_min = min(ext_min, float(dmin_end.amin().item()))
+            cur_min_t = torch.minimum(ext_min_u_t, dmin_end.amin())
             if use_partner:
                 u_ice_end = u_cur.reshape(-1, dim)[ice_flat]
                 yv_e = (X_ice + u_ice_end) @ A_to_vox + b_to_vox
@@ -1427,11 +1982,17 @@ def _unfold_field_adaptive_smooth(
                 n_e = (torch.sqrt((r_e * r_e).sum(dim=-1) + 1e-12) - 1e-6) * iny_e
                 still_ice = n_e > strict_ice_u
                 cur_ice_defects.zero_()
-                if bool(still_ice.any().item()):
+                _min_val, _has_ice_f = torch.stack(
+                    [cur_min_t, still_ice.any().to(cur_min_t.dtype)]
+                ).tolist()
+                cur_global_min = float(_min_val)
+                has_still_ice = float(_has_ice_f) > 0.5
+                if has_still_ice:
                     cur_ice_defects.view(-1)[ice_flat[still_ice]] = True
-                if cur_global_min >= float(jac_floor) and not bool(still_ice.any().item()):
+                if cur_global_min >= float(jac_floor) and not has_still_ice:
                     break
             else:
+                cur_global_min = float(cur_min_t.item())
                 if cur_global_min >= float(jac_floor):
                     break
         else:
@@ -1706,6 +2267,7 @@ def _prepare_chord_eval_split(
     vox_hi_t: torch.Tensor,
     spatial: tuple[int, ...],
     extra_full_tensors: tuple[torch.Tensor, ...] = (),
+    lut_act_i32: Optional[torch.Tensor] = None,
 ) -> tuple[dict, tuple[torch.Tensor, ...]]:
     """Split ``eval_mask`` chord queries into moving (``q in act_mask``), static-active
     (``q not in act_mask`` with >=1 corner in ``act_mask``), and static-constant (0 corners in
@@ -1737,12 +2299,14 @@ def _prepare_chord_eval_split(
         sa_flat = stat_flat[has_act]
         base_sum_sa = base_sum[has_act].contiguous()
         in_sa = in_s[has_act].contiguous()
-        a_sa = a_all[has_act].clamp_min(0).contiguous()
+        a_sa_raw = a_all[has_act].contiguous()
+        a_sa = a_sa_raw.clamp_min(0).contiguous()
         w_sa = (w_c[has_act] * (a_all[has_act] >= 0).to(dtype)).unsqueeze(-1).contiguous()
     else:
         sa_flat = mov_flat.new_zeros((0,))
         base_sum_sa = u_self_flat.new_zeros((0, u_self_flat.shape[-1]))
         in_sa = u_self_flat.new_zeros((0,))
+        a_sa_raw = mov_flat.new_zeros((0, 1))
         a_sa = mov_flat.new_zeros((0, 1))
         w_sa = u_self_flat.new_zeros((0, 1, 1))
 
@@ -1757,8 +2321,27 @@ def _prepare_chord_eval_split(
         "base_sum_sa": base_sum_sa,
         "in_sa": in_sa,
         "a_sa": a_sa,
+        "a_sa_raw": a_sa_raw,
         "w_sa": w_sa,
     }
+    if len(spatial) == 3 and dtype == torch.float32:
+        from ._dd_kernels import has_gpu_kernel_backend
+
+        if has_gpu_kernel_backend(u_self_flat.device):
+            plan["mov_act_i32"] = mov_act_idx.to(torch.int32).contiguous()
+            plan["mov_batch_i32"] = mov_batch.to(torch.int32).contiguous()
+            plan["u_other_flat_c"] = u_other_flat if u_other_flat.is_contiguous() else u_other_flat.contiguous()
+            plan["lut_act_i32"] = (
+                lut_act_i32
+                if lut_act_i32 is not None
+                else (lut_act.to(torch.int32).contiguous() if lut_act.numel() > 0 else torch.empty((1,), device=u_self_flat.device, dtype=torch.int32))
+            )
+            plan["A_vox_c"] = A_to_vox if A_to_vox.is_contiguous() else A_to_vox.contiguous()
+            plan["b_vox_c"] = b_to_vox if b_to_vox.is_contiguous() else b_to_vox.contiguous()
+            plan["err_mat_c"] = err_to_vox_mat if err_to_vox_mat.is_contiguous() else err_to_vox_mat.contiguous()
+            if in_sa.numel() > 0:
+                plan["a_sa_i32"] = torch.where(a_sa_raw >= 0, a_sa_raw, -1).to(torch.int32).contiguous()
+                plan["w_sa_f32"] = w_sa.squeeze(-1).contiguous()
     return plan, reordered_extras
 
 
@@ -1776,18 +2359,59 @@ def _eval_chord_split(
 ) -> torch.Tensor:
     parts: list[torch.Tensor] = []
     if plan["mov_act_idx"].numel() > 0:
-        u_s = plan["u_self_mov0"] + delta_self[plan["mov_act_idx"]]
-        vv = (plan["X_mov"] + u_s) @ A_to_vox + b_to_vox
-        in_m = (((vv >= 0.0) & (vv <= vox_hi_t)).all(dim=-1)).to(u_s.dtype)
-        u_o = _gather_multilinear_sparse(
-            u_other_flat, lut_act, delta_other, plan["mov_batch"], vv, spatial
-        )
-        r_m = (u_s + u_o) @ err_to_vox_mat
-        parts.append((torch.sqrt((r_m * r_m).sum(dim=-1) + 1e-12) - 1e-6) * in_m)
+        if "mov_act_i32" in plan and delta_self.dtype == torch.float32:
+            from ._dd_kernels import FusedDDChordMov3D
+
+            parts.append(
+                FusedDDChordMov3D.apply(
+                    delta_self,
+                    delta_other,
+                    plan["u_self_mov0"],
+                    plan["mov_act_i32"],
+                    plan["X_mov"],
+                    plan["u_other_flat_c"],
+                    plan["lut_act_i32"],
+                    plan["mov_batch_i32"],
+                    plan["A_vox_c"],
+                    plan["b_vox_c"],
+                    plan["err_mat_c"],
+                    spatial,
+                )
+            )
+        else:
+            u_s = plan["u_self_mov0"] + delta_self[plan["mov_act_idx"]]
+            vv = (plan["X_mov"] + u_s) @ A_to_vox + b_to_vox
+            in_m = (((vv >= 0.0) & (vv <= vox_hi_t)).all(dim=-1)).to(u_s.dtype)
+            u_o = _gather_multilinear_sparse(
+                u_other_flat, lut_act, delta_other, plan["mov_batch"], vv, spatial
+            )
+            r_m = (u_s + u_o) @ err_to_vox_mat
+            parts.append((torch.sqrt((r_m * r_m).sum(dim=-1) + 1e-12) - 1e-6) * in_m)
     if plan["in_sa"].numel() > 0:
-        du_o = (delta_other[plan["a_sa"]] * plan["w_sa"]).sum(dim=1)
-        r_sa = (plan["base_sum_sa"] + du_o) @ err_to_vox_mat
-        parts.append((torch.sqrt((r_sa * r_sa).sum(dim=-1) + 1e-12) - 1e-6) * plan["in_sa"])
+        if "a_sa_i32" in plan and delta_other.dtype == torch.float32:
+            from ._dd_kernels import FusedDDChordSA3D
+
+            parts.append(
+                FusedDDChordSA3D.apply(
+                    delta_other,
+                    plan["base_sum_sa"],
+                    plan["in_sa"],
+                    plan["a_sa_i32"],
+                    plan["w_sa_f32"],
+                    plan["err_mat_c"],
+                )
+            )
+        else:
+            if delta_other.device.type == "cpu":
+                du_o = (delta_other[plan["a_sa"]] * plan["w_sa"]).sum(dim=1)
+            else:
+                k_other = int(delta_other.shape[0])
+                if plan.get("_a_sa_plan_k") != k_other:
+                    plan["_a_sa_plan"] = _build_static_gather_plan(plan["a_sa_raw"], k_other)
+                    plan["_a_sa_plan_k"] = k_other
+                du_o = (_StaticSentinelGather0.apply(delta_other, plan["_a_sa_plan"]) * plan["w_sa"]).sum(dim=1)
+            r_sa = (plan["base_sum_sa"] + du_o) @ err_to_vox_mat
+            parts.append((torch.sqrt((r_sa * r_sa).sum(dim=-1) + 1e-12) - 1e-6) * plan["in_sa"])
     if not parts:
         return delta_self.new_zeros((0,))
     if len(parts) == 1:
@@ -1861,7 +2485,7 @@ def _joint_symmetric_shell_polish(
 
     eye = torch.eye(dim, device=device, dtype=dtype)
     D_rev_T, s_D = _d_rev_t_and_scale(D_rev_inv)
-    X_flat = X_base.expand(B, *spatial, dim).reshape(-1, dim)
+    X_flat = X_base.reshape(-1, dim) if B == 1 else X_base.expand(B, *spatial, dim).reshape(-1, dim)
     orig_f_flat = W_fwd_orig.reshape(-1, dim)
     vox_hi_t = torch.tensor(
         [float(max(s - 1, 0)) for s in spatial], device=device, dtype=dtype
@@ -1982,6 +2606,11 @@ def _joint_symmetric_shell_polish(
             else lut_buf
         )
         lut_act[act_flat] = torch.arange(act_flat.shape[0], device=device)
+        lut_act_i32_shared = (
+            lut_act.to(torch.int32).contiguous()
+            if (dim == 3 and dtype == torch.float32 and device.type != "cpu")
+            else None
+        )
 
         uf_flat = u_f.reshape(-1, dim)
         ui_flat = u_i.reshape(-1, dim)
@@ -2008,6 +2637,7 @@ def _joint_symmetric_shell_polish(
             vox_hi_t,
             spatial,
             extra_full_tensors=(strict_if_full,),
+            lut_act_i32=lut_act_i32_shared,
         )
         plan_fi, (cap_fi_sub, strict_fi_sub) = _prepare_chord_eval_split(
             eval_fi_mask,
@@ -2022,7 +2652,9 @@ def _joint_symmetric_shell_polish(
             vox_hi_t,
             spatial,
             extra_full_tensors=(cap_fi_full, strict_fi_full),
+            lut_act_i32=lut_act_i32_shared,
         )
+        del lut_act_i32_shared
 
         init_mf = min(ext_min_f, sten_min_f)
         init_mi = min(ext_min_i, sten_min_i)
@@ -2075,6 +2707,16 @@ def _joint_symmetric_shell_polish(
         lr_p = lr_base * (1.10 if p_idx >= 2 else 1.0)
         anc_f_w = 0.20 * float(anchor_weight)
 
+        from ._dd_kernels import has_gpu_kernel_backend as _has_gkb_j
+        use_fused_hinge_j = dtype == torch.float32 and _has_gkb_j(device)
+        if use_fused_hinge_j:
+            from ._dd_kernels import FusedDDHingeLSE1D
+
+            thr_jac_j = torch.full((4 if include_4th else 2,), float(target_det), device=device, dtype=torch.float32)
+            thr_cell_j = torch.full((2,), float(cell_floor), device=device, dtype=torch.float32)
+            thr_if_j = torch.full((1,), float(target_ice), device=device, dtype=torch.float32)
+            cap_fi_2d = cap_fi_sub.unsqueeze(0).contiguous()
+
         with torch.enable_grad():
             df = torch.zeros(
                 (act_flat.shape[0], dim), device=device, dtype=dtype, requires_grad=True
@@ -2097,8 +2739,6 @@ def _joint_symmetric_shell_polish(
                 d2i, d4i, sm_i = _eval_sparse_row_step(
                     di, stencil, row_bases_i, s_D, use_physical, include_cell=False
                 )
-                dmf = torch.minimum(d2f, d4f) if include_4th else d2f
-                dmi = torch.minimum(d2i, d4i) if include_4th else d2i
 
                 nif_k = _eval_chord_split(
                     plan_if,
@@ -2125,20 +2765,88 @@ def _joint_symmetric_shell_polish(
                     spatial,
                 )
 
-                vif_pen = F.relu(nif_k - target_ice)
-                vfi_pen = F.relu(nfi_k - cap_fi_sub)
+                if use_fused_hinge_j:
+                    v_jac_in = (
+                        torch.stack([d2f, d4f, d2i, d4i], dim=0)
+                        if include_4th
+                        else torch.stack([d2f, d2i], dim=0)
+                    )
+                    e_jac, _, xmin_j = FusedDDHingeLSE1D.apply(
+                        v_jac_in, thr_jac_j, True, False, 25.0, 75.0, 0.5 * float(jac_weight), 0.15 * float(jac_weight)
+                    )
+                    e_cell, _, _ = FusedDDHingeLSE1D.apply(
+                        torch.stack([dpf, dmf_cell], dim=0),
+                        thr_cell_j,
+                        True,
+                        False,
+                        20.0,
+                        15.0,
+                        0.25 * float(jac_weight),
+                        0.0,
+                    )
+                    e_if, vmax_if, _ = FusedDDHingeLSE1D.apply(
+                        nif_k.unsqueeze(0), thr_if_j, False, False, 22.0, 28.0, 12.0, 0.20
+                    )
+                    e_fi, vmax_fi, _ = FusedDDHingeLSE1D.apply(
+                        nfi_k.unsqueeze(0), cap_fi_2d, False, True, 22.0, 28.0, 12.0, 0.20
+                    )
+                    e_ice = e_if + e_fi
+                    dmf_min = (
+                        (xmin_j[:2].amin() if include_4th else xmin_j[0])
+                        if d2f.numel() > 0
+                        else ext_mf_t
+                    )
+                    dmi_min = (
+                        (xmin_j[2:].amin() if include_4th else xmin_j[1])
+                        if d2i.numel() > 0
+                        else ext_mi_t
+                    )
+                    v_pen_max_in = torch.maximum(vmax_if[0], vmax_fi[0])
+                else:
+                    dmf = torch.minimum(d2f, d4f) if include_4th else d2f
+                    dmi = torch.minimum(d2i, d4i) if include_4th else d2i
+                    dmf_min = dmf.amin() if dmf.numel() > 0 else ext_mf_t
+                    dmi_min = dmi.amin() if dmi.numel() > 0 else ext_mi_t
+                    vif_pen = F.relu(nif_k - target_ice)
+                    vfi_pen = F.relu(nfi_k - cap_fi_sub)
+                    v_pen_max_in = torch.maximum(
+                        vif_pen.amax() if vif_pen.numel() > 0 else ext_mf_t.new_zeros(()),
+                        vfi_pen.amax() if vfi_pen.numel() > 0 else ext_mf_t.new_zeros(()),
+                    )
+                    v2f = F.relu(target_det - d2f)
+                    v2i = F.relu(target_det - d2i)
+                    if include_4th:
+                        v4f = F.relu(target_det - d4f)
+                        v4i = F.relu(target_det - d4i)
+                        v_jac = torch.stack([v2f, v4f, v2i, v4i], dim=0)
+                    else:
+                        v_jac = torch.stack([v2f, v2i], dim=0)
+                    e_jac = 75.0 * _active_lse_batched(v_jac, 25.0) + float(jac_weight) * (
+                        0.5 * v_jac.square().sum() + 0.15 * v_jac.sum()
+                    )
+                    v_cell = torch.stack(
+                        [F.relu(cell_floor - dpf), F.relu(cell_floor - dmf_cell)], dim=0
+                    )
+                    e_cell = 15.0 * _active_lse_batched(v_cell, 20.0) + 0.25 * float(
+                        jac_weight
+                    ) * v_cell.square().sum()
+                    e_ice = (
+                        28.0 * (_active_lse(vif_pen, 22.0) + _active_lse(vfi_pen, 22.0))
+                        + 12.0 * (vif_pen.square().sum() + vfi_pen.square().sum())
+                        + 0.20 * (vif_pen.sum() + vfi_pen.sum())
+                    )
 
                 with torch.no_grad():
-                    cur_mf_t = torch.minimum(ext_mf_t, dmf.amin()) if dmf.numel() > 0 else ext_mf_t
-                    cur_mi_t = torch.minimum(ext_mi_t, dmi.amin()) if dmi.numel() > 0 else ext_mi_t
+                    cur_mf_t = torch.minimum(ext_mf_t, dmf_min)
+                    cur_mi_t = torch.minimum(ext_mi_t, dmi_min)
                     cur_min_both_t = torch.minimum(cur_mf_t, cur_mi_t)
                     vif_s_max = (
-                        F.relu(nif_k - strict_if_sub).amax()
+                        F.relu(nif_k.detach() - strict_if_sub).amax()
                         if nif_k.numel() > 0
                         else cur_mf_t.new_zeros(())
                     )
                     vfi_s_max = (
-                        F.relu(nfi_k - strict_fi_sub).amax()
+                        F.relu(nfi_k.detach() - strict_fi_sub).amax()
                         if nfi_k.numel() > 0
                         else cur_mf_t.new_zeros(())
                     )
@@ -2162,12 +2870,7 @@ def _joint_symmetric_shell_polish(
                         & no_refold_i
                         & (cur_min_both_t > best_min_both_t + 1e-5)
                     )
-                    ice_gate = 1.0
-                    v_pen_max = torch.maximum(
-                        vif_pen.amax() if vif_pen.numel() > 0 else cur_mf_t.new_zeros(()),
-                        vfi_pen.amax() if vfi_pen.numel() > 0 else cur_mf_t.new_zeros(()),
-                    )
-                    done_now = feas_now & (cur_v_both_t <= 0.0) & (v_pen_max <= 0.0)
+                    done_now = feas_now & (cur_v_both_t <= 0.0) & (v_pen_max_in <= 0.0)
                     take = (~ever_done_j) & (take_f | take_u | done_now)
                     best_df = torch.where(take, df.detach(), best_df)
                     best_di = torch.where(take, di.detach(), best_di)
@@ -2178,34 +2881,9 @@ def _joint_symmetric_shell_polish(
                     best_min_both_t = torch.where(take, cur_min_both_t, best_min_both_t)
                     imp_j_t = imp_j_t | take
                     ever_done_j = ever_done_j | done_now
-                    if (_it & 7) == 7 or _it == iters_p - 1:
+                    if (_it & 23) == 23 or _it == iters_p - 1:
                         if bool(ever_done_j.item()):
                             break
-
-                v2f = F.relu(target_det - d2f)
-                v2i = F.relu(target_det - d2i)
-                if include_4th:
-                    v4f = F.relu(target_det - d4f)
-                    v4i = F.relu(target_det - d4i)
-                    v_jac = torch.stack([v2f, v4f, v2i, v4i], dim=0)
-                else:
-                    v_jac = torch.stack([v2f, v2i], dim=0)
-                e_jac = 75.0 * _active_lse_batched(v_jac, 25.0) + float(jac_weight) * (
-                    0.5 * v_jac.square().sum() + 0.15 * v_jac.sum()
-                )
-
-                v_cell = torch.stack(
-                    [F.relu(cell_floor - dpf), F.relu(cell_floor - dmf_cell)], dim=0
-                )
-                e_cell = 15.0 * _active_lse_batched(v_cell, 20.0) + 0.25 * float(
-                    jac_weight
-                ) * v_cell.square().sum()
-
-                e_ice = ice_gate * (
-                    28.0 * (_active_lse(vif_pen, 22.0) + _active_lse(vfi_pen, 22.0))
-                    + 12.0 * (vif_pen.square().sum() + vfi_pen.square().sum())
-                    + 0.20 * (vif_pen.sum() + vfi_pen.sum())
-                )
 
                 tot_sf = (base_shift_f + df) @ err_to_vox_mat
                 e_reg = 0.22 * sm_f + 0.10 * sm_i + anc_f_w * tot_sf.square().sum()
@@ -2422,16 +3100,30 @@ def enforce_digital_diffeomorphism_nd(
 
         D_inv_np = np.linalg.inv(direction_rev)
         sp_rev_np = np.asarray(spacing_rev, dtype=np.float64)
-        right_mat = torch.tensor(
-            np.diag(1.0 / sp_rev_np) @ D_inv_np, device=device, dtype=dtype
+        np_dt = np.float64 if dtype == torch.float64 else (np.float16 if dtype == torch.float16 else np.float32)
+        d_inv_cast64 = D_inv_np.astype(np_dt).astype(np.float64)
+        d_rev_t_from_cast = np.linalg.inv(d_inv_cast64).T.copy()
+        s_d_from_cast = float(np.linalg.det(d_inv_cast64))
+        mats_4 = torch.as_tensor(
+            np.stack(
+                [np.diag(1.0 / sp_rev_np) @ D_inv_np, D_inv_np, direction_rev.T.copy(), d_rev_t_from_cast],
+                axis=0,
+            ).astype(np_dt, copy=False),
+            device=device,
+            dtype=dtype,
         )
-        D_rev_inv = torch.tensor(D_inv_np, device=device, dtype=dtype)
+        right_mat, D_rev_inv, D_rev_T, D_rev_T_cast = mats_4[0], mats_4[1], mats_4[2], mats_4[3]
+        s_D = float(np.linalg.det(D_inv_np))
+        D_rev_inv._cached_d_rev_t_scale = (D_rev_inv._version, D_rev_T_cast, s_d_from_cast)
         err_to_vox_mat = right_mat.T
         steps_fd = spacing_rev
         mean_sp = float(np.mean(spacing_rev))
         max_step_unit = float(min(spacing_rev)) * 2.0
     else:
         D_rev_inv = torch.eye(dim, device=device, dtype=dtype)
+        D_rev_T = D_rev_inv
+        s_D = 1.0
+        D_rev_inv._cached_d_rev_t_scale = (D_rev_inv._version, D_rev_T, s_D)
         err_to_vox_scale = torch.tensor(
             [float(max(s - 1, 1) / 2.0) for s in reversed(spatial)], device=device, dtype=dtype
         )
@@ -2440,7 +3132,8 @@ def enforce_digital_diffeomorphism_nd(
         mean_sp = float(np.mean(steps_fd))
         max_step_unit = (2.0 / float(max(max(spatial) - 1, 1))) * 2.0
 
-    D_rev_T, s_D = _d_rev_t_and_scale(D_rev_inv)
+    n_spatial_vox = int(np.prod(spatial))
+    use_slab_screen = n_spatial_vox > 16_777_216
 
     def _eval_det_min(u_t: torch.Tensor) -> torch.Tensor:
         return _eval_dual_fd_det_min_fast(
@@ -2449,8 +3142,16 @@ def enforce_digital_diffeomorphism_nd(
 
     if unidirectional:
         with torch.no_grad():
-            det_f0 = _eval_det_min(W_fwd_in)
-            init_min_det_f = float(det_f0.amin().item())
+            if use_slab_screen:
+                init_min_det_f = float(
+                    _eval_dual_fd_det_min_scalar_slabbed(
+                        W_fwd_in, steps_fd, D_rev_T, s_D, include_4th, use_physical
+                    ).item()
+                )
+                det_f0 = None
+            else:
+                det_f0 = _eval_det_min(W_fwd_in)
+                init_min_det_f = float(det_f0.amin().item())
             if steps <= 0 or init_min_det_f >= float(jac_floor):
                 if stats is not None:
                     stats["steps"] = 0
@@ -2460,6 +3161,8 @@ def enforce_digital_diffeomorphism_nd(
                     stats["initial_max_ice_vox"] = 0.0
                     stats["final_max_ice_vox"] = 0.0
                 return W_fwd
+            if det_f0 is None:
+                det_f0 = _eval_det_min(W_fwd_in)
 
     boundary_mask = get_boundary_mask(spatial, device, dtype)
     domain_mask = (
@@ -2470,7 +3173,7 @@ def enforce_digital_diffeomorphism_nd(
 
     if not unidirectional:
         if use_physical:
-            if X_phys is None:
+            if X_phys is None and not use_slab_screen:
                 X_phys = get_physical_grid_torch(
                     spatial, spacing, origin, direction, device=device, dtype=dtype
                 )
@@ -2499,26 +3202,34 @@ def enforce_digital_diffeomorphism_nd(
             right_mat = torch.tensor((p_flip @ np.diag(k_vec)).T, device=device, dtype=dtype)
 
     def _has_nonzero_boundary(w_t: torch.Tensor) -> bool:
+        face_flags = []
         for ax in range(dim):
-            if bool((w_t.select(ax + 1, 0) != 0.0).any().item()) or bool(
-                (w_t.select(ax + 1, spatial[ax] - 1) != 0.0).any().item()
-            ):
-                return True
-        return False
+            face_flags.append((w_t.select(ax + 1, 0) != 0.0).any())
+            face_flags.append((w_t.select(ax + 1, spatial[ax] - 1) != 0.0).any())
+        return bool(torch.stack(face_flags).any().item())
 
     def _eval_chord_errors_vox(u_f: torch.Tensor, u_i: torch.Tensor):
-        u_f_cf = torch.movedim(u_f, -1, 1)
-        u_i_cf = torch.movedim(u_i, -1, 1)
+        from ._dd_kernels import fused_vec3_affine_3d
+
+        u_f_cf = torch.movedim(u_f, -1, 1).contiguous()
+        u_i_cf = torch.movedim(u_i, -1, 1).contiguous()
         if use_physical:
-            y_norm = physical_to_normalized_fast(X_base + u_f, M_norm, b_norm)
-            x_norm = physical_to_normalized_fast(X_base + u_i, M_norm, b_norm)
+            y_norm = physical_disp_to_normalized_fast(X_base, u_f, M_norm, b_norm)
+            x_norm = physical_disp_to_normalized_fast(X_base, u_i, M_norm, b_norm)
         else:
             y_norm = X_base + u_f
             x_norm = X_base + u_i
         in_y = ((y_norm >= -1.0) & (y_norm <= 1.0)).all(dim=-1) & domain_mask.unsqueeze(0)
         in_x = ((x_norm >= -1.0) & (x_norm <= 1.0)).all(dim=-1) & domain_mask.unsqueeze(0)
-        r_fi = (u_f + sample_field_cf(u_i_cf, y_norm)) @ err_to_vox_mat
-        r_if = (u_i + sample_field_cf(u_f_cf, x_norm)) @ err_to_vox_mat
+        s_ui = sample_field_cf(u_i_cf, y_norm)
+        s_uf = sample_field_cf(u_f_cf, x_norm)
+        r_fi = fused_vec3_affine_3d(s_ui, err_to_vox_mat, add_base=u_f)
+        if r_fi is None:
+            r_fi = (u_f + s_ui) @ err_to_vox_mat
+        r_if = fused_vec3_affine_3d(s_uf, err_to_vox_mat, add_base=u_i)
+        if r_if is None:
+            r_if = (u_i + s_uf) @ err_to_vox_mat
+        del s_ui, s_uf
         n_fi = torch.linalg.vector_norm(r_fi, dim=-1) * in_y.to(dtype)
         n_if = torch.linalg.vector_norm(r_if, dim=-1) * in_x.to(dtype)
         return r_fi, r_if, n_fi, n_if
@@ -2548,7 +3259,18 @@ def enforce_digital_diffeomorphism_nd(
             ttup = tuple(yv[:, d] for d in range(dim))
             tgt[b_i][ttup] = True
             if warm is not None:
-                warm[b_i][ttup] = -us
+                if yv.device.type == "cpu":
+                    warm[b_i][ttup] = -us
+                else:
+                    t_lin = yv[:, 0]
+                    for d_ax in range(1, dim):
+                        t_lin = t_lin * int(spatial[d_ax]) + yv[:, d_ax]
+                    order_w = torch.argsort(t_lin, stable=True)
+                    t_s = t_lin[order_w]
+                    is_last = torch.ones((t_s.shape[0],), dtype=torch.bool, device=t_s.device)
+                    if t_s.shape[0] > 1:
+                        is_last[:-1] = t_s[:-1] != t_s[1:]
+                    warm.view(B, -1, dim)[b_i, t_s[is_last]] = -us[order_w[is_last]]
         if not any_hit:
             return tgt, None
         if dilate_r > 0:
@@ -2557,11 +3279,41 @@ def enforce_digital_diffeomorphism_nd(
             tgt = tgt & dom_b
         return tgt, warm
 
+    def _eval_max_if_slabbed(u_f: torch.Tensor, u_i: torch.Tensor, max_slab_voxels: int = 16_777_216) -> torch.Tensor:
+        u_f_cf = torch.movedim(u_f, -1, 1)
+        n0 = int(u_i.shape[1])
+        plane_vox = max(1, int(np.prod(u_i.shape[2:-1])))
+        slab_z = max(4, int(max_slab_voxels) // plane_vox)
+        max_if: Optional[torch.Tensor] = None
+        for s0 in range(0, n0, slab_z):
+            s1 = min(n0, s0 + slab_z)
+            slen = s1 - s0
+            u_i_s = u_i.narrow(1, s0, slen)
+            if X_base is not None:
+                x_base_s = X_base.narrow(1, s0, slen)
+            else:
+                dir_lps_m = dir_arr.reshape(dim, dim)
+                orig_s = np.asarray(origin, dtype=np.float64) + dir_lps_m[:, dim - 1] * (float(s0) * float(spacing[dim - 1]))
+                x_base_s = get_physical_grid_torch(
+                    (slen,) + spatial[1:], spacing, orig_s, dir_lps_m, device=device, dtype=dtype
+                )
+            dom_s = domain_mask.narrow(0, s0, slen).unsqueeze(0)
+            x_norm_s = (
+                physical_to_normalized_fast(x_base_s + u_i_s, M_norm, b_norm)
+                if use_physical
+                else (x_base_s + u_i_s)
+            )
+            del x_base_s
+            in_x_s = ((x_norm_s >= -1.0) & (x_norm_s <= 1.0)).all(dim=-1) & dom_s
+            r_if_s = (u_i_s + sample_field_cf(u_f_cf, x_norm_s)) @ err_to_vox_mat
+            s_max = (torch.linalg.vector_norm(r_if_s, dim=-1) * in_x_s.to(dtype)).amax()
+            del x_norm_s, in_x_s, r_if_s
+            max_if = s_max if max_if is None else torch.maximum(max_if, s_max)
+        assert max_if is not None
+        return max_if
+
     with torch.no_grad():
         dom_b = domain_mask.unsqueeze(0).expand(B, *spatial)
-        if not unidirectional:
-            det_f0 = _eval_det_min(W_fwd_in)
-            init_min_det_f = float(det_f0.amin().item())
         n_full_lut = B * max(int(np.prod(spatial)), 1)
 
         if unidirectional:
@@ -2608,10 +3360,28 @@ def enforce_digital_diffeomorphism_nd(
             return torch.movedim(u_f, -1, 1) if channels_first else u_f
 
         # Symmetric paired mode (W_inv is not None)
-        _, _, n_fi0, n_if0 = _eval_chord_errors_vox(W_fwd_in, W_inv_in)
-        det_i0 = _eval_det_min(W_inv_in)
-        init_min_det_i = float(det_i0.amin().item())
-        init_max_if = float(n_if0.amax().item())
+        if use_slab_screen:
+            min_df_t = _eval_dual_fd_det_min_scalar_slabbed(
+                W_fwd_in, steps_fd, D_rev_T, s_D, include_4th, use_physical
+            )
+            min_di_t = _eval_dual_fd_det_min_scalar_slabbed(
+                W_inv_in, steps_fd, D_rev_T, s_D, include_4th, use_physical
+            )
+            max_if_t = _eval_max_if_slabbed(W_fwd_in, W_inv_in)
+            init_min_det_f, init_min_det_i, init_max_if = [
+                float(v) for v in torch.stack([min_df_t, min_di_t, max_if_t]).tolist()
+            ]
+            det_f0 = None
+            det_i0 = None
+            n_fi0 = None
+            n_if0 = None
+        else:
+            det_f0 = _eval_det_min(W_fwd_in)
+            _, _, n_fi0, n_if0 = _eval_chord_errors_vox(W_fwd_in, W_inv_in)
+            det_i0 = _eval_det_min(W_inv_in)
+            init_min_det_f, init_min_det_i, init_max_if = [
+                float(v) for v in torch.stack([det_f0.amin(), det_i0.amin(), n_if0.amax()]).tolist()
+            ]
 
         # Theorem 2 (Idempotency): calculate_inverse_identity_error(W_fwd, W_inv) measures n_if;
         # n_fi has O(h^2 ||nabla^2 u_i||) trilinear curvature even at the exact lattice inverse.
@@ -2628,6 +3398,16 @@ def enforce_digital_diffeomorphism_nd(
                 stats["initial_max_ice_vox"] = init_max_if
                 stats["final_max_ice_vox"] = init_max_if
             return W_fwd, W_inv
+
+        if X_base is None and use_physical:
+            X_phys = get_physical_grid_torch(
+                spatial, spacing, origin, direction, device=device, dtype=dtype
+            )
+            X_base = X_phys
+        if det_f0 is None:
+            det_f0 = _eval_det_min(W_fwd_in)
+            _, _, n_fi0, n_if0 = _eval_chord_errors_vox(W_fwd_in, W_inv_in)
+            det_i0 = _eval_det_min(W_inv_in)
 
         u_f = W_fwd_in.clone()
         u_i = W_inv_in.clone()
@@ -2666,11 +3446,13 @@ def enforce_digital_diffeomorphism_nd(
 
         # Step 1 (Coupled Joint Symmetric Shrinking-Shell Projection on (df, di) from iteration 0,
         # unfolding u_f and u_i together while keeping inverse chord coupling active throughout):
-        need_joint = (
-            bool((det_min_f < float(jac_floor)).any().item())
-            or bool((det_min_i < float(jac_floor)).any().item())
-            or bool((dom_b & (n_if > float(ice_tol))).any().item())
-            or bool((fold_shell & (n_fi > float(ice_tol))).any().item())
+        need_joint = bool(
+            torch.stack([
+                (det_min_f < float(jac_floor)).any(),
+                (det_min_i < float(jac_floor)).any(),
+                (dom_b & (n_if > float(ice_tol))).any(),
+                (fold_shell & (n_fi > float(ice_tol))).any(),
+            ]).any().item()
         )
         if need_joint:
             (
@@ -3093,7 +3875,7 @@ def pullback_digital_diffeomorphism_to_halves(
 
             cand_r2l = w_r2l.clone()
             if m_flat.numel() > 0:
-                cand_r2l.view(-1, dim).index_add_(0, m_flat, (0.5 * scale) * delta_at_m_sub)
+                _deterministic_index_add_0_(cand_r2l.view(-1, dim), m_flat, (0.5 * scale) * delta_at_m_sub)
 
             cand_l2r = _pointwise_lm_refine_subset(
                 cand_l2r_inv,

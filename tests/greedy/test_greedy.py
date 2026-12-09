@@ -183,3 +183,32 @@ def test_conv1x1_affine_grid_matches_border_sampled_affine_grid():
     a.sum().backward()
     outside = (coords.detach().abs() > 1.0)
     assert float(coords.grad[outside].abs().max()) == 0.0
+
+
+def test_return_inverse_never_alters_the_forward_field():
+    """syntx >= 6.45.1 order (2026-12-08): the forward displacement is polished alone, then the inverse is solved
+    and polished separately, so asking for the inverse cannot change the forward transform."""
+    fx, mv = _blob((0, 0)), _blob((3, -2))
+    kw = dict(reg_iterations=[10, 5], initial_transform=False, device="cpu")
+    with_inv = greedy_registration(fx, mv, return_inverse=True, **kw)
+    without = greedy_registration(fx, mv, return_inverse=False, **kw)
+    a = ants.image_read(with_inv["fwdtransforms"][0]).numpy()
+    b = ants.image_read(without["fwdtransforms"][0]).numpy()
+    np.testing.assert_array_equal(a, b)
+
+
+def test_non_finite_field_raises_a_clear_error(monkeypatch):
+    import torch
+    import antstorch.greedy as G
+
+    real = G._normalized_to_physical_disp
+
+    def poisoned(*args, **kwargs):
+        out = real(*args, **kwargs)
+        out[0, 1, 1, 1, 0] = float("nan")
+        return out
+
+    monkeypatch.setattr(G, "_normalized_to_physical_disp", poisoned)
+    fx, mv = _blob((0, 0)), _blob((3, -2))
+    with pytest.raises(FloatingPointError, match="NaN/Inf"):
+        G.greedy_registration(fx, mv, reg_iterations=[2], initial_transform=False, device="cpu")
