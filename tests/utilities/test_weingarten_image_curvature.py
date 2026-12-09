@@ -328,3 +328,67 @@ def test_weingarten_torch_physical_scaling_invariance():
     ratio = peak1 / peak2
 
     assert np.isclose(ratio, 2.0, atol=1e-3)
+
+
+def test_weingarten_torch_opt_both_and_all_single_pass(test_sphere_image):
+    h_ref = weingarten_image_curvature(test_sphere_image, sigma=1.2, opt="mean").numpy()
+    k_ref = weingarten_image_curvature(test_sphere_image, sigma=1.2, opt="gaussian").numpy()
+    c_ref = weingarten_image_curvature(test_sphere_image, sigma=1.2, opt="characterize").numpy()
+
+    h_both, k_both = weingarten_image_curvature(test_sphere_image, sigma=1.2, opt="both")
+    assert np.allclose(h_both.numpy(), h_ref, atol=1e-6)
+    assert np.allclose(k_both.numpy(), k_ref, atol=1e-6)
+
+    h_all, k_all, c_all = weingarten_image_curvature(test_sphere_image, sigma=1.2, opt="all")
+    assert np.allclose(h_all.numpy(), h_ref, atol=1e-6)
+    assert np.allclose(k_all.numpy(), k_ref, atol=1e-6)
+    assert np.array_equal(c_all.numpy(), c_ref)
+
+    # Verify 2D single-pass opt='all' matches individual 2D calls
+    x2, y2 = np.ogrid[-15:16, -15:16]
+    r2 = np.sqrt((x2 - 0.17) ** 2 + (y2 - 0.23) ** 2)
+    vol2d = ndimage.gaussian_filter(np.where(r2 < 10.0, 1.0 - (r2 / 10.0) ** 2, 0.0).astype(np.float32), sigma=1.0)
+    img2d = ants.from_numpy(vol2d, spacing=(1.0, 1.0))
+    h2, k2, c2 = weingarten_image_curvature(img2d, sigma=1.2, opt="all")
+    assert np.allclose(h2.numpy(), weingarten_image_curvature(img2d, sigma=1.2, opt="mean").numpy(), atol=1e-6)
+    assert np.allclose(k2.numpy(), weingarten_image_curvature(img2d, sigma=1.2, opt="gaussian").numpy(), atol=1e-6)
+    assert np.array_equal(c2.numpy(), weingarten_image_curvature(img2d, sigma=1.2, opt="characterize").numpy())
+
+
+def test_weingarten_torch_sub_0p5_sigma_and_invalid_sigma(test_sphere_image):
+    c_040 = weingarten_image_curvature(test_sphere_image, sigma=0.40, opt="mean").numpy()
+    c_166 = weingarten_image_curvature(test_sphere_image, sigma=1.66, opt="mean").numpy()
+    assert np.all(np.isfinite(c_040))
+    assert float(np.max(np.abs(c_040 - c_166))) > 1e-2
+
+    for bad_sigma in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="sigma"):
+            weingarten_image_curvature(test_sphere_image, sigma=bad_sigma, opt="mean")
+
+    with pytest.raises(ValueError, match="Unsupported opt"):
+        weingarten_image_curvature(test_sphere_image, sigma=1.0, opt="invalid")
+
+
+def test_weingarten_torch_symmetric_shape_operator_and_cropped_mask_parity():
+    rng = np.random.default_rng(2026)
+    zz, yy, xx = np.indices((96, 96, 96), dtype=np.float64)
+    field = (
+        10.0
+        + 2.5 * np.sin(0.18 * xx) * np.cos(0.16 * yy)
+        + 1.8 * np.cos(0.14 * zz)
+        + 0.08 * rng.normal(size=(96, 96, 96))
+    ).astype(np.float32)
+    mask_arr = ((zz >= 32) & (zz < 60) & (yy >= 32) & (yy < 60) & (xx >= 32) & (xx < 60)).astype(np.float32)
+
+    img = ants.from_numpy(field, origin=(-20.0, 15.0, 5.0), spacing=(0.8, 0.8, 0.8))
+    mask = ants.copy_image_info(img, ants.from_numpy(mask_arr))
+
+    h_crop, k_crop = weingarten_image_curvature(img, sigma=1.0, opt="both", mask=mask, device="cpu")
+    h_full, k_full = weingarten_image_curvature(img, sigma=1.0, opt="both", device="cpu")
+
+    h_c, k_c = h_crop.numpy(), k_crop.numpy()
+    m = mask_arr > 0.0
+    assert np.all((h_c[m] ** 2 - k_c[m]) >= -1e-6)
+    assert np.allclose(h_c[m], h_full.numpy()[m], atol=5e-5)
+    assert np.allclose(k_c[m], k_full.numpy()[m], atol=5e-5)
+    assert np.all(h_c[~m] == 0.0) and np.all(k_c[~m] == 0.0)
