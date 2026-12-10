@@ -223,6 +223,49 @@ void host_direct_invert_update_3d(
     }
 }
 
+void host_direct_invert_residual_guarded_3d(
+    int n_blocks, const float* field, const float* v, const float* m_vox,
+    const float* state, float* err_out, float* snorm_out, float* stats_out,
+    int nz, int ny, int nx, int iteration
+) {
+    BlockPool256::instance().run_blocks(n_blocks, [&](int b, int t) {
+        blockDim = {256, 1, 1};
+        blockIdx = {b, 0, 0};
+        threadIdx = {t, 0, 0};
+        direct_invert_residual_guarded_3d(
+            field, v, m_vox, state, err_out, snorm_out, stats_out, nz, ny, nx, iteration
+        );
+    });
+}
+
+void host_direct_invert_reduce_state_3d(
+    int n_blocks, const float* block_stats, float* state,
+    int n_stat_blocks, double mean_denom_d, double max_thresh_d, double mean_thresh_d, int iteration
+) {
+    BlockPool256::instance().run_blocks(n_blocks, [&](int b, int t) {
+        blockDim = {256, 1, 1};
+        blockIdx = {b, 0, 0};
+        threadIdx = {t, 0, 0};
+        direct_invert_reduce_state_3d(
+            block_stats, state, n_stat_blocks, mean_denom_d, max_thresh_d, mean_thresh_d, iteration
+        );
+    });
+}
+
+void host_direct_invert_update_state_3d(
+    int n_blocks, float* v, const float* err, const float* snorm,
+    const float* state, int nz, int ny, int nx, double eps_d
+) {
+    blockDim = {256, 1, 1};
+    for (int b = 0; b < n_blocks; ++b) {
+        blockIdx = {b, 0, 0};
+        for (int t = 0; t < 256; ++t) {
+            threadIdx = {t, 0, 0};
+            direct_invert_update_state_3d(v, err, snorm, state, nz, ny, nx, eps_d);
+        }
+    }
+}
+
 void host_direct_advect_3d(
     int n_blocks, float* inv_field, const float* inv_inc, const float* white_prob,
     const float* white_contour, const float* gray_mask, const float* active,
@@ -387,6 +430,11 @@ def compiled_cuda_shim(tmp_path_factory):
     lib.host_conv1d_3d_cl.argtypes = [c_i, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_i, c_i, c_i, c_i]
     lib.host_direct_invert_residual_3d.argtypes = [c_i, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i]
     lib.host_direct_invert_update_3d.argtypes = [c_i, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_d, c_d]
+    lib.host_direct_invert_residual_guarded_3d.argtypes = [
+        c_i, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_i,
+    ]
+    lib.host_direct_invert_reduce_state_3d.argtypes = [c_i, f_ptr, f_ptr, c_i, c_d, c_d, c_d, c_i]
+    lib.host_direct_invert_update_state_3d.argtypes = [c_i, f_ptr, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_d]
     lib.host_direct_advect_3d.argtypes = [
         c_i, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr,
         f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_i,

@@ -415,6 +415,182 @@ kernel void direct_invert_update_3d(
     v[2 * n_vox + idx] -= factor * err[2 * n_vox + idx];
 }
 
+[[max_total_threads_per_threadgroup(256)]]
+kernel void direct_invert_residual_guarded_3d(
+    const device float* field,
+    const device float* v,
+    const device float* m_vox_inv_sp,
+    const device float* state,
+    device float* err_out,
+    device float* snorm_out,
+    device float* block_stats_out,
+    constant long& nz,
+    constant long& ny,
+    constant long& nx,
+    constant long& iteration,
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    if (iteration > 0 && state[2] < 0.5f) return;
+
+    threadgroup float s_max[256];
+    threadgroup float s_sum[256];
+
+    long n_vox = nz * ny * nx;
+    float local_max = 0.0f;
+    float local_sum = 0.0f;
+
+    if (long(tid) < n_vox) {
+        long idx = long(tid);
+        int ix = int(idx % nx);
+        long t1 = idx / nx;
+        int iy = int(t1 % ny);
+        int iz = int(t1 / ny);
+
+        float vx = v[idx];
+        float vy = v[n_vox + idx];
+        float vz = v[2 * n_vox + idx];
+
+        float gx = float(ix) + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
+        float gy = float(iy) + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
+        float gz = float(iz) + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
+
+        float fx_v, fy_v, fz_v;
+        sample_border_3ch_msl(field, gx, gy, gz, int(nz), int(ny), int(nx), fx_v, fy_v, fz_v);
+
+        float ex = vx + fx_v;
+        float ey = vy + fy_v;
+        float ez = vz + fz_v;
+
+        err_out[idx] = ex;
+        err_out[n_vox + idx] = ey;
+        err_out[2 * n_vox + idx] = ez;
+
+        float dx = ex * m_vox_inv_sp[9];
+        float dy = ey * m_vox_inv_sp[10];
+        float dz = ez * m_vox_inv_sp[11];
+        float sn = sqrt(dx * dx + dy * dy + dz * dz);
+        snorm_out[idx] = sn;
+        local_max = sn;
+        local_sum = sn;
+    }
+
+    s_max[lid] = local_max;
+    s_sum[lid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            float a = s_max[lid];
+            float b = s_max[lid + s];
+            s_max[lid] = (isnan(b) || b > a) ? b : a;
+            s_sum[lid] += s_sum[lid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lid == 0u) {
+        long bid = long(tid >> 8u);
+        block_stats_out[2 * bid] = s_max[0];
+        block_stats_out[2 * bid + 1] = s_sum[0];
+    }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void direct_invert_reduce_state_3d(
+    const device float* block_stats,
+    device float* state,
+    constant long& n_blocks,
+    constant float& mean_denom,
+    constant float& max_thresh,
+    constant float& mean_thresh,
+    constant long& iteration,
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    if (iteration > 0 && state[2] < 0.5f) {
+        if (lid == 0u) {
+            state[1] = 0.0f;
+            state[2] = 0.0f;
+        }
+        return;
+    }
+
+    threadgroup float s_max[256];
+    threadgroup float s_sum[256];
+
+    float local_max = 0.0f;
+    float local_sum = 0.0f;
+    for (long b = long(lid); b < n_blocks; b += 256) {
+        float bm = block_stats[2 * b];
+        float bs = block_stats[2 * b + 1];
+        local_max = (isnan(bm) || bm > local_max) ? bm : local_max;
+        local_sum += bs;
+    }
+
+    s_max[lid] = local_max;
+    s_sum[lid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            float a = s_max[lid];
+            float b = s_max[lid + s];
+            s_max[lid] = (isnan(b) || b > a) ? b : a;
+            s_sum[lid] += s_sum[lid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lid == 0u) {
+        float max_err = s_max[0];
+        float mean_err = s_sum[0] / mean_denom;
+        state[0] = max_err;
+        state[1] = 1.0f;
+        bool converged = (max_err <= max_thresh) || (mean_err <= mean_thresh);
+        state[2] = converged ? 0.0f : 1.0f;
+    }
+}
+
+kernel void direct_invert_update_state_3d(
+    device float* v,
+    const device float* err,
+    const device float* snorm,
+    const device float* state,
+    constant long& nz,
+    constant long& ny,
+    constant long& nx,
+    constant float& eps,
+    uint tid [[thread_position_in_grid]]
+) {
+    if (state[1] < 0.5f) return;
+
+    long n_vox = nz * ny * nx;
+    if (long(tid) >= n_vox) return;
+
+    long idx = long(tid);
+    int ix = int(idx % nx);
+    long t1 = idx / nx;
+    int iy = int(t1 % ny);
+    int iz = int(t1 / ny);
+
+    if (ix == 0 || ix == int(nx) - 1 || iy == 0 || iy == int(ny) - 1 || iz == 0 || iz == int(nz) - 1) {
+        v[idx] = 0.0f;
+        v[n_vox + idx] = 0.0f;
+        v[2 * n_vox + idx] = 0.0f;
+        return;
+    }
+
+    float clip_threshold = eps * state[0];
+    float sn = snorm[idx];
+    float denom = sn < 1e-10f ? 1e-10f : sn;
+    float clip_scale = (sn > clip_threshold) ? (clip_threshold / denom) : 1.0f;
+    float factor = eps * clip_scale;
+
+    v[idx] -= factor * err[idx];
+    v[n_vox + idx] -= factor * err[n_vox + idx];
+    v[2 * n_vox + idx] -= factor * err[2 * n_vox + idx];
+}
+
 kernel void direct_advect_3d(
     device float* inv_field,
     const device float* inv_inc,
@@ -990,6 +1166,180 @@ extern "C" __global__ void direct_invert_update_3d(
     v[2 * n_vox + tid] -= factor * err[2 * n_vox + tid];
 }
 
+extern "C" __global__ void direct_invert_residual_guarded_3d(
+    const float* __restrict__ field,
+    const float* __restrict__ v,
+    const float* __restrict__ m_vox_inv_sp,
+    const float* __restrict__ state,
+    float* __restrict__ err_out,
+    float* __restrict__ snorm_out,
+    float* __restrict__ block_stats_out,
+    int nz,
+    int ny,
+    int nx,
+    int iteration
+) {
+    if (iteration > 0 && state[2] < 0.5f) return;
+
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+
+    int lid = (int)threadIdx.x;
+    long long tid = (long long)blockIdx.x * 256LL + (long long)lid;
+    long long n_vox = (long long)nz * (long long)ny * (long long)nx;
+
+    float local_max = 0.0f;
+    float local_sum = 0.0f;
+
+    if (tid < n_vox) {
+        int ix = (int)(tid % nx);
+        long long t1 = tid / nx;
+        int iy = (int)(t1 % ny);
+        int iz = (int)(t1 / ny);
+
+        float vx = v[tid];
+        float vy = v[n_vox + tid];
+        float vz = v[2 * n_vox + tid];
+
+        float gx = (float)ix + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
+        float gy = (float)iy + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
+        float gz = (float)iz + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
+
+        float fx_v, fy_v, fz_v;
+        sample_border_3ch_cuda(field, gx, gy, gz, nz, ny, nx, &fx_v, &fy_v, &fz_v);
+
+        float ex = vx + fx_v;
+        float ey = vy + fy_v;
+        float ez = vz + fz_v;
+
+        err_out[tid] = ex;
+        err_out[n_vox + tid] = ey;
+        err_out[2 * n_vox + tid] = ez;
+
+        float dx = ex * m_vox_inv_sp[9];
+        float dy = ey * m_vox_inv_sp[10];
+        float dz = ez * m_vox_inv_sp[11];
+        float sn = sqrtf(dx * dx + dy * dy + dz * dz);
+        snorm_out[tid] = sn;
+        local_max = sn;
+        local_sum = sn;
+    }
+
+    s_max[lid] = local_max;
+    s_sum[lid] = local_sum;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (lid < s) {
+            float a = s_max[lid];
+            float b = s_max[lid + s];
+            s_max[lid] = (isnan(b) || b > a) ? b : a;
+            s_sum[lid] += s_sum[lid + s];
+        }
+        __syncthreads();
+    }
+
+    if (lid == 0) {
+        long long bid = (long long)blockIdx.x;
+        block_stats_out[2 * bid] = s_max[0];
+        block_stats_out[2 * bid + 1] = s_sum[0];
+    }
+}
+
+extern "C" __global__ void direct_invert_reduce_state_3d(
+    const float* __restrict__ block_stats,
+    float* __restrict__ state,
+    int n_blocks,
+    double mean_denom_d,
+    double max_thresh_d,
+    double mean_thresh_d,
+    int iteration
+) {
+    int lid = (int)threadIdx.x;
+    if (iteration > 0 && state[2] < 0.5f) {
+        if (lid == 0) {
+            state[1] = 0.0f;
+            state[2] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+
+    float local_max = 0.0f;
+    float local_sum = 0.0f;
+    for (int b = lid; b < n_blocks; b += 256) {
+        float bm = block_stats[2 * b];
+        float bs = block_stats[2 * b + 1];
+        local_max = (isnan(bm) || bm > local_max) ? bm : local_max;
+        local_sum += bs;
+    }
+
+    s_max[lid] = local_max;
+    s_sum[lid] = local_sum;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (lid < s) {
+            float a = s_max[lid];
+            float b = s_max[lid + s];
+            s_max[lid] = (isnan(b) || b > a) ? b : a;
+            s_sum[lid] += s_sum[lid + s];
+        }
+        __syncthreads();
+    }
+
+    if (lid == 0) {
+        float max_err = s_max[0];
+        float mean_err = s_sum[0] / (float)mean_denom_d;
+        state[0] = max_err;
+        state[1] = 1.0f;
+        bool converged = (max_err <= (float)max_thresh_d) || (mean_err <= (float)mean_thresh_d);
+        state[2] = converged ? 0.0f : 1.0f;
+    }
+}
+
+extern "C" __global__ void direct_invert_update_state_3d(
+    float* __restrict__ v,
+    const float* __restrict__ err,
+    const float* __restrict__ snorm,
+    const float* __restrict__ state,
+    int nz,
+    int ny,
+    int nx,
+    double eps_d
+) {
+    if (state[1] < 0.5f) return;
+
+    long long tid = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
+    long long n_vox = (long long)nz * (long long)ny * (long long)nx;
+    if (tid >= n_vox) return;
+
+    int ix = (int)(tid % nx);
+    long long t1 = tid / nx;
+    int iy = (int)(t1 % ny);
+    int iz = (int)(t1 / ny);
+
+    if (ix == 0 || ix == nx - 1 || iy == 0 || iy == ny - 1 || iz == 0 || iz == nz - 1) {
+        v[tid] = 0.0f;
+        v[n_vox + tid] = 0.0f;
+        v[2 * n_vox + tid] = 0.0f;
+        return;
+    }
+
+    float eps = (float)eps_d;
+    float clip_threshold = eps * state[0];
+    float sn = snorm[tid];
+    float denom = sn < 1e-10f ? 1e-10f : sn;
+    float clip_scale = (sn > clip_threshold) ? (clip_threshold / denom) : 1.0f;
+    float factor = eps * clip_scale;
+
+    v[tid] -= factor * err[tid];
+    v[n_vox + tid] -= factor * err[n_vox + tid];
+    v[2 * n_vox + tid] -= factor * err[2 * n_vox + tid];
+}
+
 extern "C" __global__ void direct_advect_3d(
     float* __restrict__ inv_field,
     const float* __restrict__ inv_inc,
@@ -1425,12 +1775,14 @@ def fused_direct_invert_3d(
         lib = _get_msl_library()
         if lib is None:
             return None
-        res_fn = lib.direct_invert_residual_3d
-        upd_fn = lib.direct_invert_update_3d
+        res_fn = lib.direct_invert_residual_guarded_3d
+        red_fn = lib.direct_invert_reduce_state_3d
+        upd_fn = lib.direct_invert_update_state_3d
     else:
-        res_fn = _get_cuda_kernel(dev, "direct_invert_residual_3d")
-        upd_fn = _get_cuda_kernel(dev, "direct_invert_update_3d")
-        if res_fn is None or upd_fn is None:
+        res_fn = _get_cuda_kernel(dev, "direct_invert_residual_guarded_3d")
+        red_fn = _get_cuda_kernel(dev, "direct_invert_reduce_state_3d")
+        upd_fn = _get_cuda_kernel(dev, "direct_invert_update_state_3d")
+        if res_fn is None or red_fn is None or upd_fn is None:
             return None
 
     ctx._ensure_fused_workspace()
@@ -1440,41 +1792,43 @@ def fused_direct_invert_3d(
     err_buf = ctx._error_buf
     snorm_buf = ctx._scalar_buf
     stats_buf = ctx._block_stats_buf
+    state_buf = ctx._invert_state_buf
     m_vox_inv_sp = ctx._m_vox_inv_sp_buf
 
-    max_err = float("inf")
-    mean_err = float("inf")
+    mean_denom_f = float(mean_denom)
+    max_thresh_f = float(max_error_threshold)
+    mean_thresh_f = float(mean_error_threshold)
+
     for iteration in range(iterations):
-        if iteration > 0 and (max_err <= max_error_threshold or mean_err <= mean_error_threshold):
-            break
-        if dev.type == "mps":
-            res_fn(
-                field, v, m_vox_inv_sp, err_buf, snorm_buf, stats_buf, nz, ny, nx,
-                threads=[n_blocks * _BLOCK_SIZE], group_size=[_BLOCK_SIZE],
-            )
-        else:
-            res_fn(
-                grid=(n_blocks, 1, 1),
-                block=(_BLOCK_SIZE, 1, 1),
-                args=[field, v, m_vox_inv_sp, err_buf, snorm_buf, stats_buf, nz, ny, nx],
-            )
-
-        active_stats = stats_buf[:n_blocks]
-        max_err, sum_err = torch.stack([active_stats[:, 0].amax(), active_stats[:, 1].sum()]).tolist()
-        mean_err = sum_err / mean_denom
-
         epsilon = 0.75 if iteration == 0 else 0.5
-        clip_threshold = float(epsilon * max_err)
         if dev.type == "mps":
+            res_fn(
+                field, v, m_vox_inv_sp, state_buf, err_buf, snorm_buf, stats_buf, nz, ny, nx, iteration,
+                threads=[n_blocks * _BLOCK_SIZE], group_size=[_BLOCK_SIZE],
+            )
+            red_fn(
+                stats_buf, state_buf, n_blocks, mean_denom_f, max_thresh_f, mean_thresh_f, iteration,
+                threads=[_BLOCK_SIZE], group_size=[_BLOCK_SIZE],
+            )
             upd_fn(
-                v, err_buf, snorm_buf, nz, ny, nx, float(epsilon), clip_threshold,
+                v, err_buf, snorm_buf, state_buf, nz, ny, nx, float(epsilon),
                 threads=[n_blocks * _BLOCK_SIZE], group_size=[_BLOCK_SIZE],
             )
         else:
+            res_fn(
+                grid=(n_blocks, 1, 1),
+                block=(_BLOCK_SIZE, 1, 1),
+                args=[field, v, m_vox_inv_sp, state_buf, err_buf, snorm_buf, stats_buf, nz, ny, nx, iteration],
+            )
+            red_fn(
+                grid=(1, 1, 1),
+                block=(_BLOCK_SIZE, 1, 1),
+                args=[stats_buf, state_buf, n_blocks, mean_denom_f, max_thresh_f, mean_thresh_f, iteration],
+            )
             upd_fn(
                 grid=(n_blocks, 1, 1),
                 block=(_BLOCK_SIZE, 1, 1),
-                args=[v, err_buf, snorm_buf, nz, ny, nx, float(epsilon), clip_threshold],
+                args=[v, err_buf, snorm_buf, state_buf, nz, ny, nx, float(epsilon)],
             )
 
     return v

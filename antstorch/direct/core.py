@@ -106,6 +106,7 @@ class _DirectGridContext:
         self._clip_buf: Optional[Tensor] = None
         self._block_stats_buf: Optional[Tensor] = None
         self._energy_blocks_buf: Optional[Tensor] = None
+        self._invert_state_buf: Optional[Tensor] = None
         self._smooth_buf: Optional[Tensor] = None
         self._gauss_scratch_1ch: Optional[Tensor] = None
         self._gauss_scratch_3ch: Optional[Tensor] = None
@@ -137,6 +138,7 @@ class _DirectGridContext:
             n_blocks = max(1, (n_vox + _BLOCK_SIZE - 1) // _BLOCK_SIZE)
             self._block_stats_buf = torch.empty((n_blocks, 2), dtype=torch.float32, device=self.device)
             self._energy_blocks_buf = torch.empty((n_blocks,), dtype=torch.float32, device=self.device)
+            self._invert_state_buf = torch.empty((3,), dtype=torch.float32, device=self.device)
         if self._smooth_buf is None:
             self._smooth_buf = torch.empty((1, 1) + t_size, dtype=self.dtype, device=self.device)
             self._gauss_scratch_1ch = torch.empty((1, 1) + t_size, dtype=self.dtype, device=self.device)
