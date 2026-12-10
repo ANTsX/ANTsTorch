@@ -155,6 +155,12 @@ def harvard_oxford_atlas_labeling(t1,
             verbose=verbose,
             backend=backend)
         t1_preprocessed = t1_preprocessing["preprocessed_image"] * t1_preprocessing['brain_mask']
+        t1_prep_np = t1_preprocessed.numpy()
+        if np.any(t1_prep_np < 0.0):
+            t1_preprocessed = ants.from_numpy_like(
+                np.maximum(t1_prep_np, 0.0).astype(np.float32, copy=False),
+                t1_preprocessed,
+            )
         t1_preprocessed = reshape_image(t1_preprocessed, crop_size=cropped_template_size)
 
     hoa_lateral_labels = (0, 3, 4, 5, 6, 15, 24)
