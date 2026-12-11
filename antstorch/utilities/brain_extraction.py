@@ -109,6 +109,10 @@ def brain_extraction(image,
     if channel_size == 1:
         if modality in ("t1hemi", "t1lobes"):
             if brain_mask is not None:
+                if brain_mask.shape != image.shape or not ants.image_physical_space_consistency(image, brain_mask):
+                    raise ValueError(
+                        "brain_mask physical space (origin/spacing/direction) and shape must match image."
+                    )
                 mask = ants.threshold_image(brain_mask, 0.5, 1e9, 1, 0)
             else:
                 bext = brain_extraction(image, modality="t1threetissue", device=device, verbose=verbose)

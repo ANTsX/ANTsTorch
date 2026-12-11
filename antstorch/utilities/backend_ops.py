@@ -166,9 +166,6 @@ def _syntx_greedy_to_in_memory_layout(res: dict, fixed: ants.ANTsImage) -> dict:
     if aff_el is not None:
         m_phys = np.asarray(aff_el.matrix, dtype=np.float64)
         t_phys = np.asarray(aff_el.offset, dtype=np.float64)
-        if aff_el.center is not None:
-            c_phys = np.asarray(aff_el.center, dtype=np.float64)
-            t_phys = t_phys + c_phys - m_phys @ c_phys
         aff_file = tempfile.NamedTemporaryFile(suffix=".mat", delete=False).name
         export_ants_affine_transform(m_phys, t_phys, dim=int(fixed.dimension), filename=aff_file)
 

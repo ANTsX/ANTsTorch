@@ -342,3 +342,46 @@ def test_registration_pins_seed42_and_apply_transforms_prefer_torch(monkeypatch,
     monkeypatch.setattr(ants, "apply_transforms", lambda **_kw: fix)
     r_mock = _resample_ops.apply_transforms_prefer_torch(fix, mov, [aff_path], interpolator="linear", device="cpu")
     assert r_mock is fix
+
+
+def test_pass1_singleton_axis_large_labels_and_weingarten_sdf_mask(tmp_path):
+    from antstorch.utilities import _resample_ops, brain_extraction, weingarten_image_curvature
+
+    # 1. Singleton-axis zero_padded_boundary=True must not smear single slice infinitely
+    mov_1 = ants.from_numpy(np.ones((6, 6, 1), dtype=np.float32), origin=(0.0, 0.0, 0.0), spacing=(1.0, 1.0, 1.0))
+    fix_5 = ants.from_numpy(np.zeros((6, 6, 5), dtype=np.float32), origin=(0.0, 0.0, -2.0), spacing=(1.0, 1.0, 1.0))
+    id_tx = ants.new_ants_transform(precision="float", dimension=3, transform_type="AffineTransform")
+    tx_path = str(tmp_path / "id.mat")
+    ants.write_transform(id_tx, tx_path)
+    warped_1 = _resample_ops.apply_transforms_single(
+        fix_5, mov_1, [tx_path], interpolator="linear", defaultvalue=0.0, device="cpu"
+    )
+    arr_w = warped_1.numpy()
+    assert float(arr_w[:, :, 0].sum()) == 0.0 and float(arr_w[:, :, 4].sum()) == 0.0
+    assert float(arr_w[:, :, 2].sum()) == 36.0
+
+    # 2. genericLabel preserves integer label IDs > 2^24 without float32 collision
+    big_ids = np.zeros((6, 6, 6), dtype=np.uint32)
+    big_ids[1:3, 1:3, 1:3] = 20_000_001
+    big_ids[3:5, 3:5, 3:5] = 20_000_002
+    mov_big = ants.from_numpy(big_ids, spacing=(1.0, 1.0, 1.0))
+    warped_big = _resample_ops.apply_transforms_single(
+        mov_big.clone(), mov_big, [tx_path], interpolator="genericLabel", defaultvalue=0, device="cpu"
+    )
+    assert set(np.unique(warped_big.numpy()).tolist()) == {0, 20_000_001, 20_000_002}
+
+    # 3. weingarten_image_curvature preserves phi <= 0 voxels when explicit mask is supplied and checks mask grid
+    gx, gy, gz = np.mgrid[:16, :16, :16]
+    phi = np.sqrt((gx - 8.0) ** 2 + (gy - 8.0) ** 2 + (gz - 8.0) ** 2) - 4.0
+    img_sdf = ants.from_numpy(phi.astype(np.float32), spacing=(1.0, 1.0, 1.0))
+    shell_mask = ants.from_numpy((np.abs(phi) <= 1.5).astype(np.float32), spacing=(1.0, 1.0, 1.0))
+    res_sdf = weingarten_image_curvature(img_sdf, sigma=1.0, mask=shell_mask, opt="mean", device="cpu")
+    res_np = res_sdf.numpy()
+    inside_neg = (phi <= 0.0) & (np.abs(phi) <= 1.5)
+    assert np.any(np.abs(res_np[inside_neg]) > 1e-4)
+
+    bad_mask = ants.from_numpy((np.abs(phi) <= 1.5).astype(np.float32), spacing=(2.0, 1.0, 1.0))
+    with pytest.raises(ValueError, match="physical space"):
+        weingarten_image_curvature(img_sdf, sigma=1.0, mask=bad_mask, opt="mean", device="cpu")
+    with pytest.raises(ValueError, match="physical space"):
+        brain_extraction(img_sdf, modality="t1hemi", brain_mask=bad_mask, device="cpu")

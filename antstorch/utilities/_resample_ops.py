@@ -561,7 +561,8 @@ def batch_apply_transforms_channels(
         cidx_m = torch.matmul(pts, m_lps_to_cidx_t) + m_offset_t
         del pts
 
-        if zero_padded_boundary and float(defaultvalue) == 0.0 and sample_mode == "bilinear":
+        has_singleton = bool((size_m_t <= 1.0).any().item())
+        if zero_padded_boundary and float(defaultvalue) == 0.0 and sample_mode == "bilinear" and not has_singleton:
             outside_m_cf = None
             grid_m = (2.0 * cidx_m / denom_m_t - 1.0).unsqueeze(0).contiguous()
             pad_mode = "zeros"
@@ -626,21 +627,28 @@ def apply_transforms_single(
     without writing displacement fields to disk, falling back to ``ants.apply_transforms``
     for exotic interpolators (e.g. ``'bSpline'``) or ``.h5`` transform containers.
     """
-    mov_arr = moving.numpy().astype(np.float32, copy=False)
+    mov_raw = moving.numpy()
+    mov_arr = mov_raw.astype(np.float32, copy=False)
     interp_lower = str(interpolator).lower()
 
     if interp_lower == "genericlabel":
-        uniq = np.unique(mov_arr)
+        uniq = np.unique(mov_raw)
+        needs_high_prec = bool(uniq.size > 0 and np.max(np.abs(uniq.astype(np.float64))) > float(1 << 24))
+        out_dtype = (
+            np.uint32
+            if (needs_high_prec and np.issubdtype(mov_raw.dtype, np.integer) and int(uniq.min()) >= 0 and int(uniq.max()) <= 0xFFFFFFFF)
+            else (np.float64 if needs_high_prec else np.float32)
+        )
         if uniq.size <= 1:
-            fill_val = float(uniq[0]) if uniq.size == 1 else float(defaultvalue)
-            if fill_val == float(defaultvalue):
+            fill_val = uniq[0] if uniq.size == 1 else defaultvalue
+            if float(fill_val) == float(defaultvalue):
                 return ants.from_numpy(
-                    np.full(fixed.shape, fill_val, dtype=np.float32),
+                    np.full(fixed.shape, fill_val, dtype=out_dtype),
                     origin=fixed.origin,
                     spacing=fixed.spacing,
                     direction=fixed.direction,
                 )
-        indicators = np.stack([(mov_arr == u).astype(np.float32) for u in uniq], axis=0)
+        indicators = np.stack([(mov_raw == u).astype(np.float32) for u in uniq], axis=0)
         warped_oh = batch_apply_transforms_channels(
             fixed=fixed,
             moving_ref=moving,
@@ -654,10 +662,10 @@ def apply_transforms_single(
         )
         outside = np.sum(warped_oh, axis=0) < 0.5
         best_idx = np.argmax(warped_oh, axis=0)
-        out_arr = relabel_segmentation_lut(best_idx, uniq, dtype=np.float32)
+        out_arr = relabel_segmentation_lut(best_idx, uniq, dtype=out_dtype)
         if np.any(outside):
             out_arr = out_arr.copy()
-            out_arr[outside] = float(defaultvalue)
+            out_arr[outside] = defaultvalue
         return ants.from_numpy(
             out_arr,
             origin=fixed.origin,
