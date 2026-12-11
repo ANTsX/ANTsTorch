@@ -157,6 +157,10 @@ def preprocess_brain_image(
     # Brain extraction
     mask = None
     if brain_mask is not None:
+        if brain_mask.shape != preprocessed_image.shape or not ants.image_physical_space_consistency(
+            preprocessed_image, brain_mask
+        ):
+            raise ValueError("brain_mask physical space (origin/spacing/direction) and shape must match image.")
         mask = ants.threshold_image(ants.image_clone(brain_mask, pixeltype='float'), 0.5, 1e9, 1, 0)
     elif brain_extraction_modality is not None:
         if verbose:

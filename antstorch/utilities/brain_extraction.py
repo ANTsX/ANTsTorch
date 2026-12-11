@@ -127,6 +127,11 @@ def brain_extraction(image,
         else:
             input_images.append(primary_img)
     else:
+        for idx_ch, ch_img in enumerate(image[1:], start=1):
+            if ch_img.shape != primary_img.shape or not ants.image_physical_space_consistency(primary_img, ch_img):
+                raise ValueError(
+                    f"image[{idx_ch}] physical space (origin/spacing/direction) and shape must match image[0]."
+                )
         input_images = list(image)
 
     if input_images[0].dimension != 3:

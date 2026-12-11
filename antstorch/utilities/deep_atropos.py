@@ -324,7 +324,7 @@ def deep_atropos(
                     fixed=input_images[0],
                     moving=recon_images[i],
                     transformlist=reg["invtransforms"],
-                    whichtoinvert=[True],
+                    whichtoinvert=[True] * len(reg["invtransforms"]),
                     interpolator="linear",
                     verbose=verbose,
                 )

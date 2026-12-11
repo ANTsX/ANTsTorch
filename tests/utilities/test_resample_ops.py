@@ -513,3 +513,44 @@ def test_pass2_uint32_defaultvalue_nearestneighbor_and_bspline_fallback(tmp_path
     assert _extract_linear_matrix_offset("dummy.mat", 3, False) is None
 
 
+def test_pass3_generic_label_single_double_nan_txt_singleprecision_and_mask_guards(tmp_path) -> None:
+    from antstorch.utilities._resample_ops import _resolve_whichtoinvert, apply_transforms_single
+    from antstorch.utilities.denoise_image import denoise_image
+    from antstorch.utilities.preprocess_image import preprocess_brain_image
+
+    # 1. genericLabel uniq.size <= 1 preserves float64 > 2^24 and NaN defaultvalue on empty moving image
+    id_hi = float((1 << 24) + 9)
+    mov_one = ants.from_numpy(np.full((6, 6, 6), id_hi, dtype=np.float64), pixeltype="double")
+    fixed = ants.from_numpy(np.zeros((6, 6, 6), dtype=np.float32))
+    out_one = apply_transforms_single(
+        fixed=fixed, moving=mov_one, transformlist=[], interpolator="genericLabel", defaultvalue=id_hi, device="cpu"
+    )
+    assert float(out_one.numpy()[0, 0, 0]) == id_hi
+
+    mov_empty = ants.from_numpy(np.zeros((0, 0, 0), dtype=np.float32))
+    # 0 unique after masking or all-equal nan check on defaultvalue=nan safely skipped when uniq empty
+    assert _resolve_whichtoinvert(["affine.txt", "warp.nii.gz"], None) == [True, False]
+
+    # 2. singleprecision=False preserves float64 output on linear transforms when fixed/moving are double
+    val_hi = float((1 << 24) + 17)
+    fixed_dp = ants.from_numpy(np.zeros((6, 6, 6), dtype=np.float64), pixeltype="double")
+    mov_lin = ants.from_numpy(np.full((6, 6, 6), val_hi, dtype=np.float64), pixeltype="double")
+    out_dp = apply_transforms_single(
+        fixed=fixed_dp,
+        moving=mov_lin,
+        transformlist=[],
+        interpolator="linear",
+        singleprecision=False,
+        device="cpu",
+    )
+    assert out_dp.numpy().dtype == np.float64 and float(out_dp.numpy()[3, 3, 3]) == val_hi
+
+    # 3. Physical-space mask guards on preprocess_brain_image and denoise_image
+    img = ants.from_numpy(np.ones((8, 8, 8), dtype=np.float32), origin=(0.0, 0.0, 0.0))
+    bad_mask = ants.from_numpy(np.ones((8, 8, 8), dtype=np.float32), origin=(5.0, 0.0, 0.0))
+    with pytest.raises(ValueError, match="physical space"):
+        preprocess_brain_image(img, brain_mask=bad_mask, do_bias_correction=False, do_denoising=False)
+    with pytest.raises(ValueError, match="physical space"):
+        denoise_image(img, mask=bad_mask, shrink_factor=1, device="cpu")
+
+

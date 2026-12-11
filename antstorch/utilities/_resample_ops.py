@@ -116,8 +116,8 @@ def _resolve_whichtoinvert(
         isinstance(whichtoinvert, (tuple, list))
         and sum(w is not None for w in whichtoinvert) == 0
     ):
-        first_is_mat = isinstance(tx_list[0], str) and (".mat" in tx_list[0])
-        second_is_mat = len(tx_list) > 1 and isinstance(tx_list[1], str) and (".mat" in tx_list[1])
+        first_is_mat = isinstance(tx_list[0], str) and (".mat" in tx_list[0] or ".txt" in tx_list[0])
+        second_is_mat = len(tx_list) > 1 and isinstance(tx_list[1], str) and (".mat" in tx_list[1] or ".txt" in tx_list[1])
         if len(tx_list) == 2 and first_is_mat and not second_is_mat:
             return [True, False]
         return [False] * len(tx_list)
@@ -368,19 +368,23 @@ def _fallback_ants_apply_transforms(
     defaultvalue: float,
     return_ants_images: bool,
     interpolator: str = "linear",
+    singleprecision: bool = True,
 ) -> Union[np.ndarray, List["ants.ANTsImage"]]:
     """Fallback to ``ants.apply_transforms`` for transform formats not parsed in memory (e.g. ``.h5``)."""
     num_channels = channels_np.shape[0]
     tx_paths, temp_files = _materialize_temp_paths(tx_list)
+    arr_dtype = np.float32 if singleprecision else np.float64
+    px_type = None if singleprecision else "double"
     try:
         if return_ants_images:
             out_imgs: List["ants.ANTsImage"] = []
             for c in range(num_channels):
                 mov_c = ants.from_numpy(
-                    np.ascontiguousarray(channels_np[c], dtype=np.float32),
+                    np.ascontiguousarray(channels_np[c], dtype=arr_dtype),
                     origin=moving_ref.origin,
                     spacing=moving_ref.spacing,
                     direction=moving_ref.direction,
+                    pixeltype=px_type,
                 )
                 warped_c = ants.apply_transforms(
                     fixed=fixed,
@@ -389,18 +393,19 @@ def _fallback_ants_apply_transforms(
                     whichtoinvert=inv_list,
                     interpolator=interpolator,
                     defaultvalue=defaultvalue,
-                    singleprecision=True,
+                    singleprecision=singleprecision,
                 )
                 out_imgs.append(warped_c)
             return out_imgs
 
-        out_arr = np.empty((num_channels, *fixed.shape), dtype=np.float32)
+        out_arr = np.empty((num_channels, *fixed.shape), dtype=arr_dtype)
         for c in range(num_channels):
             mov_c = ants.from_numpy(
-                np.ascontiguousarray(channels_np[c], dtype=np.float32),
+                np.ascontiguousarray(channels_np[c], dtype=arr_dtype),
                 origin=moving_ref.origin,
                 spacing=moving_ref.spacing,
                 direction=moving_ref.direction,
+                pixeltype=px_type,
             )
             warped_c = ants.apply_transforms(
                 fixed=fixed,
@@ -409,7 +414,7 @@ def _fallback_ants_apply_transforms(
                 whichtoinvert=inv_list,
                 interpolator=interpolator,
                 defaultvalue=defaultvalue,
-                singleprecision=True,
+                singleprecision=singleprecision,
             )
             out_arr[c] = warped_c.numpy()
         return out_arr
@@ -676,15 +681,15 @@ def apply_transforms_single(
             )
             else (np.float64 if needs_high_prec else np.float32)
         )
-        if uniq.size <= 1:
+        if uniq.size == 0 or (uniq.size == 1 and float(uniq[0]) == float(defaultvalue)):
             fill_val = uniq[0] if uniq.size == 1 else defaultvalue
-            if float(fill_val) == float(defaultvalue):
-                return ants.from_numpy(
-                    np.full(fixed.shape, fill_val, dtype=out_dtype),
-                    origin=fixed.origin,
-                    spacing=fixed.spacing,
-                    direction=fixed.direction,
-                )
+            return ants.from_numpy(
+                np.full(fixed.shape, fill_val, dtype=out_dtype),
+                origin=fixed.origin,
+                spacing=fixed.spacing,
+                direction=fixed.direction,
+                pixeltype="double" if out_dtype == np.float64 else None,
+            )
         indicators = np.stack([(mov_raw == u).astype(np.float32) for u in uniq], axis=0)
         warped_oh = batch_apply_transforms_channels(
             fixed=fixed,
@@ -767,6 +772,22 @@ def apply_transforms_single(
             direction=fixed.direction,
             pixeltype="double" if nn_dtype == np.float64 else None,
         )
+
+    if not singleprecision:
+        tx_list_norm = _normalize_transform_list(transformlist)
+        inv_list = _resolve_whichtoinvert(tx_list_norm, whichtoinvert)
+        res = _fallback_ants_apply_transforms(
+            fixed=fixed,
+            moving_ref=moving,
+            channels_np=mov_raw.astype(np.float64, copy=False)[None, ...],
+            tx_list=tx_list_norm,
+            inv_list=inv_list,
+            defaultvalue=defaultvalue,
+            return_ants_images=True,
+            interpolator=interpolator,
+            singleprecision=False,
+        )
+        return res[0]
 
     res = batch_apply_transforms_channels(
         fixed=fixed,

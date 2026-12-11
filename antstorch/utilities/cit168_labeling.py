@@ -164,7 +164,7 @@ def cit168_labeling(t1,
             verbose=verbose,
             in_memory_transforms=not bool(return_transforms),
         )
-    fwd_aff = reg["fwdtransforms"][1]
+    fwd_aff = reg["fwdtransforms"][1] if len(reg["fwdtransforms"]) > 1 else reg["fwdtransforms"][0]
     t1_preprocessed = apply_transforms_prefer_torch(
         fixed=template_large,
         moving=t1_preprocessed,
@@ -175,7 +175,7 @@ def cit168_labeling(t1,
         verbose=verbose,
     )
 
-    inv_warp_1 = reg["invtransforms"][1]
+    inv_warp_1 = reg["invtransforms"][1] if len(reg["invtransforms"]) > 1 else reg["invtransforms"][0]
     template_priors = apply_transforms_prefer_torch(
         fixed=t1_preprocessed,
         moving=template_seg,
@@ -355,7 +355,7 @@ def cit168_labeling(t1,
         )
         inv_txs = reg["invtransforms"]
         inv_flags = [
-            not isinstance(tx, ants.ANTsImage) and str(tx).endswith(".mat")
+            not isinstance(tx, ants.ANTsImage) and str(tx).endswith((".mat", ".txt"))
             for tx in inv_txs
         ]
         warped_template_seg = apply_transforms_prefer_torch(
