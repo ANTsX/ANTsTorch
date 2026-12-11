@@ -452,3 +452,64 @@ def test_dkt_and_hoa_batched_resampling_and_lut_parity(tmp_path):
         _cache.clear_utility_caches()
 
 
+def test_pass2_uint32_defaultvalue_nearestneighbor_and_bspline_fallback(tmp_path, monkeypatch):
+    from antstorch.utilities._resample_ops import apply_transforms_prefer_torch, apply_transforms_single
+
+    # 1. genericLabel uint32 labels > 2^24 with defaultvalue=-1.0 falls back to float64 cleanly
+    id_a, id_b = (1 << 24) + 3, (1 << 24) + 5
+    arr_u32 = np.zeros((10, 10, 10), dtype=np.uint32)
+    arr_u32[2:8, 2:8, 2:8] = id_a
+    arr_u32[4:6, 4:6, 4:6] = id_b
+    mov_u32 = ants.from_numpy(arr_u32, spacing=(1.0, 1.0, 1.0))
+    fixed_shift = ants.from_numpy(
+        np.zeros((10, 10, 10), dtype=np.float32),
+        origin=(1.0, 0.0, 0.0),
+        spacing=(1.0, 1.0, 1.0),
+    )
+    tx = ants.new_ants_transform(precision="float", dimension=3, transform_type="AffineTransform")
+    tx.set_parameters(np.concatenate([np.eye(3).ravel(), np.array([0.0, 0.0, 0.0])]))
+    aff_p = str(tmp_path / "id.mat")
+    ants.write_transform(tx, aff_p)
+
+    gl_neg = apply_transforms_single(
+        fixed=fixed_shift,
+        moving=mov_u32,
+        transformlist=[aff_p],
+        interpolator="genericLabel",
+        defaultvalue=-1.0,
+        device="cpu",
+    )
+    gl_arr = gl_neg.numpy()
+    assert gl_arr.dtype == np.float64
+    assert float(id_a) in np.unique(gl_arr) and float(id_b) in np.unique(gl_arr)
+    assert -1.0 in np.unique(gl_arr)
+
+    # 2. nearestNeighbor on uint32 labels > 2^24 and singleprecision=False preserves exact IDs
+    nn_u32 = apply_transforms_prefer_torch(
+        fixed=fixed_shift,
+        moving=mov_u32,
+        transformlist=[aff_p],
+        interpolator="nearestNeighbor",
+        defaultvalue=0.0,
+        singleprecision=False,
+        device="cpu",
+    )
+    nn_vals = set(int(v) for v in np.unique(nn_u32.numpy()))
+    assert id_a in nn_vals and id_b in nn_vals
+
+    # 3. BSpline/non-linear mock outside [-3, 19] must not be misclassified as identity linear matrix
+    from antstorch.utilities._resample_ops import _extract_linear_matrix_offset
+
+    class _FakeBSplineTx:
+        transform_type = "BSplineTransform"
+        dimension = 3
+
+        @staticmethod
+        def apply_to_point(pt):
+            return pt
+
+    assert _extract_linear_matrix_offset is not None
+    monkeypatch.setattr(ants, "read_transform", lambda _path: _FakeBSplineTx())
+    assert _extract_linear_matrix_offset("dummy.mat", 3, False) is None
+
+

@@ -132,6 +132,29 @@ def _resolve_whichtoinvert(
     return inv_list
 
 
+_LINEAR_ITK_TRANSFORM_TYPES = frozenset(
+    {
+        "AffineTransform",
+        "CenteredAffineTransform",
+        "CenteredEuler3DTransform",
+        "CenteredRigid2DTransform",
+        "CenteredSimilarity2DTransform",
+        "Euler2DTransform",
+        "Euler3DTransform",
+        "MatrixOffsetTransformBase",
+        "QuaternionRigidTransform",
+        "Rigid2DTransform",
+        "Rigid3DTransform",
+        "ScaleTransform",
+        "Similarity2DTransform",
+        "Similarity3DTransform",
+        "TranslationTransform",
+        "VersorRigid3DTransform",
+        "VersorTransform",
+    }
+)
+
+
 def _extract_linear_matrix_offset(
     tx_path: str,
     dim: int,
@@ -160,6 +183,8 @@ def _extract_linear_matrix_offset(
         else:
             t_eff = translation
     else:
+        if getattr(tx_obj, "transform_type", None) not in _LINEAR_ITK_TRANSFORM_TYPES:
+            return None
         origin_pt = [0.0] * dim
         t_eff = np.asarray(tx_obj.apply_to_point(origin_pt), dtype=np.float64)
         cols = []
@@ -619,6 +644,7 @@ def apply_transforms_single(
     whichtoinvert=None,
     interpolator: str = "linear",
     defaultvalue: float = 0.0,
+    singleprecision: bool = True,
     device=None,
 ) -> "ants.ANTsImage":
     """Single-image counterpart to ``batch_apply_transforms_channels`` supporting in-memory warps.
@@ -634,9 +660,20 @@ def apply_transforms_single(
     if interp_lower == "genericlabel":
         uniq = np.unique(mov_raw)
         needs_high_prec = bool(uniq.size > 0 and np.max(np.abs(uniq.astype(np.float64))) > float(1 << 24))
+        default_is_u32 = (
+            np.isfinite(defaultvalue)
+            and float(defaultvalue).is_integer()
+            and 0 <= int(defaultvalue) <= 0xFFFFFFFF
+        )
         out_dtype = (
             np.uint32
-            if (needs_high_prec and np.issubdtype(mov_raw.dtype, np.integer) and int(uniq.min()) >= 0 and int(uniq.max()) <= 0xFFFFFFFF)
+            if (
+                needs_high_prec
+                and default_is_u32
+                and np.issubdtype(mov_raw.dtype, np.integer)
+                and int(uniq.min()) >= 0
+                and int(uniq.max()) <= 0xFFFFFFFF
+            )
             else (np.float64 if needs_high_prec else np.float32)
         )
         if uniq.size <= 1:
@@ -671,6 +708,64 @@ def apply_transforms_single(
             origin=fixed.origin,
             spacing=fixed.spacing,
             direction=fixed.direction,
+            pixeltype="double" if out_dtype == np.float64 else None,
+        )
+
+    needs_exact_nn = (
+        interp_lower == "nearestneighbor"
+        and (
+            (not singleprecision)
+            or (
+                np.issubdtype(mov_raw.dtype, np.number)
+                and mov_raw.size > 0
+                and float(np.max(np.abs(mov_raw.astype(np.float64)))) > float(1 << 24)
+            )
+        )
+    )
+    if needs_exact_nn:
+        dim_m = moving.dimension
+        axes_idx = [np.broadcast_to(np.arange(s, dtype=np.float32).reshape((1,) * ax + (s,) + (1,) * (dim_m - 1 - ax)), moving.shape) for ax, s in enumerate(moving.shape)]
+        coord_channels = np.stack([*axes_idx, np.ones(moving.shape, dtype=np.float32)], axis=0)
+        warped_coords = batch_apply_transforms_channels(
+            fixed=fixed,
+            moving_ref=moving,
+            channels_xyz=coord_channels,
+            transformlist=transformlist,
+            whichtoinvert=whichtoinvert,
+            device=device,
+            interpolator="nearestNeighbor",
+            defaultvalue=0.0,
+            return_ants_images=False,
+        )
+        outside_nn = warped_coords[-1] < 0.5
+        idx_tuple = tuple(
+            np.clip(np.rint(warped_coords[ax]).astype(np.int64), 0, moving.shape[ax] - 1)
+            for ax in range(dim_m)
+        )
+        sampled = mov_raw[idx_tuple]
+        default_is_u32 = (
+            np.isfinite(defaultvalue)
+            and float(defaultvalue).is_integer()
+            and 0 <= int(defaultvalue) <= 0xFFFFFFFF
+        )
+        nn_dtype = (
+            np.uint32
+            if (
+                np.issubdtype(mov_raw.dtype, np.unsignedinteger)
+                and np.iinfo(mov_raw.dtype).bits <= 32
+                and default_is_u32
+            )
+            else np.float64
+        )
+        out_nn = sampled.astype(nn_dtype, copy=True)
+        if np.any(outside_nn):
+            out_nn[outside_nn] = defaultvalue
+        return ants.from_numpy(
+            out_nn,
+            origin=fixed.origin,
+            spacing=fixed.spacing,
+            direction=fixed.direction,
+            pixeltype="double" if nn_dtype == np.float64 else None,
         )
 
     res = batch_apply_transforms_channels(
@@ -708,6 +803,7 @@ def apply_transforms_prefer_torch(
             whichtoinvert=whichtoinvert,
             interpolator=interpolator,
             defaultvalue=defaultvalue,
+            singleprecision=singleprecision,
             device=device,
         )
     kw = dict(

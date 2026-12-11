@@ -267,10 +267,14 @@ def weingarten_image_curvature(
     # Process mask and 3-voxel border exclusion on full grid
     margin = 3
     if mask is not None:
-        if hasattr(mask, "numpy"):
+        if isinstance(mask, ants.ANTsImage):
             if mask.shape != image.shape or not ants.image_physical_space_consistency(image, mask):
                 raise ValueError("mask physical space (origin/spacing/direction) and shape must match image.")
             mask_arr = mask.numpy() > 0
+        elif isinstance(mask, torch.Tensor):
+            mask_arr = mask.detach().cpu().numpy() > 0
+            if mask_arr.shape != image.shape:
+                raise ValueError(f"mask shape {mask_arr.shape} must match image shape {image.shape}.")
         else:
             mask_arr = np.asarray(mask) > 0
             if mask_arr.shape != image.shape:

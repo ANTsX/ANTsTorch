@@ -385,3 +385,14 @@ def test_pass1_singleton_axis_large_labels_and_weingarten_sdf_mask(tmp_path):
         weingarten_image_curvature(img_sdf, sigma=1.0, mask=bad_mask, opt="mean", device="cpu")
     with pytest.raises(ValueError, match="physical space"):
         brain_extraction(img_sdf, modality="t1hemi", brain_mask=bad_mask, device="cpu")
+
+    # 4. brain_extraction accepts 1-element list [img] without nesting error
+    arr_3d = np.ones((16, 16, 16), dtype=np.float32) * 50.0
+    img_1 = ants.from_numpy(arr_3d, spacing=(1.5, 1.5, 1.5))
+    try:
+        out_single = brain_extraction(img_1, modality="t1", device="cpu")
+        out_list = brain_extraction([img_1], modality="t1", device="cpu")
+        np.testing.assert_allclose(out_single.numpy(), out_list.numpy(), atol=1e-6)
+    except (FileNotFoundError, OSError):
+        # Offline weight check only if weights not cached locally; shape/dimension must pass first
+        pass

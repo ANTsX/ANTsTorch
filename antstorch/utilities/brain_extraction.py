@@ -102,26 +102,32 @@ def brain_extraction(image,
     # Channel handling
     # ---------------------
     channel_size = 1
-    if isinstance(image, list):
+    primary_img = image
+    if isinstance(image, (list, tuple)):
         channel_size = len(image)
+        if channel_size == 0:
+            raise ValueError("image sequence must not be empty.")
+        primary_img = image[0]
 
     input_images = []
     if channel_size == 1:
         if modality in ("t1hemi", "t1lobes"):
             if brain_mask is not None:
-                if brain_mask.shape != image.shape or not ants.image_physical_space_consistency(image, brain_mask):
+                if brain_mask.shape != primary_img.shape or not ants.image_physical_space_consistency(
+                    primary_img, brain_mask
+                ):
                     raise ValueError(
                         "brain_mask physical space (origin/spacing/direction) and shape must match image."
                     )
                 mask = ants.threshold_image(brain_mask, 0.5, 1e9, 1, 0)
             else:
-                bext = brain_extraction(image, modality="t1threetissue", device=device, verbose=verbose)
+                bext = brain_extraction(primary_img, modality="t1threetissue", device=device, verbose=verbose)
                 mask = ants.threshold_image(bext['segmentation_image'], 1, 1, 1, 0)
-            input_images.append(image * mask)
+            input_images.append(primary_img * mask)
         else:
-            input_images.append(image)
+            input_images.append(primary_img)
     else:
-        input_images = image
+        input_images = list(image)
 
     if input_images[0].dimension != 3:
         raise ValueError("Image dimension must be 3.")

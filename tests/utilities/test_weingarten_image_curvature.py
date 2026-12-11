@@ -392,3 +392,14 @@ def test_weingarten_torch_symmetric_shape_operator_and_cropped_mask_parity():
     assert np.allclose(h_c[m], h_full.numpy()[m], atol=5e-5)
     assert np.allclose(k_c[m], k_full.numpy()[m], atol=5e-5)
     assert np.all(h_c[~m] == 0.0) and np.all(k_c[~m] == 0.0)
+
+
+def test_weingarten_torch_tensor_mask_support(test_sphere_image):
+    import torch
+
+    mask_t = torch.from_numpy((test_sphere_image.numpy() > 0.1))
+    curv_t = weingarten_image_curvature(test_sphere_image, sigma=1.5, opt="mean", mask=mask_t, device="cpu")
+    curv_np = weingarten_image_curvature(
+        test_sphere_image, sigma=1.5, opt="mean", mask=(test_sphere_image.numpy() > 0.1), device="cpu"
+    )
+    np.testing.assert_allclose(curv_t.numpy(), curv_np.numpy(), atol=1e-6)
