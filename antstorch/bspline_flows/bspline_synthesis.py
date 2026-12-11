@@ -194,6 +194,8 @@ def _bspline_fit_geometry(
     dtype: torch.dtype,
     device: torch.device,
     eps: float,
+    *,
+    separable_only: bool = False,
 ):
     """Support-point indices/weights for one B-spline scattered-data update.
 
@@ -209,23 +211,24 @@ def _bspline_fit_geometry(
             "a fitting dimension has fewer than 2 samples "
             f"{tuple(sample_shape)}; scattered-data fitting needs at least 2."
         )
-    torch_coordinates = torch.meshgrid(
-        *[torch.arange(n, device=device) for n in sample_shape], indexing="ij"
-    )
-    itk_coordinates = tuple(reversed(torch_coordinates))
+    if not separable_only:
+        torch_coordinates = torch.meshgrid(
+            *[torch.arange(n, device=device) for n in sample_shape], indexing="ij"
+        )
+        itk_coordinates = tuple(reversed(torch_coordinates))
 
-    neighbors, basis = [], []
-    for coordinate, dense_size, lattice_size in zip(
-        itk_coordinates, tuple(reversed(sample_shape)), lattice_itk
-    ):
-        spans = lattice_size - 3
-        u = coordinate.to(dtype) * (float(spans) / float(dense_size - 1))
-        u = u.clamp_max(torch.nextafter(u.new_tensor(float(spans)), u.new_tensor(float("-inf"))))
-        base = torch.floor(u).to(torch.long)
-        local = torch.arange(4, device=device)
-        index = base[..., None] + local
-        neighbors.append(index)
-        basis.append(cubic_bspline_basis(u[..., None] - index.to(u.dtype) + 1.0))
+        neighbors, basis = [], []
+        for coordinate, dense_size, lattice_size in zip(
+            itk_coordinates, tuple(reversed(sample_shape)), lattice_itk
+        ):
+            spans = lattice_size - 3
+            u = coordinate.to(dtype) * (float(spans) / float(dense_size - 1))
+            u = u.clamp_max(torch.nextafter(u.new_tensor(float(spans)), u.new_tensor(float("-inf"))))
+            base = torch.floor(u).to(torch.long)
+            local = torch.arange(4, device=device)
+            index = base[..., None] + local
+            neighbors.append(index)
+            basis.append(cubic_bspline_basis(u[..., None] - index.to(u.dtype) + 1.0))
 
     # Build 1-D Kronecker basis matrices in PyTorch axis order (reversed(lattice_itk))
     # so regular-grid omega and delta updates can contract along each axis via
@@ -252,11 +255,17 @@ def _bspline_fit_geometry(
         s_grid = s_grid * b2.sum(dim=1).reshape(shape_1d)
     s_grid = s_grid.clamp_min(eps)
 
-    support_indices, support_basis = [], []
     strides, stride = [], 1
     for size in lattice_itk:
         strides.append(stride)
         stride *= size
+    coefficient_count = stride
+    if separable_only:
+        geom = _SeparableGridGeometry((None, None, None, coefficient_count))
+        geom.separable = (tuple(int(n) for n in sample_shape), tuple(b2_list), tuple(b3_list), s_grid)
+        return geom
+
+    support_indices, support_basis = [], []
     for support in product(range(4), repeat=dimension):
         index = sum(neighbors[d][..., support[d]] * strides[d] for d in range(dimension))
         value = torch.ones(sample_shape, dtype=dtype, device=device)
@@ -268,7 +277,6 @@ def _bspline_fit_geometry(
     indices = torch.stack(support_indices)
     basis_values = torch.stack(support_basis)
     squared_sum = basis_values.square().sum(dim=0).clamp_min(eps)
-    coefficient_count = stride
     geom = _SeparableGridGeometry((indices, basis_values, squared_sum, coefficient_count))
     geom.separable = (tuple(int(n) for n in sample_shape), tuple(b2_list), tuple(b3_list), s_grid)
     return geom

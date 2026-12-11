@@ -319,37 +319,37 @@ def deep_flash(t1,
 
     number_of_classification_labels = 1 + len(labels_left)
 
-    # 2) Create base u-net
-    base_unet_model = create_unet_model_3d(
-        input_channel_size=channel_size,
-        number_of_outputs=number_of_classification_labels,
-        number_of_filters=(32, 64, 96, 128, 256),
-        convolution_kernel_size=(3, 3, 3),
-        deconvolution_kernel_size=(2, 2, 2),
-        pool_size=(2, 2, 2),
-        strides=(2, 2, 2),
-        dropout_rate=0.0,
-        mode="classification",
-        pad_crop="keras",
-    )
+    def _load_deepflash_model(net_name: str):
+        base = create_unet_model_3d(
+            input_channel_size=channel_size,
+            number_of_outputs=number_of_classification_labels,
+            number_of_filters=(32, 64, 96, 128, 256),
+            convolution_kernel_size=(3, 3, 3),
+            deconvolution_kernel_size=(2, 2, 2),
+            pool_size=(2, 2, 2),
+            strides=(2, 2, 2),
+            dropout_rate=0.0,
+            mode="classification",
+            pad_crop="keras",
+        )
+        m = create_multihead_unet_model_3d(
+            base_unet=base,
+            n_aux_heads=n_aux_heads,
+            use_sigmoid=True,
+            n_main_outputs=number_of_classification_labels,
+        ).to(device)
+        with torch.no_grad():
+            dummy = torch.zeros(1, channel_size, *image_size, device=device)
+            _ = m(dummy)
+        weights_file = get_pretrained_network(net_name + "_pytorch")
+        state = torch.load(weights_file, map_location=device)
+        missing, unexpected = m.load_state_dict(state, strict=False)
+        if verbose:
+            print(f"[antstorch] load_state_dict: missing={len(missing)} unexpected={len(unexpected)}")
+        m.eval()
+        return m
 
-    # 2) wrap for aux heads (penultimate features -> N times 1x1x1 conv)
     n_aux_heads = 3 if use_hierarchical_parcellation else 1
-
-    unet_model = create_multihead_unet_model_3d(
-        base_unet=base_unet_model,
-        n_aux_heads=n_aux_heads,
-        use_sigmoid=True,
-        n_main_outputs=number_of_classification_labels,
-    )
-
-    # 3) warmup once so the wrapper materializes the heads
-    with torch.no_grad():
-        dummy = torch.zeros(1, channel_size, *image_size)
-        _ = unet_model(dummy)
-
-    # ---> CORRECTION: Allocation explicite du modèle sur le matériel cible <---
-    unet_model = unet_model.to(device)
 
     ################################
     #
@@ -370,16 +370,10 @@ def deep_flash(t1,
 
     if verbose:
         print("DeepFlash: retrieving model weights (left).")
-    weights_file_name = get_pretrained_network(network_name + "_pytorch")
-    
-    # ---> CORRECTION: Chargement direct dans la mémoire du matériel cible <---
-    state = torch.load(weights_file_name, map_location=device)
-    
-    missing, unexpected = unet_model.load_state_dict(state, strict=False)
-    if verbose:
-        print(f"[antstorch] load_state_dict: missing={len(missing)} unexpected={len(unexpected)}")
-
-    unet_model.eval()
+    unet_model = get_cached_model(
+        ("deep_flash", network_name, channel_size, number_of_classification_labels, n_aux_heads, str(device)),
+        lambda: _load_deepflash_model(network_name),
+    )
 
     if verbose:
         print("Prediction (left).")
@@ -436,16 +430,10 @@ def deep_flash(t1,
 
     if verbose:
         print("DeepFlash: retrieving model weights (right).")
-    weights_file_name = get_pretrained_network(network_name + "_pytorch")
-    
-    # ---> CORRECTION: Chargement direct dans la mémoire du matériel cible <---
-    state = torch.load(weights_file_name, map_location=device)
-    
-    missing, unexpected = unet_model.load_state_dict(state, strict=False)
-    if verbose:
-        print(f"[antstorch] load_state_dict: missing={len(missing)} unexpected={len(unexpected)}")
-
-    unet_model.eval()
+    unet_model = get_cached_model(
+        ("deep_flash", network_name, channel_size, number_of_classification_labels, n_aux_heads, str(device)),
+        lambda: _load_deepflash_model(network_name),
+    )
 
     if verbose:
         print("Prediction (right).")

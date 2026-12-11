@@ -187,19 +187,20 @@ def sysu_media_wmh_segmentation(flair,
     if verbose:
         print("White matter hyperintensity:  retrieving model weights.")
 
+    from ._cache import get_cached_model
+
     models = list()
     for i in range(number_of_models):
-        if number_of_channels == 1:
-            weights_file_name = get_pretrained_network("sysuMediaWmhFlairOnlyModel" + str(i) + "_pytorch",
-                target_file_name="sysuMediaWmhFlairOnlyModel" + str(i) + "_pytorch.pt")
-        else:
-            weights_file_name = get_pretrained_network("sysuMediaWmhFlairT1Model" + str(i) + "_pytorch",
-                target_file_name="sysuMediaWmhFlairT1Model" + str(i) + "_pytorch.pt")
-        model = create_sysu_media_unet_model_2d(number_of_channels)
-        model.load_state_dict(_load_state_dict(weights_file_name), strict=True)
-        model.eval()
-        model = model.to(device)
-        models.append(model)
+        net_tag = ("sysuMediaWmhFlairOnlyModel" if number_of_channels == 1 else "sysuMediaWmhFlairT1Model") + str(i) + "_pytorch"
+
+        def _build_sysu(tag: str = net_tag, n_ch: int = number_of_channels):
+            wfile = get_pretrained_network(tag, target_file_name=tag + ".pt")
+            m = create_sysu_media_unet_model_2d(n_ch)
+            m.load_state_dict(_load_state_dict(wfile), strict=True)
+            m.eval()
+            return m.to(device)
+
+        models.append(get_cached_model(("sysu_wmh", net_tag, number_of_channels, str(device)), _build_sysu))
 
     ################################
     #

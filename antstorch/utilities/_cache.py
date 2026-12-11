@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Any, Callable
 
-_MAX_MODEL_CACHE = 12
-_MAX_DATA_CACHE = 16
+_MAX_MODEL_CACHE = 32
+_MAX_DATA_CACHE = 32
 
 _MODEL_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
 _DATA_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()

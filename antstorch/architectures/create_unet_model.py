@@ -331,13 +331,20 @@ class create_multihead_unet_model_3d(nn.Module):
         self._heads_built = True
     @torch.no_grad()
     def warmup(self, sample):
-        _ = self.base(sample)
-        self._maybe_build_heads()
+        try:
+            _ = self.base(sample)
+            self._maybe_build_heads()
+        finally:
+            self._feat = None
     def forward(self, x):
-        y_main = self.base(x)
-        if not self._heads_built: self._maybe_build_heads()
-        aux = [self.activ(h(self._feat)) for h in self.heads]
-        return (y_main, *aux)
+        try:
+            y_main = self.base(x)
+            if not self._heads_built:
+                self._maybe_build_heads()
+            aux = [self.activ(h(self._feat)) for h in self.heads]
+            return (y_main, *aux)
+        finally:
+            self._feat = None
 
 class create_unet_model_2d(nn.Module):
     def __init__(

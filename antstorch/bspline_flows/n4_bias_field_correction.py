@@ -383,7 +383,9 @@ def n4_bias_field_correction_tensor(
         # lattice resolution, so both are computed once per level and
         # reused for every convergence iteration at that level instead of
         # being rebuilt on every one of ``maximum_iterations`` iterations.
-        geometry = _bspline_fit_geometry(shrunk_domain.torch_size, lattice_itk, image.dtype, image.device, eps)
+        geometry = _bspline_fit_geometry(
+            shrunk_domain.torch_size, lattice_itk, image.dtype, image.device, eps, separable_only=True
+        )
         fit_context = _bspline_fit_context(weight_flat, geometry, stable_accumulation)
         if verbose:
             _synchronize_device(image.device)
@@ -432,6 +434,9 @@ def n4_bias_field_correction_tensor(
             # Tensor gating honors convergence independently for every batch
             # item/channel without a device-to-host synchronization.
             active = active * (convergence_measurement > tolerance).to(image.dtype)
+            if (iteration + 1) % 10 == 0 and (iteration + 1) < maximum_iterations:
+                if not bool((active > 0).any().item()):
+                    break
     full_log_bias = synthesize_bspline_velocity(accumulated_coefficients, domain)
     bias = torch.exp(full_log_bias)
     corrected = image / bias.clamp_min(eps)

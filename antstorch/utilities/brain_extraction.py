@@ -75,7 +75,8 @@ def _clear_cache():
 def brain_extraction(image, 
                      modality, 
                      device = None, 
-                     verbose: bool = False):
+                     verbose: bool = False,
+                     brain_mask = None):
     """
     Mirror antspynet brain_extraction() behavior with Torch backbone:
       Supports PET with modality="pet" (brainExtractionPet_pytorch weights).
@@ -105,8 +106,11 @@ def brain_extraction(image,
     input_images = []
     if channel_size == 1:
         if modality in ("t1hemi", "t1lobes"):
-            bext = brain_extraction(image, modality="t1threetissue", device=device, verbose=verbose)
-            mask = ants.threshold_image(bext['segmentation_image'], 1, 1, 1, 0)
+            if brain_mask is not None:
+                mask = ants.threshold_image(brain_mask, 0.5, 1e9, 1, 0)
+            else:
+                bext = brain_extraction(image, modality="t1threetissue", device=device, verbose=verbose)
+                mask = ants.threshold_image(bext['segmentation_image'], 1, 1, 1, 0)
             input_images.append(image * mask)
         else:
             input_images.append(image)
