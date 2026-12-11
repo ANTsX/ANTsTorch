@@ -121,7 +121,7 @@ def deep_flash(t1,
     from ..utilities import get_pretrained_network
     from ..architectures import create_unet_model_3d
     from ..architectures import create_multihead_unet_model_3d
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
     from ._resample_ops import batch_apply_transforms_channels, relabel_segmentation_lut
 
@@ -162,15 +162,15 @@ def deep_flash(t1,
 
     def _predict_torch(model, batchX: np.ndarray, device):
         # NHWDC -> NCDHW
-        with torch.no_grad():
+        with inference_context(device):
             x = torch.from_numpy(np.transpose(batchX, (0, 4, 1, 2, 3))).to(device)
             out = model(x)
             if isinstance(out, (list, tuple)):
-                main = out[0].detach().cpu().numpy()
-                auxs = [y.detach().cpu().numpy() for y in out[1:]]
+                main = out[0].float().detach().cpu().numpy()
+                auxs = [y.float().detach().cpu().numpy() for y in out[1:]]
                 return (main, *auxs)
             else:
-                return (out.detach().cpu().numpy(),)
+                return (out.float().detach().cpu().numpy(),)
 
     t1_template = get_cached_data(
         ("template_image", "deepFlashTemplateT1SkullStripped"),

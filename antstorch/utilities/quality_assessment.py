@@ -238,7 +238,7 @@ def tid_neural_image_assessment(image,
     """
 
     from ..utilities import get_pretrained_network
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -269,9 +269,9 @@ def tid_neural_image_assessment(image,
         tid_model.eval()
 
     def predict(batch_X):
-        with torch.no_grad():
+        with inference_context(device):
             x = torch.from_numpy(batch_X).float().to(device)
-            return tid_model(x).cpu().numpy()
+            return tid_model(x).float().cpu().numpy()
 
     is_koniq = "koniq" in which_model
 

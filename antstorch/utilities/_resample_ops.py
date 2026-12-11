@@ -10,6 +10,11 @@ import tempfile
 import uuid
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
+try:
+    from isal import igzip as _igzip
+except ImportError:
+    _igzip = None
+
 import ants
 import numpy as np
 import torch
@@ -39,7 +44,7 @@ def _is_linear_path(path: str) -> bool:
 
 
 def fast_write_nifti_gz(image: "ants.ANTsImage", filename: Union[str, os.PathLike]) -> str:
-    """Write ``image`` to ``filename``, using ``.nii`` + ``pigz -1`` (or ``zlib`` level-1) for ``.nii.gz``."""
+    """Write ``image`` to ``filename``, preferring ``isal.igzip`` level-1 for ``.nii.gz``, falling back to ``pigz -1`` or ``gzip``."""
     out_path = os.fspath(filename)
     if not out_path.lower().endswith(".nii.gz"):
         ants.image_write(image, out_path)
@@ -53,21 +58,26 @@ def fast_write_nifti_gz(image: "ants.ANTsImage", filename: Union[str, os.PathLik
     tmp_gz = f"{tmp_nii}.gz"
     try:
         ants.image_write(image, tmp_nii)
-        pigz_bin = shutil.which("pigz")
         compressed_ok = False
-        if pigz_bin is not None:
-            res = subprocess.run(
-                [pigz_bin, "-1", "-f", tmp_nii],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            compressed_ok = res.returncode == 0 and os.path.exists(tmp_gz)
+        if _igzip is not None:
+            with open(tmp_nii, "rb") as f_in, _igzip.open(tmp_gz, "wb", compresslevel=1) as f_out:
+                shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)
+            compressed_ok = os.path.exists(tmp_gz)
+        if not compressed_ok:
+            pigz_bin = shutil.which("pigz")
+            if pigz_bin is not None:
+                res = subprocess.run(
+                    [pigz_bin, "-1", "-f", tmp_nii],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                compressed_ok = res.returncode == 0 and os.path.exists(tmp_gz)
         if not compressed_ok:
             with open(tmp_nii, "rb") as f_in, gzip.open(tmp_gz, "wb", compresslevel=1) as f_out:
                 shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)
-            if os.path.exists(tmp_nii):
-                os.unlink(tmp_nii)
+        if os.path.exists(tmp_nii):
+            os.unlink(tmp_nii)
         os.replace(tmp_gz, out_path)
     finally:
         for p in (tmp_nii, tmp_gz):

@@ -76,7 +76,7 @@ def nbm_labeling(t1,
     from ..utilities import preprocess_brain_image
     from ..utilities import get_antstorch_data
     from ..architectures import create_unet_model_3d
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
 
     if device is None:
@@ -200,15 +200,15 @@ def nbm_labeling(t1,
     t1_arr = np.asarray(t1_cropped.numpy(), dtype=np.float32)
     t1_arr_flipped = np.ascontiguousarray(np.flip(t1_arr, axis=0), dtype=np.float32)
 
-    with torch.no_grad():
+    with inference_context(device):
         x1 = torch.from_numpy(np.ascontiguousarray(t1_arr[None, None, ...])).to(device=device, dtype=torch.float32)
         out1_1, _ = unet_model(x1)
-        p1 = out1_1.cpu().numpy()
+        p1 = out1_1.float().cpu().numpy()
         del x1, out1_1
 
         x2 = torch.from_numpy(t1_arr_flipped[None, None, ...]).to(device=device, dtype=torch.float32)
         out1_2, _ = unet_model(x2)
-        p2 = out1_2.cpu().numpy()
+        p2 = out1_2.float().cpu().numpy()
         del x2, out1_2
 
         pred1 = np.concatenate([p1, p2], axis=0)

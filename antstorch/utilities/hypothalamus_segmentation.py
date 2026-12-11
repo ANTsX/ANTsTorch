@@ -65,7 +65,7 @@ def hypothalamus_segmentation(t1,
 
     from ..architectures import create_hypothalamus_unet_model_3d
     from ..utilities import get_pretrained_network
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -146,9 +146,9 @@ def hypothalamus_segmentation(t1,
         print("Prediction.")
 
     batch_X = np.expand_dims(t1_warped.numpy(), axis=(0, 1)).astype(np.float32)
-    with torch.no_grad():
+    with inference_context(device):
         x = torch.from_numpy(batch_X).float().to(device)
-        predicted_data = model(x).cpu().numpy()
+        predicted_data = model(x).float().cpu().numpy()
 
     probability_images = list()
     for i in range(len(classes)):

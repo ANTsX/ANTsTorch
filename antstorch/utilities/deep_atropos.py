@@ -72,7 +72,7 @@ def deep_atropos(
     from ..utilities import get_antstorch_data as _get_antstorch_data
     from ..utilities import get_pretrained_network as _get_pretrained_network
     from ..utilities import brain_extraction as _brain_extraction
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
     from .backend_ops import run_n4, run_registration
 
@@ -262,7 +262,7 @@ def deep_atropos(
 
     octant_batch_size = 2
     batchX = np.empty((octant_batch_size, in_channels, *patch_size), dtype=np.float32)
-    with torch.no_grad():
+    with inference_context(device):
         for h0 in range(0, 8, octant_batch_size):
             b_len = min(octant_batch_size, 8 - h0)
             idx = 0
@@ -273,7 +273,7 @@ def deep_atropos(
                 batchX[:b_len, idx] = patches[h0 : h0 + b_len]
                 idx += 1
             xt = torch.from_numpy(batchX[:b_len]).to(device)
-            yt = model(xt).permute(0, 2, 3, 4, 1).detach().cpu().numpy()
+            yt = model(xt).float().permute(0, 2, 3, 4, 1).detach().cpu().numpy()
             predicted_data[h0 : h0 + b_len] = yt
 
     # ----------------------------

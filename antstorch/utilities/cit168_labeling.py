@@ -101,7 +101,7 @@ def cit168_labeling(t1,
     from ..utilities import preprocess_brain_image
     from ..utilities import get_antstorch_data
     from ..architectures import create_unet_model_3d
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
     from ._resample_ops import apply_transforms_single, batch_apply_transforms_channels
 
@@ -296,11 +296,11 @@ def cit168_labeling(t1,
         if verbose:
             print("    CIT168: Model prediction.")
        
-        with torch.no_grad():
+        with inference_context(device):
             x = torch.from_numpy(batchX).float().to(device)  # [1,C,D,H,W]
             out1, out0 = unet_model(x)
-            pred1 = out1.cpu().numpy()
-            pred0 = out0.cpu().numpy()
+            pred1 = out1.float().cpu().numpy()
+            pred0 = out0.float().cpu().numpy()
 
         group_specs.append(group_labels)
         cropped_channels_list.append(pred1[0, 1 : len(group_labels)])

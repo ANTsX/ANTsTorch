@@ -76,7 +76,7 @@ def hippmapp3r_segmentation(t1,
     from ..utilities import preprocess_brain_image
     from ..utilities import get_pretrained_network
     from ..utilities import get_antstorch_data
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -161,9 +161,9 @@ def hippmapp3r_segmentation(t1,
         print("    HippMapp3r: prediction.")
 
     data_initial_stage = np.expand_dims(image_resampled.numpy(), axis=(0, 1)).astype(np.float32)
-    with torch.no_grad():
+    with inference_context(device):
         x = torch.from_numpy(data_initial_stage).float().to(device)
-        mask_array = model_initial_stage(x).cpu().numpy()
+        mask_array = model_initial_stage(x).float().cpu().numpy()
     mask_image_resampled = ants.copy_image_info(image_resampled, ants.from_numpy(np.squeeze(mask_array)))
     mask_image = ants.resample_image(mask_image_resampled, image.shape, use_voxels=True, interp_type=0)
     mask_image[mask_image >= 0.5] = 1
@@ -218,12 +218,12 @@ def hippmapp3r_segmentation(t1,
             module.train()
 
     prediction_refine_stage = np.zeros(shape_refine_stage, dtype=np.float32)
-    with torch.no_grad():
+    with inference_context(device):
         x_refine = torch.from_numpy(data_refine_stage).float().to(device)
         for i in range(number_of_monte_carlo_iterations):
             if verbose:
                 print("        Monte Carlo iteration", i + 1, "out of", number_of_monte_carlo_iterations)
-            prediction = np.squeeze(model_refine_stage(x_refine).cpu().numpy())
+            prediction = np.squeeze(model_refine_stage(x_refine).float().cpu().numpy())
             prediction_refine_stage = (prediction + i * prediction_refine_stage) / (i + 1)
 
     prediction_refine_stage_array = np.zeros(image_resampled.shape, dtype=np.float32)

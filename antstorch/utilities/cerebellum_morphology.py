@@ -99,7 +99,7 @@ def cerebellum_morphology(t1,
     from ..utilities.get_pretrained_network import get_pretrained_network
     from ..utilities.get_antstorch_data import get_antstorch_data
     from ..utilities.brain_extraction import brain_extraction
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
     from ._resample_ops import batch_apply_transforms_channels, relabel_segmentation_lut
 
@@ -387,9 +387,9 @@ def cerebellum_morphology(t1,
                 for j in range(batchX.shape[0]):
                     batchX[j, i + 1, :, :, :] = prior_np
 
-        with torch.no_grad():
+        with inference_context(device):
             x = torch.from_numpy(batchX).float().to(device)         # (N,C,D,H,W)
-            y = unet_model(x)                                # logits (N,C_out,D,H,W)
+            y = unet_model(x).float()                                # logits (N,C_out,D,H,W)
             prob = y.detach().cpu().numpy()                  # (N,C_out,D,H,W)
 
         if m == 0:

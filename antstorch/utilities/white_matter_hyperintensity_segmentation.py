@@ -79,7 +79,7 @@ def sysu_media_wmh_segmentation(flair,
     from ..architectures import create_sysu_media_unet_model_2d
     from ..utilities import get_pretrained_network
     from ..utilities import preprocess_brain_image
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -245,15 +245,15 @@ def sysu_media_wmh_segmentation(flair,
     # this mirrors the original Keras code's
     # `np.transpose(batchX, axes=(0, 2, 1, 3))` / `np.transpose(prediction,
     # axes=(0, 2, 1, 3))` exactly.
-    with torch.no_grad():
+    with inference_context(device):
         x_in = torch.from_numpy(batchX).float().to(device)
         x_in = x_in.permute(0, 3, 1, 2)   # NHWC -> NCHW
         x_in = x_in.transpose(2, 3)       # swap H/W
 
-        y_sum = models[0](x_in)
+        y_sum = models[0](x_in).float()
         if number_of_models > 1:
             for i in range(1, number_of_models):
-                y_sum = y_sum + models[i](x_in)
+                y_sum = y_sum + models[i](x_in).float()
         y_sum = y_sum / number_of_models
 
         y_sum = y_sum.transpose(2, 3)     # swap H/W back
@@ -341,7 +341,7 @@ def hypermapp3r_segmentation(t1,
     from ..architectures import create_hypermapp3r_unet_model_3d
     from ..utilities import preprocess_brain_image
     from ..utilities import get_pretrained_network
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -440,11 +440,11 @@ def hypermapp3r_segmentation(t1,
     x = torch.from_numpy(batchX).float().permute(0, 4, 1, 2, 3).to(device)
 
     prediction_array = np.zeros(input_image_size, dtype=np.float32)
-    with torch.no_grad():
+    with inference_context(device):
         for i in range(number_of_monte_carlo_iterations):
             if verbose:
                 print("        Monte Carlo iteration", i + 1, "out of", number_of_monte_carlo_iterations)
-            y = model(x).squeeze(0).squeeze(0).cpu().numpy()
+            y = model(x).float().squeeze(0).squeeze(0).cpu().numpy()
             prediction_array = (y + i * prediction_array) / (i + 1)
 
     prediction_image = ants.from_numpy(prediction_array, origin=reorient_template.origin,
@@ -524,7 +524,7 @@ def wmh_segmentation(flair,
     from ..utilities import deep_atropos
     from ..utilities import get_pretrained_network
     from ..utilities import preprocess_brain_image
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -666,9 +666,9 @@ def wmh_segmentation(flair,
         if verbose:
             print("Predicting batch ", str(b + 1), " of ", str(number_of_batches))
 
-        with torch.no_grad():
+        with inference_context(device):
             x = torch.from_numpy(batchX).float().permute(0, 4, 1, 2, 3).to(device)
-            y = model(x)
+            y = model(x).float()
             y_np = y.permute(0, 2, 3, 4, 1).cpu().numpy()
         prediction[indices, :, :, :, :] = y_np
 
@@ -737,7 +737,7 @@ def shiva_pvs_segmentation(t1,
     from ..utilities import get_pretrained_network
     from ..utilities import preprocess_brain_image
     from ..architectures import create_shiva_unet_model_3d
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -822,9 +822,9 @@ def shiva_pvs_segmentation(t1,
             model.load_state_dict(_load_state_dict(weights_file_name), strict=True)
             model.eval()
             model = model.to(device)
-            with torch.no_grad():
+            with inference_context(device):
                 x = torch.from_numpy(batchX).float().permute(0, 4, 1, 2, 3).to(device)
-                y_np = model(x).permute(0, 2, 3, 4, 1).cpu().numpy()
+                y_np = model(x).float().permute(0, 2, 3, 4, 1).cpu().numpy()
             if i == 0:
                 batchY = y_np
             else:
@@ -850,9 +850,9 @@ def shiva_pvs_segmentation(t1,
             model.load_state_dict(_load_state_dict(weights_file_name), strict=True)
             model.eval()
             model = model.to(device)
-            with torch.no_grad():
+            with inference_context(device):
                 x = torch.from_numpy(batchX).float().permute(0, 4, 1, 2, 3).to(device)
-                y_np = model(x).permute(0, 2, 3, 4, 1).cpu().numpy()
+                y_np = model(x).float().permute(0, 2, 3, 4, 1).cpu().numpy()
             if i == 0:
                 batchY = y_np
             else:
@@ -921,7 +921,7 @@ def shiva_wmh_segmentation(flair,
     from ..utilities import get_pretrained_network
     from ..utilities import preprocess_brain_image
     from ..architectures import create_shiva_unet_model_3d
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -1006,9 +1006,9 @@ def shiva_wmh_segmentation(flair,
             model.load_state_dict(_load_state_dict(weights_file_name), strict=True)
             model.eval()
             model = model.to(device)
-            with torch.no_grad():
+            with inference_context(device):
                 x = torch.from_numpy(batchX).float().permute(0, 4, 1, 2, 3).to(device)
-                y_np = model(x).permute(0, 2, 3, 4, 1).cpu().numpy()
+                y_np = model(x).float().permute(0, 2, 3, 4, 1).cpu().numpy()
             if i == 0:
                 batchY = y_np
             else:
@@ -1034,9 +1034,9 @@ def shiva_wmh_segmentation(flair,
             model.load_state_dict(_load_state_dict(weights_file_name), strict=True)
             model.eval()
             model = model.to(device)
-            with torch.no_grad():
+            with inference_context(device):
                 x = torch.from_numpy(batchX).float().permute(0, 4, 1, 2, 3).to(device)
-                y_np = model(x).permute(0, 2, 3, 4, 1).cpu().numpy()
+                y_np = model(x).float().permute(0, 2, 3, 4, 1).cpu().numpy()
             if i == 0:
                 batchY = y_np
             else:
