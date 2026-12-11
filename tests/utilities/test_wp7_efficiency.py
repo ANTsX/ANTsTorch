@@ -261,11 +261,13 @@ def test_select_amp_dtype_cuda_and_mps_memoized(monkeypatch):
     prev_mps = dm._MPS_BF16_SUPPORTED
     try:
         monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
-        assert dm._select_amp_dtype("cuda", "bf16") == torch.float16
+        with pytest.raises(RuntimeError, match="without bfloat16 support"):
+            dm._select_amp_dtype("cuda", "bf16")
+        assert dm._select_amp_dtype("cuda", "fp16") == torch.float16
         monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
         assert dm._select_amp_dtype("cuda", "bf16") == torch.bfloat16
 
-        # Probe runs once per process when _MPS_BF16_SUPPORTED is None
+        # Probe runs once per process using F.conv3d when _MPS_BF16_SUPPORTED is None, and never silently falls back to fp16
         dm._MPS_BF16_SUPPORTED = None
         probe_calls = []
 
@@ -276,11 +278,25 @@ def test_select_amp_dtype_cuda_and_mps_memoized(monkeypatch):
             yield  # pragma: no cover
 
         monkeypatch.setattr(torch.amp, "autocast", _fail_mps)
-        assert dm._select_amp_dtype("mps", "bf16") == torch.float16
-        assert dm._select_amp_dtype("mps", "bf16") == torch.float16
+        with pytest.raises(RuntimeError, match="without bfloat16 3D convolution support"):
+            dm._select_amp_dtype("mps", "bf16")
+        with pytest.raises(RuntimeError, match="without bfloat16 3D convolution support"):
+            dm._select_amp_dtype("mps", "bf16")
         assert len(probe_calls) == 1
+        assert dm._select_amp_dtype("mps", "fp16") == torch.float16
     finally:
         dm._MPS_BF16_SUPPORTED = prev_mps
+
+    if torch.backends.mps.is_available():
+        prev_real = dm._MPS_BF16_SUPPORTED
+        try:
+            dm._MPS_BF16_SUPPORTED = None
+            res = dm._probe_mps_bf16_conv3d()
+            assert isinstance(res, bool)
+            if res:
+                assert dm._select_amp_dtype("mps", "bf16") == torch.bfloat16
+        finally:
+            dm._MPS_BF16_SUPPORTED = prev_real
 
 
 def test_registration_pins_seed42_and_apply_transforms_prefer_torch(monkeypatch, tmp_path):

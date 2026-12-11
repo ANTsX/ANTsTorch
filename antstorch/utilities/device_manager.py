@@ -36,22 +36,40 @@ def get_inference_precision() -> str:
     return env_val
 
 
-def _select_amp_dtype(device_type: str, prec: str):
+def _probe_mps_bf16_conv3d() -> bool:
+    """Return True iff Apple Silicon MPS supports bfloat16 3D convolution autocast (memoized)."""
     global _MPS_BF16_SUPPORTED
+    if _MPS_BF16_SUPPORTED is None:
+        try:
+            import torch.nn.functional as F
+
+            with torch.no_grad(), torch.amp.autocast(device_type="mps", dtype=torch.bfloat16):
+                x = torch.ones((1, 1, 4, 4, 4), device="mps", dtype=torch.float32)
+                w = torch.ones((1, 1, 3, 3, 3), device="mps", dtype=torch.float32)
+                y = F.conv3d(x, w, padding=1)
+                _ = float(y.float().sum().cpu().item())
+            _MPS_BF16_SUPPORTED = True
+        except (RuntimeError, TypeError, AssertionError):
+            _MPS_BF16_SUPPORTED = False
+    return bool(_MPS_BF16_SUPPORTED)
+
+
+def _select_amp_dtype(device_type: str, prec: str):
     if prec == "bf16":
         if device_type == "cuda":
-            if torch.cuda.is_bf16_supported():
-                return torch.bfloat16
-            return torch.float16
+            if not torch.cuda.is_bf16_supported():
+                raise RuntimeError(
+                    "Explicit precision='bf16' requested on CUDA device without bfloat16 support; "
+                    "pass precision='fp16' or 'fp32' explicitly."
+                )
+            return torch.bfloat16
         if device_type == "mps":
-            if _MPS_BF16_SUPPORTED is None:
-                try:
-                    with torch.amp.autocast(device_type="mps", dtype=torch.bfloat16):
-                        _ = torch.zeros(1, device="mps", dtype=torch.float32) + 1.0
-                    _MPS_BF16_SUPPORTED = True
-                except (RuntimeError, TypeError):
-                    _MPS_BF16_SUPPORTED = False
-            return torch.bfloat16 if _MPS_BF16_SUPPORTED else torch.float16
+            if not _probe_mps_bf16_conv3d():
+                raise RuntimeError(
+                    "Explicit precision='bf16' requested on MPS device without bfloat16 3D convolution support; "
+                    "pass precision='fp16' or 'fp32' explicitly."
+                )
+            return torch.bfloat16
         return torch.bfloat16
     return torch.float16
 
