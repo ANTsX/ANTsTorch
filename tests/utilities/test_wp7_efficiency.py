@@ -177,6 +177,7 @@ def test_inference_precision_and_context(monkeypatch):
             yield
 
         monkeypatch.setattr(torch.amp, "autocast", _spy_autocast)
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
         set_inference_precision("bf16")
         with inference_context(torch.device("cpu")):
             out_cpu_bf16 = layer(x)
@@ -198,3 +199,130 @@ def test_inference_precision_and_context(monkeypatch):
         assert len(calls) == 2
     finally:
         dm._INFERENCE_PRECISION = prev
+
+
+def test_brain_extraction_template_clone_and_safe_clear_cache(monkeypatch, tmp_path):
+    clear_utility_caches()
+    from antstorch.architectures.create_unet_model import create_unet_model_3d as _unused_cu  # noqa: F401
+    cu_mod = sys.modules["antstorch.architectures.create_unet_model"]
+    gd_mod = importlib.import_module("antstorch.utilities.get_antstorch_data")
+    gpn_mod = importlib.import_module("antstorch.utilities.get_pretrained_network")
+
+    tpl = ants.from_numpy(
+        np.ones((16, 16, 16), dtype=np.float32),
+        origin=(0.0, 0.0, 0.0),
+        spacing=(1.5, 1.5, 1.5),
+    )
+    tpl_path = tmp_path / "S_template3.nii.gz"
+    ants.image_write(tpl, str(tpl_path))
+
+    class _DummyBEUNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv3d(1, 1, kernel_size=1)
+
+        def forward(self, x):
+            return torch.sigmoid(self.conv(x))
+
+    w_path = tmp_path / "be_t1.pt"
+    torch.save(_DummyBEUNet().state_dict(), w_path)
+
+    monkeypatch.setattr(gd_mod, "get_antstorch_data", lambda _k: str(tpl_path))
+    monkeypatch.setattr(gpn_mod, "get_pretrained_network", lambda _k, target_file_name=None: str(w_path))
+    monkeypatch.setattr(cu_mod, "create_unet_model_3d", lambda **_kw: _DummyBEUNet())
+
+    be_mod = importlib.import_module("antstorch.utilities.brain_extraction")
+    orig_apply = ants.apply_ants_transform_to_image
+
+    def _mutating_apply(xfrm, image, reference, **kwargs):
+        ants.set_spacing(reference, (9.0, 9.0, 9.0))
+        return orig_apply(xfrm, image, reference, **kwargs)
+
+    monkeypatch.setattr(be_mod.ants, "apply_ants_transform_to_image", _mutating_apply)
+
+    img = ants.from_numpy(np.ones((16, 16, 16), dtype=np.float32), spacing=(1.5, 1.5, 1.5))
+    try:
+        brain_extraction(img, modality="t1", device="cpu")
+        cached_tpl = _DATA_CACHE[("brain_extraction_template", "t1")][0]
+        np.testing.assert_allclose(cached_tpl.spacing, (1.5, 1.5, 1.5), atol=1e-6)
+
+        # String keys in caches must not break clear_cache()
+        _MODEL_CACHE["some_other_model"] = object()
+        _DATA_CACHE["some_other_data"] = object()
+        brain_extraction.clear_cache()
+        assert "some_other_model" in _MODEL_CACHE
+        assert "some_other_data" in _DATA_CACHE
+    finally:
+        clear_utility_caches()
+
+
+def test_select_amp_dtype_cuda_and_mps_memoized(monkeypatch):
+    dm = importlib.import_module("antstorch.utilities.device_manager")
+    prev_mps = dm._MPS_BF16_SUPPORTED
+    try:
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+        assert dm._select_amp_dtype("cuda", "bf16") == torch.float16
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+        assert dm._select_amp_dtype("cuda", "bf16") == torch.bfloat16
+
+        # Probe runs once per process when _MPS_BF16_SUPPORTED is None
+        dm._MPS_BF16_SUPPORTED = None
+        probe_calls = []
+
+        @contextlib.contextmanager
+        def _fail_mps(device_type, dtype=None, **kwargs):
+            probe_calls.append((device_type, dtype))
+            raise RuntimeError("no mps bf16")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(torch.amp, "autocast", _fail_mps)
+        assert dm._select_amp_dtype("mps", "bf16") == torch.float16
+        assert dm._select_amp_dtype("mps", "bf16") == torch.float16
+        assert len(probe_calls) == 1
+    finally:
+        dm._MPS_BF16_SUPPORTED = prev_mps
+
+
+def test_registration_pins_seed42_and_apply_transforms_prefer_torch(monkeypatch, tmp_path):
+    from antstorch.utilities import _resample_ops, backend_ops
+
+    fixed = ants.from_numpy(np.ones((12, 12, 12), dtype=np.float32), spacing=(2.0, 2.0, 2.0))
+    moving = ants.from_numpy(np.ones((12, 12, 12), dtype=np.float32), spacing=(2.0, 2.0, 2.0))
+    recorded_seeds = []
+
+    class _FakeSyntx:
+        @staticmethod
+        def robust_affine(f, m, **kw):
+            recorded_seeds.append(("robust_affine", kw.get("seed")))
+            return {"warpedmovout": f, "fwdtransforms": [], "invtransforms": []}
+
+        @staticmethod
+        def greedy(f, m, **kw):
+            recorded_seeds.append(("greedy", kw.get("seed")))
+            return {"warpedmovout": f, "fwdtransforms": [], "invtransforms": []}
+
+    monkeypatch.setattr(backend_ops, "_load_optional_syntx", lambda *_a, **_kw: _FakeSyntx)
+    backend_ops._antstorch_registration(fixed, moving, "Affine", "cpu", False)
+    backend_ops._antstorch_registration(fixed, moving, "SyN", "cpu", False)
+    assert recorded_seeds == [("robust_affine", 42), ("greedy", 42)]
+
+    # Unmocked path routes through pure-PyTorch apply_transforms_single on real .mat
+    tx = ants.new_ants_transform(precision="float", dimension=3, transform_type="AffineTransform")
+    tx.set_parameters(np.concatenate([np.eye(3).ravel(), np.array([1.0, -0.5, 0.25])]))
+    tx.set_fixed_parameters(np.zeros(3))
+    aff_path = str(tmp_path / "aff.mat")
+    ants.write_transform(tx, aff_path)
+
+    arr = np.zeros((12, 12, 12), dtype=np.float32)
+    arr[4:8, 4:8, 4:8] = 50.0
+    mov = ants.from_numpy(arr, origin=(-12.0, -12.0, -12.0), spacing=(2.0, 2.0, 2.0))
+    fix = ants.from_numpy(np.zeros((12, 12, 12), dtype=np.float32), origin=(-12.0, -12.0, -12.0), spacing=(2.0, 2.0, 2.0))
+
+    r1 = _resample_ops.apply_transforms_prefer_torch(fix, mov, [aff_path], interpolator="linear", device="cpu")
+    r2 = _resample_ops.apply_transforms_prefer_torch(fix, mov, [aff_path], interpolator="linear", device="cpu")
+    np.testing.assert_array_equal(r1.numpy(), r2.numpy())
+
+    # Monkeypatched ants.apply_transforms fallback honors test mocks
+    monkeypatch.setattr(ants, "apply_transforms", lambda **_kw: fix)
+    r_mock = _resample_ops.apply_transforms_prefer_torch(fix, mov, [aff_path], interpolator="linear", device="cpu")
+    assert r_mock is fix

@@ -103,7 +103,7 @@ def cit168_labeling(t1,
     from ..architectures import create_unet_model_3d
     from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
-    from ._resample_ops import apply_transforms_single, batch_apply_transforms_channels
+    from ._resample_ops import apply_transforms_prefer_torch, batch_apply_transforms_channels
 
     if device is None:
         device = get_default_device()
@@ -165,42 +165,26 @@ def cit168_labeling(t1,
             in_memory_transforms=not bool(return_transforms),
         )
     fwd_aff = reg["fwdtransforms"][1]
-    if isinstance(fwd_aff, ants.ANTsImage):
-        t1_preprocessed = apply_transforms_single(
-            fixed=template_large,
-            moving=t1_preprocessed,
-            transformlist=fwd_aff,
-            interpolator="linear",
-            device=device,
-        )
-    else:
-        t1_preprocessed = ants.apply_transforms(
-            fixed=template_large,
-            moving=t1_preprocessed,
-            transformlist=fwd_aff,
-            interpolator="linear",
-            singleprecision=True,
-            verbose=verbose,
-        )
+    t1_preprocessed = apply_transforms_prefer_torch(
+        fixed=template_large,
+        moving=t1_preprocessed,
+        transformlist=fwd_aff,
+        interpolator="linear",
+        singleprecision=True,
+        device=device,
+        verbose=verbose,
+    )
 
     inv_warp_1 = reg["invtransforms"][1]
-    if isinstance(inv_warp_1, ants.ANTsImage):
-        template_priors = apply_transforms_single(
-            fixed=t1_preprocessed,
-            moving=template_seg,
-            transformlist=inv_warp_1,
-            interpolator="nearestNeighbor",
-            device=device,
-        )
-    else:
-        template_priors = ants.apply_transforms(
-            fixed=t1_preprocessed,
-            moving=template_seg,
-            transformlist=inv_warp_1,
-            interpolator="nearestNeighbor",
-            singleprecision=True,
-            verbose=verbose,
-        )
+    template_priors = apply_transforms_prefer_torch(
+        fixed=t1_preprocessed,
+        moving=template_seg,
+        transformlist=inv_warp_1,
+        interpolator="nearestNeighbor",
+        singleprecision=True,
+        device=device,
+        verbose=verbose,
+    )
                                             
     center_of_mass = list(ants.get_center_of_mass(ants.threshold_image(template_priors, 0, 0, 0, 1)))
     center_of_mass[1] = center_of_mass[1] + 10.0
@@ -374,25 +358,16 @@ def cit168_labeling(t1,
             not isinstance(tx, ants.ANTsImage) and str(tx).endswith(".mat")
             for tx in inv_txs
         ]
-        if any(isinstance(tx, ants.ANTsImage) for tx in inv_txs):
-            warped_template_seg = apply_transforms_single(
-                fixed=t1,
-                moving=template_seg,
-                transformlist=inv_txs,
-                whichtoinvert=inv_flags,
-                interpolator="genericLabel",
-                device=device,
-            )
-        else:
-            warped_template_seg = ants.apply_transforms(
-                fixed=t1,
-                moving=template_seg,
-                transformlist=inv_txs,
-                whichtoinvert=inv_flags,
-                interpolator="genericLabel",
-                singleprecision=True,
-                verbose=verbose,
-            )
+        warped_template_seg = apply_transforms_prefer_torch(
+            fixed=t1,
+            moving=template_seg,
+            transformlist=inv_txs,
+            whichtoinvert=inv_flags,
+            interpolator="genericLabel",
+            singleprecision=True,
+            device=device,
+            verbose=verbose,
+        )
         cit_arr = cit168_segmentation_image.numpy()
         prior_arr = np.rint(warped_template_seg.numpy()).astype(cit_arr.dtype)
         fill_mask = (cit_arr == 0) & np.isin(prior_arr, unmodeled_labels)

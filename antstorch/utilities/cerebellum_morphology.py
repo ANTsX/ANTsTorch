@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import ants
+from ._resample_ops import apply_transforms_prefer_torch
 from .backend_ops import run_n4, run_registration, run_kelly_kapowski
 
 def cerebellum_morphology(t1,
@@ -160,12 +161,13 @@ def cerebellum_morphology(t1,
         src_slices = tuple(slice(int(c.min()), int(c.max()) + 1) for c in src_coords)
 
         t1_cer_mask_in_tpl = ants.threshold_image(t1_cer_tpl, 0.1, 1.1, 1, 0)
-        t1_cer_mask_in_tpl = ants.apply_transforms(
+        t1_cer_mask_in_tpl = apply_transforms_prefer_torch(
             t1_tpl, t1_cer_mask_in_tpl,
             transformlist=cer_xfrm,
             interpolator='nearestNeighbor',
             whichtoinvert=[True],
             singleprecision=True,
+            device=device,
         )
         t1_tpl_cer_brain = t1_tpl_brain * t1_cer_mask_in_tpl
 

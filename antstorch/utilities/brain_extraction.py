@@ -63,9 +63,11 @@ from .device_manager import inference_context
 
 def _clear_cache():
     """Release cached brain extraction networks/templates (e.g. to free GPU memory)."""
-    for k in [k for k in _MODEL_CACHE if k and k[0] == "brain_extraction"]:
+    for k in [k for k in _MODEL_CACHE if isinstance(k, tuple) and len(k) > 0 and k[0] == "brain_extraction"]:
         _MODEL_CACHE.pop(k, None)
-    for k in [k for k in _DATA_CACHE if k and k[0] == "brain_extraction_template"]:
+    for k in [
+        k for k in _DATA_CACHE if isinstance(k, tuple) and len(k) > 0 and k[0] == "brain_extraction_template"
+    ]:
         _DATA_CACHE.pop(k, None)
 
 
@@ -183,6 +185,7 @@ def brain_extraction(image,
         ("brain_extraction_template", modality),
         _build_template_spec,
     )
+    reorient_template = reorient_template.clone()
 
     if modality == "t1threetissue":
         mode = "classification"
@@ -275,7 +278,6 @@ def brain_extraction(image,
             print("Brain extraction:  prediction and decoding.")
 
     model.eval()
-    model = model.to(device)
 
     with inference_context(device):
         x = torch.from_numpy(batchX).permute(0, 4, 1, 2, 3).float().to(device)  # [1,C,D,H,W]

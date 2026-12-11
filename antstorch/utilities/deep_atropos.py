@@ -74,6 +74,7 @@ def deep_atropos(
     from ..utilities import brain_extraction as _brain_extraction
     from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
+    from ._resample_ops import apply_transforms_prefer_torch
     from .backend_ops import run_n4, run_registration
 
     if device is None:
@@ -180,10 +181,11 @@ def deep_atropos(
                         "fwdtransforms": list(template_transforms["fwdtransforms"]),
                         "invtransforms": list(template_transforms["invtransforms"]),
                     }
-                    warped_t1 = ants.apply_transforms(
+                    warped_t1 = apply_transforms_prefer_torch(
                         hcp_t1_template,
                         n4,
                         transformlist=reg["fwdtransforms"],
+                        device=device,
                         verbose=verbose,
                     )
                     preprocessed_images.append(warped_t1)
@@ -195,9 +197,13 @@ def deep_atropos(
                     preprocessed_images.append(reg['warpedmovout'])
             else:
                 n4 = n4 * t1_mask
-                n4 = ants.apply_transforms(hcp_t1_template, n4,
-                                           transformlist=reg['fwdtransforms'],
-                                           verbose=verbose)
+                n4 = apply_transforms_prefer_torch(
+                    hcp_t1_template,
+                    n4,
+                    transformlist=reg['fwdtransforms'],
+                    device=device,
+                    verbose=verbose,
+                )
                 preprocessed_images.append(n4)
             preprocessed_images[i] = ants.iMath_normalize(preprocessed_images[i])
     else:

@@ -4,6 +4,7 @@ import os
 import numpy as np
 import ants
 from ._cropping import crop_image_from_center_point
+from ._resample_ops import apply_transforms_prefer_torch
 import torch
 import torch.nn as nn
 
@@ -113,12 +114,13 @@ def nbm_labeling(t1,
             ants.image_clone(brain_mask, pixeltype="float"), 0.5, 1e9, 1, 0
         )
         t1_brain = ants.iMath(t1 * t1_mask, "TruncateIntensity", 1e-4, 0.999)
-        t1_preprocessed = ants.apply_transforms(
+        t1_preprocessed = apply_transforms_prefer_torch(
             fixed=template,
             moving=t1_brain,
             transformlist=template_transforms["fwdtransforms"],
             interpolator="linear",
             singleprecision=True,
+            device=device,
             verbose=verbose,
         )
         invtransforms = template_transforms["invtransforms"]

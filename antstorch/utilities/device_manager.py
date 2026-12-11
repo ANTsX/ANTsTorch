@@ -9,6 +9,7 @@ import torch
 _GLOBAL_DEVICE = None
 _VALID_INFERENCE_PRECISIONS = ("fp32", "bf16", "fp16")
 _INFERENCE_PRECISION: str | None = None
+_MPS_BF16_SUPPORTED: bool | None = None
 
 
 def set_inference_precision(precision: str) -> str:
@@ -35,6 +36,26 @@ def get_inference_precision() -> str:
     return env_val
 
 
+def _select_amp_dtype(device_type: str, prec: str):
+    global _MPS_BF16_SUPPORTED
+    if prec == "bf16":
+        if device_type == "cuda":
+            if torch.cuda.is_bf16_supported():
+                return torch.bfloat16
+            return torch.float16
+        if device_type == "mps":
+            if _MPS_BF16_SUPPORTED is None:
+                try:
+                    with torch.amp.autocast(device_type="mps", dtype=torch.bfloat16):
+                        _ = torch.zeros(1, device="mps", dtype=torch.float32) + 1.0
+                    _MPS_BF16_SUPPORTED = True
+                except (RuntimeError, TypeError):
+                    _MPS_BF16_SUPPORTED = False
+            return torch.bfloat16 if _MPS_BF16_SUPPORTED else torch.float16
+        return torch.bfloat16
+    return torch.float16
+
+
 @contextmanager
 def inference_context(device=None):
     """Wrap ``torch.no_grad()`` and opt-in AMP autocast on CUDA/MPS when precision != 'fp32'."""
@@ -53,7 +74,7 @@ def inference_context(device=None):
         with torch.no_grad():
             yield
         return
-    amp_dtype = torch.bfloat16 if prec == "bf16" else torch.float16
+    amp_dtype = _select_amp_dtype(resolved.type, prec)
     with torch.no_grad(), torch.amp.autocast(device_type=resolved.type, dtype=amp_dtype):
         yield
 

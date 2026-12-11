@@ -203,9 +203,9 @@ def _antstorch_registration(
         syntx_mod = _load_optional_syntx(fixed, moving, robust_affine, verbose=verbose)
         if syntx_mod is not None:
             return syntx_mod.robust_affine(
-                fixed, moving, mode="auto", device=str(device), verbose=verbose, write_transforms=True
+                fixed, moving, mode="auto", seed=42, device=str(device), verbose=verbose, write_transforms=True
             )
-        return robust_affine(fixed, moving, mode="auto", device=str(device), verbose=verbose)
+        return robust_affine(fixed, moving, mode="auto", seed=42, device=str(device), verbose=verbose)
     if mapped == "SyN":
         from ..greedy import greedy_registration
 
@@ -215,6 +215,7 @@ def _antstorch_registration(
                 fixed,
                 moving,
                 return_inverse=True,
+                seed=42,
                 write_transforms=not in_memory_transforms,
                 device=str(device),
                 verbose=verbose,
@@ -224,7 +225,7 @@ def _antstorch_registration(
             return res
         extra_kw = {"in_memory_transforms": True} if in_memory_transforms else {}
         return greedy_registration(
-            fixed, moving, return_inverse=True, device=str(device), verbose=verbose, **extra_kw
+            fixed, moving, return_inverse=True, seed=42, device=str(device), verbose=verbose, **extra_kw
         )
     from ..syn import syn_registration
 

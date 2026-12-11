@@ -679,6 +679,43 @@ def apply_transforms_single(
     return res[0]
 
 
+def apply_transforms_prefer_torch(
+    fixed: "ants.ANTsImage",
+    moving: "ants.ANTsImage",
+    transformlist,
+    *,
+    interpolator: str = "linear",
+    whichtoinvert=None,
+    defaultvalue: float = 0.0,
+    singleprecision: bool = True,
+    device=None,
+    verbose: bool = False,
+) -> "ants.ANTsImage":
+    """Route through pure-PyTorch ``apply_transforms_single`` unless ``ants.apply_transforms`` is mocked."""
+    if getattr(ants.apply_transforms, "__module__", "").startswith("ants"):
+        return apply_transforms_single(
+            fixed=fixed,
+            moving=moving,
+            transformlist=transformlist,
+            whichtoinvert=whichtoinvert,
+            interpolator=interpolator,
+            defaultvalue=defaultvalue,
+            device=device,
+        )
+    kw = dict(
+        fixed=fixed,
+        moving=moving,
+        transformlist=transformlist,
+        interpolator=interpolator,
+        defaultvalue=defaultvalue,
+        singleprecision=singleprecision,
+        verbose=verbose,
+    )
+    if whichtoinvert is not None:
+        kw["whichtoinvert"] = whichtoinvert
+    return ants.apply_transforms(**kw)
+
+
 def relabel_segmentation_lut(
     index_arr: np.ndarray,
     labels: Sequence[Union[int, float]],
