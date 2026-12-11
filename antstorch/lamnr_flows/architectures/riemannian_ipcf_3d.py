@@ -18,13 +18,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from antsnormflows.utils.riemannian_pcf import (
-    BijectiveSplineFlow,
-    factorize_pullback_metric,
-    pullback_metric,
-    riemannian_pcf_diagnostics,
-    riemannian_pcf_penalty,
-)
+
+def _require_riemannian_pcf():
+    try:
+        from antsnormflows.utils import riemannian_pcf as rpcf
+    except ImportError as exc:
+        raise ImportError(
+            "RiemannianIPCF3D requires antsnormflows with "
+            "utils.riemannian_pcf; update the installed antsnormflows."
+        ) from exc
+    return rpcf
 
 
 class _Conv2p1D(nn.Module):
@@ -192,9 +195,10 @@ class RiemannianIPCF3D(nn.Module):
         seed: int = 42,
     ):
         super().__init__()
+        rpcf = _require_riemannian_pcf()
         d = ae.latent_dim
         self.ae = ae
-        self.flow = BijectiveSplineFlow(
+        self.flow = rpcf.BijectiveSplineFlow(
             dim=d, num_layers=num_flow_layers, hidden=flow_hidden,
             num_bins=flow_bins, tail_bound=tail_bound, seed=seed,
         )
@@ -219,11 +223,13 @@ class RiemannianIPCF3D(nn.Module):
 
     def compute_pullback_metrics(self, u: torch.Tensor, batch_size: int = 8) -> torch.Tensor:
         """Compute exact 3D image-space pullback metrics M_i = J_{ae.decode}(u_i)^T J_{ae.decode}(u_i)."""
-        return pullback_metric(self.ae.decode, u, batch_size=batch_size)
+        rpcf = _require_riemannian_pcf()
+        return rpcf.pullback_metric(self.ae.decode, u, batch_size=batch_size)
 
     def rotate_metrics(self, M: torch.Tensor, eps_rel: float = 1e-6):
         """Factorize M and apply the model's orthogonal buffer R so u_rot = u @ R^T."""
-        A, A_inv, logdet_M, cond = factorize_pullback_metric(M, eps_rel=eps_rel, dtype=torch.float32)
+        rpcf = _require_riemannian_pcf()
+        A, A_inv, logdet_M, cond = rpcf.factorize_pullback_metric(M, eps_rel=eps_rel, dtype=torch.float32)
         R = self.R.detach().cpu()
         A_rot = torch.einsum("nij,kj->nik", A, R)
         A_inv_rot = torch.einsum("ij,njk->nik", R, A_inv)
@@ -244,6 +250,7 @@ class RiemannianIPCF3D(nn.Module):
         verbose: bool = True,
     ) -> Dict[str, object]:
         """Train Stage 2 spline flow on frozen AE codes with exact 3D Riemannian PCF penalty."""
+        rpcf = _require_riemannian_pcf()
         d = self.ae.latent_dim
         self.flow.cpu()
         R = self.R.detach().cpu()
@@ -270,7 +277,7 @@ class RiemannianIPCF3D(nn.Module):
                 ix = perm[i0:i0 + batch_size]
                 opt.zero_grad()
                 if w_a > 0.0:
-                    lp, ni = riemannian_pcf_penalty(self.flow, Utr[ix], Atr_inv[ix], ldM_tr[ix])
+                    lp, ni = rpcf.riemannian_pcf_penalty(self.flow, Utr[ix], Atr_inv[ix], ldM_tr[ix])
                     loss = (-lp.mean() + w_a * ni.mean()) / d
                 else:
                     lp = self.flow.log_prob(Utr[ix]) - 0.5 * ldM_tr[ix]
@@ -283,7 +290,7 @@ class RiemannianIPCF3D(nn.Module):
             if (alpha == 0.0) or (ep % 5 == 0) or (ep == epochs):
                 self.flow.eval()
                 with torch.no_grad():
-                    lp_v, ni_v = riemannian_pcf_penalty(self.flow, Uva, Ava_inv, ldM_va)
+                    lp_v, ni_v = rpcf.riemannian_pcf_penalty(self.flow, Uva, Ava_inv, ldM_va)
                     vnll = float(-lp_v.mean().item() / d)
                     vni = float(ni_v.mean().item() / d)
                     sc = vnll + alpha * vni
@@ -296,7 +303,7 @@ class RiemannianIPCF3D(nn.Module):
 
         if best_sd is not None:
             self.flow.load_state_dict(best_sd)
-        val_diag = riemannian_pcf_diagnostics(self.flow, Uva, Ava, Ava_inv, ldM_va)
+        val_diag = rpcf.riemannian_pcf_diagnostics(self.flow, Uva, Ava, Ava_inv, ldM_va)
         val_diag["best_ep"] = best_ep
         return val_diag
 

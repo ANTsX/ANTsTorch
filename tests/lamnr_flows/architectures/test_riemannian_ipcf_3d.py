@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 from pathlib import Path
 import unittest
@@ -7,12 +8,14 @@ from torch.testing import assert_close
 
 from antstorch.lamnr_flows.architectures import RiemannianIPCF3D, SmoothConvAE3D
 
+_HAS_RIEMANNIAN_PCF = importlib.util.find_spec("antsnormflows.utils.riemannian_pcf") is not None
+
 
 class TestRiemannianIPCF3D(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
 
-    def test_both_conv_modes_shapes_and_pullback(self):
+    def test_smooth_conv_ae_both_modes(self):
         for mode in ("2p1d", "3d"):
             with self.subTest(conv_mode=mode):
                 ae = SmoothConvAE3D(
@@ -25,6 +28,16 @@ class TestRiemannianIPCF3D(unittest.TestCase):
                 assert u.shape == (3, 4)
                 assert (rec >= 0.0).all() and (rec <= 1.0).all()
 
+    @unittest.skipUnless(_HAS_RIEMANNIAN_PCF, "requires antsnormflows.utils.riemannian_pcf")
+    def test_both_conv_modes_shapes_and_pullback(self):
+        for mode in ("2p1d", "3d"):
+            with self.subTest(conv_mode=mode):
+                ae = SmoothConvAE3D(
+                    in_channels=2, latent_dim=4, base_ch=8, bottleneck_ch=4,
+                    spatial_dims=(16, 16, 16), conv_mode=mode,
+                ).eval()
+                x = torch.rand(3, 2, 16, 16, 16)
+                _, u = ae(x)
                 ipcf = RiemannianIPCF3D(ae, num_flow_layers=2, flow_hidden=12, flow_bins=4)
                 M = ipcf.compute_pullback_metrics(u, batch_size=2)
                 assert M.shape == (3, 4, 4)
@@ -32,6 +45,7 @@ class TestRiemannianIPCF3D(unittest.TestCase):
                 assert torch.isfinite(A_rot).all() and torch.isfinite(A_inv_rot).all()
                 assert torch.isfinite(ldM).all() and (cond >= 1.0).all()
 
+    @unittest.skipUnless(_HAS_RIEMANNIAN_PCF, "requires antsnormflows.utils.riemannian_pcf")
     def test_stage2_fit_and_checkpoint_roundtrip(self):
         ae = SmoothConvAE3D(
             in_channels=2, latent_dim=4, base_ch=8, bottleneck_ch=4,
