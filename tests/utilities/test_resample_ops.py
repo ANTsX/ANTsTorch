@@ -514,13 +514,13 @@ def test_pass2_uint32_defaultvalue_nearestneighbor_and_bspline_fallback(tmp_path
 
 
 def test_pass3_generic_label_single_double_nan_txt_singleprecision_and_mask_guards(tmp_path) -> None:
-    from antstorch.utilities._resample_ops import _resolve_whichtoinvert, apply_transforms_single
+    from antstorch.utilities._resample_ops import _ants_from_numpy, _resolve_whichtoinvert, apply_transforms_single
     from antstorch.utilities.denoise_image import denoise_image
     from antstorch.utilities.preprocess_image import preprocess_brain_image
 
     # 1. genericLabel uniq.size <= 1 preserves float64 > 2^24 and NaN defaultvalue on empty moving image
     id_hi = float((1 << 24) + 9)
-    mov_one = ants.from_numpy(np.full((6, 6, 6), id_hi, dtype=np.float64), pixeltype="double")
+    mov_one = _ants_from_numpy(np.full((6, 6, 6), id_hi, dtype=np.float64), pixeltype="double")
     fixed = ants.from_numpy(np.zeros((6, 6, 6), dtype=np.float32))
     out_one = apply_transforms_single(
         fixed=fixed, moving=mov_one, transformlist=[], interpolator="genericLabel", defaultvalue=id_hi, device="cpu"
@@ -533,8 +533,8 @@ def test_pass3_generic_label_single_double_nan_txt_singleprecision_and_mask_guar
 
     # 2. singleprecision=False preserves float64 output on linear transforms when fixed/moving are double
     val_hi = float((1 << 24) + 17)
-    fixed_dp = ants.from_numpy(np.zeros((6, 6, 6), dtype=np.float64), pixeltype="double")
-    mov_lin = ants.from_numpy(np.full((6, 6, 6), val_hi, dtype=np.float64), pixeltype="double")
+    fixed_dp = _ants_from_numpy(np.zeros((6, 6, 6), dtype=np.float64), pixeltype="double")
+    mov_lin = _ants_from_numpy(np.full((6, 6, 6), val_hi, dtype=np.float64), pixeltype="double")
     out_dp = apply_transforms_single(
         fixed=fixed_dp,
         moving=mov_lin,
