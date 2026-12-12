@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import inspect
 import os
 import shutil
 import subprocess
@@ -31,6 +32,42 @@ TransformItem = Union[str, "ants.ANTsImage"]
 
 def _is_ants_image(obj: Any) -> bool:
     return isinstance(obj, ants.ANTsImage)
+
+
+def _ants_from_numpy(
+    data: np.ndarray,
+    *,
+    origin=None,
+    spacing=None,
+    direction=None,
+    pixeltype: Optional[str] = None,
+) -> "ants.ANTsImage":
+    """Wrap ``ants.from_numpy`` while staying compatible with antspyx builds without ``pixeltype``."""
+    kwargs: dict[str, Any] = {}
+    if origin is not None:
+        kwargs["origin"] = origin
+    if spacing is not None:
+        kwargs["spacing"] = spacing
+    if direction is not None:
+        kwargs["direction"] = direction
+    if pixeltype is not None:
+        if "pixeltype" in inspect.signature(ants.from_numpy).parameters:
+            kwargs["pixeltype"] = pixeltype
+            return ants.from_numpy(data, **kwargs)
+        if pixeltype == "double":
+            arr64 = np.asarray(data, dtype=np.float64)
+            img = ants.from_numpy(arr64, **kwargs)
+            if img.pixeltype != "double":
+                from ants.core.ants_image_io import _from_numpy
+
+                img = _from_numpy(
+                    arr64.T.copy(order="C"),
+                    origin=origin,
+                    spacing=spacing,
+                    direction=direction,
+                )
+            return img
+    return ants.from_numpy(data, **kwargs)
 
 
 def _is_displacement_path(path: str) -> bool:
@@ -379,7 +416,7 @@ def _fallback_ants_apply_transforms(
         if return_ants_images:
             out_imgs: List["ants.ANTsImage"] = []
             for c in range(num_channels):
-                mov_c = ants.from_numpy(
+                mov_c = _ants_from_numpy(
                     np.ascontiguousarray(channels_np[c], dtype=arr_dtype),
                     origin=moving_ref.origin,
                     spacing=moving_ref.spacing,
@@ -400,7 +437,7 @@ def _fallback_ants_apply_transforms(
 
         out_arr = np.empty((num_channels, *fixed.shape), dtype=arr_dtype)
         for c in range(num_channels):
-            mov_c = ants.from_numpy(
+            mov_c = _ants_from_numpy(
                 np.ascontiguousarray(channels_np[c], dtype=arr_dtype),
                 origin=moving_ref.origin,
                 spacing=moving_ref.spacing,
@@ -683,7 +720,7 @@ def apply_transforms_single(
         )
         if uniq.size == 0 or (uniq.size == 1 and float(uniq[0]) == float(defaultvalue)):
             fill_val = uniq[0] if uniq.size == 1 else defaultvalue
-            return ants.from_numpy(
+            return _ants_from_numpy(
                 np.full(fixed.shape, fill_val, dtype=out_dtype),
                 origin=fixed.origin,
                 spacing=fixed.spacing,
@@ -708,7 +745,7 @@ def apply_transforms_single(
         if np.any(outside):
             out_arr = out_arr.copy()
             out_arr[outside] = defaultvalue
-        return ants.from_numpy(
+        return _ants_from_numpy(
             out_arr,
             origin=fixed.origin,
             spacing=fixed.spacing,
@@ -765,7 +802,7 @@ def apply_transforms_single(
         out_nn = sampled.astype(nn_dtype, copy=True)
         if np.any(outside_nn):
             out_nn[outside_nn] = defaultvalue
-        return ants.from_numpy(
+        return _ants_from_numpy(
             out_nn,
             origin=fixed.origin,
             spacing=fixed.spacing,
