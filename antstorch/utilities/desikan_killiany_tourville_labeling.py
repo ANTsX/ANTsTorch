@@ -235,7 +235,7 @@ def desikan_killiany_tourville_labeling(t1,
     from ..utilities import preprocess_brain_image
     from ..utilities import brain_extraction
     from ..utilities import deep_atropos
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
     from ._resample_ops import (
         batch_apply_transforms_channels,
@@ -354,12 +354,12 @@ def desikan_killiany_tourville_labeling(t1,
     batchX[0, 0, :, :, :] = arr0
     batchX[1, 0, :, :, :] = np.flip(arr0, axis=0)
 
-    with torch.no_grad():
+    with inference_context(device):
         x = torch.from_numpy(batchX).to(device)  # N,C,D,H,W
         y_main, y_aux = unet_model(x)           # shapes: (N, C_out, D,H,W) and (N,1,D,H,W)
         # Move to CPU numpy for downstream ANTs ops
-        main_np = y_main.cpu().numpy() 
-        aux_np  = y_aux.cpu().numpy()
+        main_np = y_main.float().cpu().numpy()
+        aux_np = y_aux.float().cpu().numpy()
 
     labels_sorted = sorted((*dkt_lateral_labels, *dkt_left_labels))
     n_left = len(dkt_left_labels)

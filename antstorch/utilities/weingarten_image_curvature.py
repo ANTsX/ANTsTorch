@@ -237,6 +237,14 @@ def weingarten_image_curvature(
     elif isinstance(device, str):
         device = torch.device(device)
 
+    d_mat = np.asarray(image.direction, dtype=np.float64)
+    if d_mat.shape != (image.dimension, image.dimension) or not np.allclose(
+        d_mat.T @ d_mat, np.eye(image.dimension), atol=1e-3
+    ):
+        raise ValueError(
+            "image.direction must be orthonormal (no shear); resample to an orthonormal grid first."
+        )
+
     # Replicate 2D slice into a 3D volume matching ANTsPy/ITK conventions
     if image.dimension == 2:
         d = image.shape
@@ -259,18 +267,26 @@ def weingarten_image_curvature(
     # Process mask and 3-voxel border exclusion on full grid
     margin = 3
     if mask is not None:
-        if hasattr(mask, "numpy"):
+        if isinstance(mask, ants.ANTsImage):
+            if mask.shape != image.shape or not ants.image_physical_space_consistency(image, mask):
+                raise ValueError("mask physical space (origin/spacing/direction) and shape must match image.")
             mask_arr = mask.numpy() > 0
+        elif isinstance(mask, torch.Tensor):
+            mask_arr = mask.detach().cpu().numpy() > 0
+            if mask_arr.shape != image.shape:
+                raise ValueError(f"mask shape {mask_arr.shape} must match image shape {image.shape}.")
         else:
             mask_arr = np.asarray(mask) > 0
+            if mask_arr.shape != image.shape:
+                raise ValueError(f"mask shape {mask_arr.shape} must match image shape {image.shape}.")
 
         if image.dimension == 2:
             padded_mask = np.zeros_like(array, dtype=bool)
             for k in range(1, 7):
                 padded_mask[:, :, k] = mask_arr
-            mask_bool = padded_mask & (array > 0.0)
+            mask_bool = padded_mask
         else:
-            mask_bool = mask_arr & (array > 0.0)
+            mask_bool = mask_arr
     else:
         mask_bool = array > 0.0
 

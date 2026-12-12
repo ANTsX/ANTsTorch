@@ -232,6 +232,7 @@ def compute_jacobian_metrics(fixed_image, warp) -> dict:
     jac_arr = jac_ants.numpy()
 
     # Restrict to foreground mask
+    # intensity-mask: Jacobian foreground summary on benchmark target, no anatomy
     valid_mask = ants.get_mask(fixed_image).numpy() > 0
     if not np.any(valid_mask):
         valid_mask = np.ones_like(jac_arr, dtype=bool)

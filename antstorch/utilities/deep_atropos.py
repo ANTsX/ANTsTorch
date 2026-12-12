@@ -72,8 +72,9 @@ def deep_atropos(
     from ..utilities import get_antstorch_data as _get_antstorch_data
     from ..utilities import get_pretrained_network as _get_pretrained_network
     from ..utilities import brain_extraction as _brain_extraction
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
+    from ._resample_ops import apply_transforms_prefer_torch
     from .backend_ops import run_n4, run_registration
 
     if device is None:
@@ -180,10 +181,11 @@ def deep_atropos(
                         "fwdtransforms": list(template_transforms["fwdtransforms"]),
                         "invtransforms": list(template_transforms["invtransforms"]),
                     }
-                    warped_t1 = ants.apply_transforms(
+                    warped_t1 = apply_transforms_prefer_torch(
                         hcp_t1_template,
                         n4,
                         transformlist=reg["fwdtransforms"],
+                        device=device,
                         verbose=verbose,
                     )
                     preprocessed_images.append(warped_t1)
@@ -195,9 +197,13 @@ def deep_atropos(
                     preprocessed_images.append(reg['warpedmovout'])
             else:
                 n4 = n4 * t1_mask
-                n4 = ants.apply_transforms(hcp_t1_template, n4,
-                                           transformlist=reg['fwdtransforms'],
-                                           verbose=verbose)
+                n4 = apply_transforms_prefer_torch(
+                    hcp_t1_template,
+                    n4,
+                    transformlist=reg['fwdtransforms'],
+                    device=device,
+                    verbose=verbose,
+                )
                 preprocessed_images.append(n4)
             preprocessed_images[i] = ants.iMath_normalize(preprocessed_images[i])
     else:
@@ -262,7 +268,7 @@ def deep_atropos(
 
     octant_batch_size = 2
     batchX = np.empty((octant_batch_size, in_channels, *patch_size), dtype=np.float32)
-    with torch.no_grad():
+    with inference_context(device):
         for h0 in range(0, 8, octant_batch_size):
             b_len = min(octant_batch_size, 8 - h0)
             idx = 0
@@ -273,7 +279,7 @@ def deep_atropos(
                 batchX[:b_len, idx] = patches[h0 : h0 + b_len]
                 idx += 1
             xt = torch.from_numpy(batchX[:b_len]).to(device)
-            yt = model(xt).permute(0, 2, 3, 4, 1).detach().cpu().numpy()
+            yt = model(xt).float().permute(0, 2, 3, 4, 1).detach().cpu().numpy()
             predicted_data[h0 : h0 + b_len] = yt
 
     # ----------------------------
@@ -318,7 +324,7 @@ def deep_atropos(
                     fixed=input_images[0],
                     moving=recon_images[i],
                     transformlist=reg["invtransforms"],
-                    whichtoinvert=[True],
+                    whichtoinvert=[True] * len(reg["invtransforms"]),
                     interpolator="linear",
                     verbose=verbose,
                 )

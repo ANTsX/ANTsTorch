@@ -111,7 +111,7 @@ def t1_grader(image, device=None, verbose=False, backend=None):
     from ..utilities import get_pretrained_network
     from ..utilities import get_antstorch_data
     from ..architectures import create_resnet_model_3d
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
 
     if device is None:
@@ -210,7 +210,8 @@ def t1_grader(image, device=None, verbose=False, backend=None):
             grid = F.affine_grid(th_b, size=(bc, 1, *tpl_shape), align_corners=True)
             warped = grid_sample(mov_t.expand(bc, 1, -1, -1, -1), grid, mode="bilinear", padding_mode="zeros", align_corners=True)
             warped = warped + torch.randn_like(warped) * 0.01
-            preds_all.append(model(warped).cpu().numpy())
+            with inference_context(device):
+                preds_all.append(model(warped).float().cpu().numpy())
 
     preds_np = np.concatenate(preds_all, axis=0)
     preds_nums = np.dot(preds_np, score_nums)

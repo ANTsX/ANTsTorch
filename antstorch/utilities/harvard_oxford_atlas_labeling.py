@@ -107,7 +107,7 @@ def harvard_oxford_atlas_labeling(t1,
         get_pretrained_network,
         preprocess_brain_image,
     )
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
     from ._resample_ops import batch_apply_transforms_channels, relabel_segmentation_lut
 
@@ -210,14 +210,14 @@ def harvard_oxford_atlas_labeling(t1,
     batchX[0,:,:,:,0] = t1_preprocessed.iMath("Normalize").numpy()
     batchX[1,:,:,:,0] = np.flip(batchX[0,:,:,:,0], axis=0)
 
-    with torch.no_grad():
+    with inference_context(device):
         x = torch.from_numpy(np.transpose(batchX, (0, 4, 1, 2, 3))).float().to(device)  # NHWDC -> NCDHW
         out = unet_model(x)
         if isinstance(out, (list, tuple)):
-            main_np = out[0].detach().cpu().numpy()  # [N,C,D,H,W]
-            aux_np  = out[1].detach().cpu().numpy()  # [N,1,D,H,W]
+            main_np = out[0].float().detach().cpu().numpy()  # [N,C,D,H,W]
+            aux_np = out[1].float().detach().cpu().numpy()  # [N,1,D,H,W]
         else:
-            main_np = out.detach().cpu().numpy()
+            main_np = out.float().detach().cpu().numpy()
             aux_np = None
 
     labels = sorted((*hoa_lateral_labels, *hoa_lateral_left_labels))

@@ -793,6 +793,20 @@ def denoise_image(
         if mask is not None:
             mask_time_axis = 3 if is_ants_image else actual_time_axis
             if ants is not None and isinstance(mask, ants.ANTsImage):
+                if is_ants_image:
+                    if mask.shape[:3] != image.shape[:3] or not (
+                        (
+                            mask.dimension == image.dimension
+                            and ants.image_physical_space_consistency(image, mask)
+                        )
+                        or (
+                            mask.dimension != image.dimension
+                            and np.allclose(np.asarray(mask.origin)[:3], np.asarray(image.origin)[:3], atol=1e-4)
+                            and np.allclose(np.asarray(mask.spacing)[:3], np.asarray(image.spacing)[:3], atol=1e-4)
+                            and np.allclose(np.asarray(mask.direction)[:3, :3], np.asarray(image.direction)[:3, :3], atol=1e-4)
+                        )
+                    ):
+                        raise ValueError("mask physical space (origin/spacing/direction) and spatial shape must match image.")
                 if mask.dimension == 4:
                     m_raw = mask.view().T if hasattr(mask, "view") else np.transpose(mask.numpy(), (3, 2, 1, 0))
                     dyn_mask_txyz = m_raw if zero_copy_tzyx else np.moveaxis(mask.numpy(), 3, 0)
@@ -992,6 +1006,9 @@ def denoise_image(
     mask_t = None
     if mask is not None:
         if ants is not None and isinstance(mask, ants.ANTsImage):
+            if is_ants_image:
+                if mask.shape != image.shape or not ants.image_physical_space_consistency(image, mask):
+                    raise ValueError("mask physical space (origin/spacing/direction) and shape must match image.")
             if zero_copy_3d:
                 m_raw_3d = mask.view().T if hasattr(mask, "view") else mask.numpy().T
                 m_src_3d = m_raw_3d if (m_raw_3d.dtype == np.float32 and m_raw_3d.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(m_raw_3d, dtype=np.float32)

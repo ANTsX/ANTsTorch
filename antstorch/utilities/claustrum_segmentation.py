@@ -61,7 +61,7 @@ def claustrum_segmentation(t1,
     from ..architectures import create_sysu_media_unet_model_2d
     from ..utilities import get_pretrained_network
     from ..utilities import preprocess_brain_image
-    from ..utilities.device_manager import get_default_device
+    from ..utilities.device_manager import get_default_device, inference_context
 
     if device is None:
         device = get_default_device()
@@ -184,11 +184,11 @@ def claustrum_segmentation(t1,
     ################################
 
     def predict_batch(models, batch_X):
-        with torch.no_grad():
+        with inference_context(device):
             x = torch.from_numpy(batch_X).float().to(device)
-            prediction = models[0](x).cpu().numpy()
+            prediction = models[0](x).float().cpu().numpy()
             for i in range(1, len(models)):
-                prediction = prediction + models[i](x).cpu().numpy()
+                prediction = prediction + models[i](x).float().cpu().numpy()
         prediction = prediction / len(models)
         return prediction
 

@@ -134,6 +134,7 @@ def preprocess_brain_image(
     import torch
     from ..utilities import brain_extraction
     from ..utilities import get_antstorch_data  
+    from ._resample_ops import apply_transforms_prefer_torch
     from .backend_ops import run_n4, run_denoise, run_registration
     from ..utilities.device_manager import get_default_device
 
@@ -156,6 +157,10 @@ def preprocess_brain_image(
     # Brain extraction
     mask = None
     if brain_mask is not None:
+        if brain_mask.shape != preprocessed_image.shape or not ants.image_physical_space_consistency(
+            preprocessed_image, brain_mask
+        ):
+            raise ValueError("brain_mask physical space (origin/spacing/direction) and shape must match image.")
         mask = ants.threshold_image(ants.image_clone(brain_mask, pixeltype='float'), 0.5, 1e9, 1, 0)
     elif brain_extraction_modality is not None:
         if verbose:
@@ -182,16 +187,16 @@ def preprocess_brain_image(
                 fwdtransforms=list(template_transforms["fwdtransforms"]),
                 invtransforms=list(template_transforms["invtransforms"]),
             )
-            preprocessed_image = ants.apply_transforms(
+            preprocessed_image = apply_transforms_prefer_torch(
                 fixed=template_image, moving=preprocessed_image,
                 transformlist=transforms["fwdtransforms"], interpolator="linear",
-                singleprecision=True, verbose=verbose
+                singleprecision=True, device=device, verbose=verbose
             )
             if mask is not None:
-                mask = ants.apply_transforms(
+                mask = apply_transforms_prefer_torch(
                     fixed=template_image, moving=mask,
                     transformlist=transforms["fwdtransforms"],
-                    interpolator="genericLabel", singleprecision=True, verbose=verbose
+                    interpolator="genericLabel", singleprecision=True, device=device, verbose=verbose
                 )
         elif mask is None:
             registration = run_registration(
@@ -233,14 +238,14 @@ def preprocess_brain_image(
             transforms = dict(fwdtransforms=registration['fwdtransforms'],
                               invtransforms=registration['invtransforms'])
 
-            preprocessed_image = ants.apply_transforms(
+            preprocessed_image = apply_transforms_prefer_torch(
                 fixed=template_image, moving=preprocessed_image,
                 transformlist=registration['fwdtransforms'], interpolator="linear",
-                singleprecision=True, verbose=verbose
+                singleprecision=True, device=device, verbose=verbose
             )
-            mask = ants.apply_transforms(
+            mask = apply_transforms_prefer_torch(
                 fixed=template_image, moving=mask, transformlist=registration['fwdtransforms'],
-                interpolator="genericLabel", singleprecision=True, verbose=verbose
+                interpolator="genericLabel", singleprecision=True, device=device, verbose=verbose
             )
 
     # Do bias correction

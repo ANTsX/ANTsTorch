@@ -60,7 +60,13 @@ from .correlation import absolute_pearson_correlation
 
 from .schedulers import ParamSchedule, MultiParamScheduler, parse_schedules
 
-from .device_manager import set_default_device, get_default_device
+from .device_manager import (
+    set_default_device,
+    get_default_device,
+    set_inference_precision,
+    get_inference_precision,
+    inference_context,
+)
 from .backend_manager import set_default_backend, get_default_backend
 
 from .weingarten_image_curvature import weingarten_image_curvature
