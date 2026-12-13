@@ -7,6 +7,59 @@ import numpy as np
 import torch
 
 
+def _hoa_argmax_on_device(
+    warped_channels: np.ndarray,
+    hemi_left: np.ndarray,
+    hemi_right: np.ndarray,
+    labels: list | tuple,
+    left_set: set,
+    device: torch.device,
+) -> np.ndarray:
+    """Compute foreground-weighted left/right HOA argmax on ``device`` without 33 full-volume copies."""
+    vol_shape = hemi_left.shape
+    seg_idx = np.zeros(vol_shape, dtype=np.int32)
+    nx_tot = int(vol_shape[0])
+    plane_vox = max(1, int(vol_shape[1]) * int(vol_shape[2]))
+    slab_step = max(1, (4 * 1024 * 1024) // plane_vox)
+    n_base = len(labels)
+    with torch.no_grad():
+        for s0 in range(0, nx_tot, slab_step):
+            s1 = min(s0 + slab_step, nx_tot)
+            w_slab = torch.from_numpy(np.ascontiguousarray(warped_channels[:, s0:s1])).to(
+                device=device, dtype=torch.float32
+            )
+            hl_t = torch.from_numpy(np.ascontiguousarray(hemi_left[s0:s1])).to(
+                device=device, dtype=torch.float32
+            )
+            hr_t = torch.from_numpy(np.ascontiguousarray(hemi_right[s0:s1])).to(
+                device=device, dtype=torch.float32
+            )
+            fg_t = w_slab[n_base]
+            best_t = w_slab[0] * (1.0 - fg_t)
+            best_idx_t = torch.zeros(best_t.shape, dtype=torch.int32, device=device)
+            out_idx = 1
+            for i in range(1, n_base):
+                p_i = w_slab[i] * fg_t
+                if labels[i] in left_set:
+                    pl = p_i * hl_t
+                    win_l = pl > best_t
+                    best_t = torch.where(win_l, pl, best_t)
+                    best_idx_t = torch.where(win_l, out_idx, best_idx_t)
+                    pr = p_i * hr_t
+                    win_r = pr > best_t
+                    best_t = torch.where(win_r, pr, best_t)
+                    best_idx_t = torch.where(win_r, out_idx + 1, best_idx_t)
+                    out_idx += 2
+                else:
+                    win_m = p_i > best_t
+                    best_t = torch.where(win_m, p_i, best_t)
+                    best_idx_t = torch.where(win_m, out_idx, best_idx_t)
+                    out_idx += 1
+            seg_idx[s0:s1] = best_idx_t.cpu().numpy()
+            del w_slab, hl_t, hr_t, fg_t, best_t, best_idx_t
+    return seg_idx
+
+
 def harvard_oxford_atlas_labeling(t1,
                                   do_preprocessing=True,
                                   do_bias_correction=True,
@@ -15,7 +68,8 @@ def harvard_oxford_atlas_labeling(t1,
                                   hemi_mask=None,
                                   device=None,
                                   verbose=False,
-                                  backend=None):
+                                  backend=None,
+                                  return_probability_images: bool = True):
 
 
     """
@@ -253,8 +307,6 @@ def harvard_oxford_atlas_labeling(t1,
 
     prob_base = warped_channels[:n_base]
     fg_prob = warped_channels[n_base]
-    prob_base[0] *= 1.0 - fg_prob
-    prob_base[1:] *= fg_prob
 
     if hemi_mask is not None:
         bext = hemi_mask
@@ -266,6 +318,26 @@ def harvard_oxford_atlas_labeling(t1,
     left_set = set(hoa_lateral_left_labels)
 
     hoa_all_labels = sorted((*hoa_lateral_labels, *hoa_lateral_left_labels, *hoa_lateral_right_labels))
+    if not return_probability_images:
+        seg_idx = _hoa_argmax_on_device(
+            warped_channels, hemi_left, hemi_right, labels, left_set, device=device
+        )
+        del warped_channels, prob_base, fg_prob
+        hoa_seg_arr = relabel_segmentation_lut(seg_idx, hoa_all_labels, dtype=np.float32)
+        hoa_label_image = ants.from_numpy(
+            hoa_seg_arr,
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+        return_dict = {'segmentation_image' : hoa_label_image,
+                       'hemi_mask' : bext}
+        if t1_preprocessing is not None and 'template_transforms' in t1_preprocessing:
+            return_dict['template_transforms'] = t1_preprocessing['template_transforms']
+        return return_dict
+
+    prob_base[0] *= 1.0 - fg_prob
+    prob_base[1:] *= fg_prob
     all_probs_np = np.empty((len(hoa_all_labels), *t1.shape), dtype=np.float32)
     out_idx = 0
     for i, lab in enumerate(labels):

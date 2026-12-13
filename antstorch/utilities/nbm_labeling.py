@@ -237,9 +237,22 @@ def nbm_labeling(t1,
         tpl_seg = ants.image_read(get_antstorch_data("CIT168_basal_forebrain_adni"))
         tpl_seg_masked = ants.mask_image(tpl_seg, tpl_seg, center_of_mass_labels, binarize=True)
         com = tuple(float(c) for c in ants.get_center_of_mass(tpl_seg_masked))
-        return tpl, com
+        c_idx = np.round(ants.transform_physical_point_to_index(tpl, com))
+        for k in range(3):
+            c_idx[k] = min(max(c_idx[k], 0), int(tpl.shape[k]) - 1)
+        start_idx = (c_idx.astype(int) - (np.asarray(cropped_template_size) - 1) // 2).tolist()
+        crop_lo = tuple(max(0, int(start_idx[k])) for k in range(3))
+        crop_hi = tuple(min(int(tpl.shape[k]), int(start_idx[k] + cropped_template_size[k])) for k in range(3))
+        dst_lo = tuple(int(crop_lo[k] - start_idx[k]) for k in range(3))
+        patch_ref = ants.make_image(list(cropped_template_size))
+        patch_ref.set_spacing(tpl.spacing)
+        patch_ref.set_direction(tpl.direction)
+        patch_ref.set_origin(tuple(ants.transform_index_to_physical_point(tpl, start_idx)))
+        return tpl, com, crop_lo, crop_hi, dst_lo, patch_ref
 
-    template, center_of_mass = get_cached_data(("nbm_labeling_static_v1", which_template), _build_nbm_static_assets)
+    template, center_of_mass, _nbm_crop_lo, _nbm_crop_hi, _nbm_dst_lo, _nbm_patch_ref = get_cached_data(
+        ("nbm_labeling_static_v2", which_template, cropped_template_size), _build_nbm_static_assets
+    )
 
     ################################
     # Preprocess images
@@ -279,7 +292,20 @@ def nbm_labeling(t1,
 
     t1_preprocessed = _fast_rank_intensity(t1_preprocessed, device=device)
 
-    t1_cropped = crop_image_from_center_point(t1_preprocessed, center_of_mass, cropped_template_size)
+    if (
+        t1_preprocessed.shape == template.shape
+        and ants.image_physical_space_consistency(t1_preprocessed, template)
+    ):
+        crop_arr = np.zeros(cropped_template_size, dtype=np.float32)
+        src_sl = tuple(slice(_nbm_crop_lo[k], _nbm_crop_hi[k]) for k in range(3))
+        dst_sl = tuple(
+            slice(_nbm_dst_lo[k], _nbm_dst_lo[k] + (_nbm_crop_hi[k] - _nbm_crop_lo[k]))
+            for k in range(3)
+        )
+        crop_arr[dst_sl] = t1_preprocessed.numpy()[src_sl]
+        t1_cropped = ants.copy_image_info(_nbm_patch_ref, ants.from_numpy(crop_arr))
+    else:
+        t1_cropped = crop_image_from_center_point(t1_preprocessed, center_of_mass, cropped_template_size)
 
     ################################
     # Build model and load weights

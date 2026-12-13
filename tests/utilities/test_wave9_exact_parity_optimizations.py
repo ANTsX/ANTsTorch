@@ -1109,3 +1109,73 @@ def test_deep_flash_priors_cache_and_cropped_inverse_warp_zero_voxel_diff(tmp_pa
         )
     finally:
         _cache.clear_utility_caches()
+
+
+def test_hoa_argmax_on_device_and_nbm_slice_crop_exact_parity():
+    from antstorch.utilities.harvard_oxford_atlas_labeling import _hoa_argmax_on_device
+    from antstorch.utilities._cropping import crop_image_from_center_point
+
+    rng = np.random.default_rng(919)
+    hoa_lateral_labels = (0, 3, 4, 5, 6, 15, 24)
+    hoa_lateral_left_labels = (1, 7, 9, 11, 13, 16, 18, 20, 22, 25, 27, 29, 31)
+    hoa_lateral_right_labels = (2, 8, 10, 12, 14, 17, 19, 21, 23, 26, 28, 30, 32)
+    labels = sorted((*hoa_lateral_labels, *hoa_lateral_left_labels))
+    n_base = len(labels)
+    left_set = set(hoa_lateral_left_labels)
+    hoa_all_labels = sorted((*hoa_lateral_labels, *hoa_lateral_left_labels, *hoa_lateral_right_labels))
+
+    shape = (18, 16, 14)
+    warped = rng.uniform(0.0, 1.0, size=(n_base + 1, *shape)).astype(np.float32)
+    hemi_l = rng.uniform(0.0, 1.0, size=shape).astype(np.float32)
+    hemi_r = (1.0 - hemi_l).astype(np.float32)
+
+    seg_fast = _hoa_argmax_on_device(
+        warped, hemi_l, hemi_r, labels, left_set, device=torch.device("cpu")
+    )
+
+    prob_base = warped[:n_base].copy()
+    fg_prob = warped[n_base].copy()
+    prob_base[0] *= 1.0 - fg_prob
+    prob_base[1:] *= fg_prob
+    all_probs_np = np.empty((len(hoa_all_labels), *shape), dtype=np.float32)
+    out_idx = 0
+    for i, lab in enumerate(labels):
+        if lab in left_set:
+            all_probs_np[out_idx] = prob_base[i] * hemi_l
+            all_probs_np[out_idx + 1] = prob_base[i] * hemi_r
+            out_idx += 2
+        else:
+            all_probs_np[out_idx] = prob_base[i]
+            out_idx += 1
+    seg_ref = np.argmax(all_probs_np, axis=0)
+    np.testing.assert_array_equal(seg_fast, seg_ref)
+
+    # Verify integer slice crop matches crop_image_from_center_point bit-for-bit on same grid
+    tpl_arr = rng.uniform(0.0, 1.0, size=(32, 34, 30)).astype(np.float32)
+    tpl = ants.from_numpy(tpl_arr, origin=(-15.0, -18.0, -12.0), spacing=(0.7, 0.7, 0.7))
+    com = (-2.1, -3.5, 0.7)
+    patch_sz = (16, 14, 12)
+    ref_crop = crop_image_from_center_point(tpl, com, patch_sz)
+
+    c_idx = np.round(ants.transform_physical_point_to_index(tpl, com))
+    for k in range(3):
+        c_idx[k] = min(max(c_idx[k], 0), int(tpl.shape[k]) - 1)
+    start_idx = (c_idx.astype(int) - (np.asarray(patch_sz) - 1) // 2).tolist()
+    crop_lo = tuple(max(0, int(start_idx[k])) for k in range(3))
+    crop_hi = tuple(min(int(tpl.shape[k]), int(start_idx[k] + patch_sz[k])) for k in range(3))
+    dst_lo = tuple(int(crop_lo[k] - start_idx[k]) for k in range(3))
+    crop_arr = np.zeros(patch_sz, dtype=np.float32)
+    src_sl = tuple(slice(crop_lo[k], crop_hi[k]) for k in range(3))
+    dst_sl = tuple(slice(dst_lo[k], dst_lo[k] + (crop_hi[k] - crop_lo[k])) for k in range(3))
+    crop_arr[dst_sl] = tpl.numpy()[src_sl]
+    assert ants.image_physical_space_consistency(
+        ref_crop,
+        ants.from_numpy(
+            crop_arr,
+            origin=tuple(ants.transform_index_to_physical_point(tpl, start_idx)),
+            spacing=tpl.spacing,
+            direction=tpl.direction,
+        ),
+    )
+    np.testing.assert_array_equal(crop_arr, ref_crop.numpy())
+

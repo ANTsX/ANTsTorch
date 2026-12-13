@@ -612,8 +612,9 @@ kernel void direct_invert_update_state_3d(
         return;
     }
 
-    float clip_threshold = eps * state[0];
     float sn = snorm[idx];
+    if (sn == 0.0f) return;
+    float clip_threshold = eps * state[0];
     float denom = sn < 1e-10f ? 1e-10f : sn;
     float clip_scale = (sn > clip_threshold) ? (clip_threshold / denom) : 1.0f;
     float factor = eps * clip_scale;
@@ -652,9 +653,28 @@ kernel void direct_advect_3d(
     int iy = int(t1 % ny);
     int iz = int(t1 / ny);
 
+    float act = active[idx];
     float ivx = inv_field[idx];
     float ivy = inv_field[n_vox + idx];
     float ivz = inv_field[2 * n_vox + idx];
+
+    bool zero_adv = (act == 0.0f) && (ivx == 0.0f) && (ivy == 0.0f) && (ivz == 0.0f) &&
+                    (inv_inc[idx] == 0.0f) && (inv_inc[n_vox + idx] == 0.0f) && (inv_inc[2 * n_vox + idx] == 0.0f);
+    if (zero_adv) {
+        warped_white_out[idx] = white_prob[idx];
+        if (point == 0) {
+            hit[idx] = 0.0f;
+            thickness[idx] = 0.0f;
+            total[idx] = 0.0f;
+            integrated[idx] = 0.0f;
+            integrated[n_vox + idx] = 0.0f;
+            integrated[2 * n_vox + idx] = 0.0f;
+            velocity[idx] = 0.0f;
+            velocity[n_vox + idx] = 0.0f;
+            velocity[2 * n_vox + idx] = 0.0f;
+        }
+        return;
+    }
 
     float cgx = float(ix) + m_vox_inv_sp[0] * ivx + m_vox_inv_sp[1] * ivy + m_vox_inv_sp[2] * ivz;
     float cgy = float(iy) + m_vox_inv_sp[3] * ivx + m_vox_inv_sp[4] * ivy + m_vox_inv_sp[5] * ivz;
@@ -673,7 +693,6 @@ kernel void direct_advect_3d(
 
     warped_white_out[idx] = sample_border_1ch_msl(white_prob, igx, igy, igz, int(nz), int(ny), int(nx));
 
-    float act = active[idx];
     if (point == 0) {
         float ux = integrated[idx];
         float uy = integrated[n_vox + idx];
@@ -732,11 +751,11 @@ kernel void direct_grad_force_3d(
     if (long(tid) < n_vox) {
         long idx = long(tid);
         float gm = gray_mask[idx];
-        float ww = warped_white[idx];
-        float gp = gray_prob[idx];
-        float delta = ww - gp;
 
         if (gm != 0.0f) {
+            float ww = warped_white[idx];
+            float gp = gray_prob[idx];
+            float delta = ww - gp;
             local_e = abs_f32_msl(delta) * gm;
 
             int ix = int(idx % nx);
@@ -786,8 +805,13 @@ kernel void direct_grad_force_3d(
             fwd_inc[idx] += sanitize_nan_inf_msl(gx * speed);
             fwd_inc[n_vox + idx] += sanitize_nan_inf_msl(gy * speed);
             fwd_inc[2 * n_vox + idx] += sanitize_nan_inf_msl(gz * speed);
-        } else if (!isfinite(delta)) {
-            local_e = abs_f32_msl(delta) * gm;
+        } else {
+            float ww = warped_white[idx];
+            float gp = gray_prob[idx];
+            float delta = ww - gp;
+            if (!isfinite(delta)) {
+                local_e = abs_f32_msl(delta) * gm;
+            }
         }
     }
 
@@ -1392,9 +1416,10 @@ extern "C" __global__ void direct_invert_update_state_3d(
         return;
     }
 
+    float sn = snorm[tid];
+    if (sn == 0.0f) return;
     float eps = (float)eps_d;
     float clip_threshold = eps * state[0];
-    float sn = snorm[tid];
     float denom = sn < 1e-10f ? 1e-10f : sn;
     float clip_scale = (sn > clip_threshold) ? (clip_threshold / denom) : 1.0f;
     float factor = eps * clip_scale;
@@ -1432,9 +1457,28 @@ extern "C" __global__ void direct_advect_3d(
     int iy = (int)(t1 % ny);
     int iz = (int)(t1 / ny);
 
+    float act = active[tid];
     float ivx = inv_field[tid];
     float ivy = inv_field[n_vox + tid];
     float ivz = inv_field[2 * n_vox + tid];
+
+    bool zero_adv = (act == 0.0f) && (ivx == 0.0f) && (ivy == 0.0f) && (ivz == 0.0f) &&
+                    (inv_inc[tid] == 0.0f) && (inv_inc[n_vox + tid] == 0.0f) && (inv_inc[2 * n_vox + tid] == 0.0f);
+    if (zero_adv) {
+        warped_white_out[tid] = white_prob[tid];
+        if (point == 0) {
+            hit[tid] = 0.0f;
+            thickness[tid] = 0.0f;
+            total[tid] = 0.0f;
+            integrated[tid] = 0.0f;
+            integrated[n_vox + tid] = 0.0f;
+            integrated[2 * n_vox + tid] = 0.0f;
+            velocity[tid] = 0.0f;
+            velocity[n_vox + tid] = 0.0f;
+            velocity[2 * n_vox + tid] = 0.0f;
+        }
+        return;
+    }
 
     float cgx = (float)ix + m_vox_inv_sp[0] * ivx + m_vox_inv_sp[1] * ivy + m_vox_inv_sp[2] * ivz;
     float cgy = (float)iy + m_vox_inv_sp[3] * ivx + m_vox_inv_sp[4] * ivy + m_vox_inv_sp[5] * ivz;
@@ -1453,7 +1497,6 @@ extern "C" __global__ void direct_advect_3d(
 
     warped_white_out[tid] = sample_border_1ch_cuda(white_prob, igx, igy, igz, nz, ny, nx);
 
-    float act = active[tid];
     if (point == 0) {
         float ux = integrated[tid];
         float uy = integrated[n_vox + tid];
@@ -1894,7 +1937,7 @@ def fused_direct_invert_3d(
                 block=(_BLOCK_SIZE, 1, 1),
                 args=[v, err_buf, snorm_buf, state_buf, nz, ny, nx, float(epsilon)],
             )
-        if iteration in (3, 7, 11) and (iteration + 1 < iterations):
+        if (iteration in (1, 3, 7, 11) and (iteration + 1 < iterations)):
             if float(state_buf[2].item()) < 0.5:
                 break
 
