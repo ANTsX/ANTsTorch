@@ -183,6 +183,30 @@ void host_conv1d_3d_cf(
     }
 }
 
+void host_conv1d_3d_cf_tiled_x(
+    int n_blocks, const float* src, const float* w, float* dst,
+    int bc, int nz, int ny, int nx, int radius
+) {
+    BlockPool256::instance().run_blocks(n_blocks, [&](int b, int t) {
+        blockDim = {256, 1, 1};
+        blockIdx = {b, 0, 0};
+        threadIdx = {t, 0, 0};
+        conv1d_3d_cf_tiled_x(src, w, dst, bc, nz, ny, nx, radius);
+    });
+}
+
+void host_conv1d_3d_cf_tiled_yz(
+    int n_blocks, const float* src, const float* w, float* dst,
+    int bc, int nz, int ny, int nx, int radius, int axis
+) {
+    BlockPool256::instance().run_blocks(n_blocks, [&](int b, int t) {
+        blockDim = {256, 1, 1};
+        blockIdx = {b, 0, 0};
+        threadIdx = {t, 0, 0};
+        conv1d_3d_cf_tiled_yz(src, w, dst, bc, nz, ny, nx, radius, axis);
+    });
+}
+
 void host_conv1d_3d_cl(
     int n_blocks, const float* src, const float* w, float* dst,
     int batch, int nz, int ny, int nx, int channels, int radius, int axis
@@ -428,6 +452,8 @@ def compiled_cuda_shim(tmp_path_factory):
 
     lib.host_conv1d_3d_cf.argtypes = [c_i, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_i, c_i, c_i]
     lib.host_conv1d_3d_cl.argtypes = [c_i, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_i, c_i, c_i, c_i]
+    lib.host_conv1d_3d_cf_tiled_x.argtypes = [c_i, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_i, c_i]
+    lib.host_conv1d_3d_cf_tiled_yz.argtypes = [c_i, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_i, c_i, c_i]
     lib.host_direct_invert_residual_3d.argtypes = [c_i, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i]
     lib.host_direct_invert_update_3d.argtypes = [c_i, f_ptr, f_ptr, f_ptr, c_i, c_i, c_i, c_d, c_d]
     lib.host_direct_invert_residual_guarded_3d.argtypes = [

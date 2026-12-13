@@ -5,6 +5,92 @@ import ants
 from ._resample_ops import apply_transforms_prefer_torch
 from .backend_ops import run_n4, run_registration, run_kelly_kapowski
 
+
+def _cerebellum_fast_native_region_warp(
+    *,
+    t1: ants.ANTsImage,
+    t1_cerebellum_template: ants.ANTsImage,
+    decrop_dst_slices: tuple,
+    decrop_src_slices: tuple,
+    fg_crop: np.ndarray | None,
+    avg_region: np.ndarray,
+    cerebellum_probability_image: ants.ANTsImage | None,
+    invtransforms: list,
+    whichtoinvert: list,
+    region_labels: tuple,
+    batch_apply_fn,
+    relabel_lut_fn,
+    device,
+) -> tuple:
+    """Bit-exact cerebellum posterior-fossa bbox warp when tissue/prob outputs are off."""
+    tpl_shape = tuple(int(s) for s in t1_cerebellum_template.shape)
+
+    if fg_crop is not None:
+        dec_m0 = np.zeros((1, *tpl_shape), dtype=np.float32)
+        dec_m0[(slice(None), *decrop_dst_slices)] = fg_crop[(None, *decrop_src_slices)]
+        cer_prob_np = batch_apply_fn(
+            fixed=t1,
+            moving_ref=t1_cerebellum_template,
+            channels_xyz=dec_m0,
+            transformlist=invtransforms,
+            whichtoinvert=whichtoinvert,
+            device=device,
+        )[0]
+        del dec_m0
+        cer_prob_img = ants.from_numpy(
+            np.ascontiguousarray(cer_prob_np),
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+    else:
+        assert cerebellum_probability_image is not None
+        cer_prob_img = cerebellum_probability_image
+        cer_prob_np = cer_prob_img.numpy().astype(np.float32, copy=False)
+
+    pos_mask = cer_prob_np > 0.0
+    cer_bbox_list = []
+    for ax in range(3):
+        other = tuple(i for i in range(3) if i != ax)
+        idx = np.flatnonzero(np.any(pos_mask, axis=other))
+        if idx.size == 0:
+            empty_seg = ants.from_numpy(
+                np.zeros(t1.shape, dtype=np.float32),
+                origin=t1.origin,
+                spacing=t1.spacing,
+                direction=t1.direction,
+            )
+            return cer_prob_img, empty_seg
+        cer_bbox_list.append(slice(int(idx[0]), int(idx[-1]) + 1))
+    cer_bbox = (cer_bbox_list[0], cer_bbox_list[1], cer_bbox_list[2])
+
+    dec_m2 = np.zeros((avg_region.shape[0], *tpl_shape), dtype=np.float32)
+    dec_m2[(slice(None), *decrop_dst_slices)] = avg_region[(slice(None), *decrop_src_slices)]
+    reg_box = batch_apply_fn(
+        fixed=t1,
+        moving_ref=t1_cerebellum_template,
+        channels_xyz=dec_m2,
+        transformlist=invtransforms,
+        whichtoinvert=whichtoinvert,
+        device=device,
+        fixed_bbox=cer_bbox,
+    )
+    del dec_m2
+    cp_box = cer_prob_np[cer_bbox]
+    reg_box[0] *= 1.0 - cp_box
+    reg_box[1:] *= cp_box
+    fg_sum = np.sum(reg_box[1:], axis=0)
+    box_idx = np.where(fg_sum > reg_box[0], np.argmax(reg_box[1:], axis=0) + 1, 0)
+    region_seg_arr = np.zeros(t1.shape, dtype=np.float32)
+    region_seg_arr[cer_bbox] = relabel_lut_fn(box_idx, region_labels, dtype=np.float32)
+    region_seg = ants.from_numpy(
+        region_seg_arr,
+        origin=t1.origin,
+        spacing=t1.spacing,
+        direction=t1.direction,
+    )
+    return cer_prob_img, region_seg
+
 def cerebellum_morphology(t1,
                           cerebellum_mask=None,
                           brain_mask=None,
@@ -299,10 +385,17 @@ def cerebellum_morphology(t1,
     image_size     = (240, 144, 144)
 
     cerebellum_probability_image = None
+    fg_crop_m0 = None
+    avg_region_m2 = None
     decropped_m0 = None
     decropped_m1 = None
     decropped_m2 = None
     which_priors = None
+    use_fast_region_only = (
+        not do_tissue_segmentation
+        and not return_probability_images
+        and not compute_thickness_image
+    )
 
     def _decrop_channels_to_cerebellum_space(channels_arr: np.ndarray) -> np.ndarray:
         out = np.zeros((channels_arr.shape[0], *t1_cerebellum_template.shape), dtype=np.float32)
@@ -410,6 +503,7 @@ def cerebellum_morphology(t1,
         if m == 0:
             # Foreground channel is index 1 in labels (0,1)
             fg_crop = 0.5 * (prob[0, 1] + np.flip(prob[1, 1], axis=0))
+            fg_crop_m0 = fg_crop
             decropped_m0 = _decrop_channels_to_cerebellum_space(fg_crop[None, ...])
             mask_cer_arr = ((decropped_m0[0] >= 0.5) & (decropped_m0[0] <= 1.0)).astype(np.float32)
             t1_preprocessed_mask_in_cerebellum_space = ants.from_numpy(
@@ -418,6 +512,8 @@ def cerebellum_morphology(t1,
                 spacing=t1_cerebellum_template.spacing,
                 direction=t1_cerebellum_template.direction,
             )
+            if use_fast_region_only:
+                decropped_m0 = None
         elif m == 1:
             avg_tissue = 0.5 * (prob[0] + np.flip(prob[1], axis=1))
             decropped_m1 = _decrop_channels_to_cerebellum_space(avg_tissue)
@@ -426,7 +522,34 @@ def cerebellum_morphology(t1,
             prob_flip = prob[1].copy()
             prob_flip[1:13], prob_flip[13:25] = prob[1, 13:25].copy(), prob[1, 1:13].copy()
             avg_region = 0.5 * (prob[0] + np.flip(prob_flip, axis=1))
-            decropped_m2 = _decrop_channels_to_cerebellum_space(avg_region)
+            if use_fast_region_only:
+                avg_region_m2 = avg_region
+            else:
+                decropped_m2 = _decrop_channels_to_cerebellum_space(avg_region)
+
+    if use_fast_region_only and avg_region_m2 is not None:
+        cerebellum_probability_image, region_segmentation = _cerebellum_fast_native_region_warp(
+            t1=t1,
+            t1_cerebellum_template=t1_cerebellum_template,
+            decrop_dst_slices=decrop_dst_slices,
+            decrop_src_slices=decrop_src_slices,
+            fg_crop=fg_crop_m0 if start_m == 0 else None,
+            avg_region=avg_region_m2,
+            cerebellum_probability_image=cerebellum_probability_image,
+            invtransforms=template_transforms['invtransforms'],
+            whichtoinvert=whichtoinvert,
+            region_labels=region_labels,
+            batch_apply_fn=batch_apply_transforms_channels,
+            relabel_lut_fn=relabel_segmentation_lut,
+            device=device,
+        )
+        return {
+            'cerebellum_probability_image': cerebellum_probability_image,
+            'parcellation_segmentation_image': region_segmentation,
+            'parcellation_probability_images': None,
+            'tissue_segmentation_image': None,
+            'tissue_probability_images': None,
+        }
 
     ################################
     # Single-pass batched warp back to native T1 space + vectorized LUT relabeling

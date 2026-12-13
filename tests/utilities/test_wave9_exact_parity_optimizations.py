@@ -1179,3 +1179,145 @@ def test_hoa_argmax_on_device_and_nbm_slice_crop_exact_parity():
     )
     np.testing.assert_array_equal(crop_arr, ref_crop.numpy())
 
+
+def test_tiled_conv1d_3d_cf_msl_and_cerebellum_subgrid_bbox_exact_parity(tmp_path):
+    from tests.direct.test_direct_fused_kernels import _translate_msl_for_host_cpp
+    from antstorch.utilities.cerebellum_morphology import _cerebellum_fast_native_region_warp
+    from antstorch.utilities._resample_ops import relabel_segmentation_lut
+
+    # 1. Host C++17 compile & bit-exact parity of conv1d_3d_cf_tiled_x and conv1d_3d_cf_tiled_yz vs conv1d_3d_cf
+    clang = shutil.which("clang++") or shutil.which("g++")
+    if clang is not None:
+        base_cpp = _translate_msl_for_host_cpp(_kernels._MSL_SOURCE)
+        wrappers = r"""
+extern "C" {
+void msl_conv1d_ref(
+    long total, const float* src, const float* w, float* dst,
+    long bc, long nz, long ny, long nx, long radius, long axis
+) {
+    for (uint t = 0; t < uint(total); ++t) {
+        conv1d_3d_cf(src, w, dst, bc, nz, ny, nx, radius, axis, t);
+    }
+}
+void msl_conv1d_tiled_x(
+    int n_groups, const float* src, const float* w, float* dst,
+    long bc, long nz, long ny, long nx, long radius
+) {
+    msl_shim::BlockPool256::instance().run_blocks(n_groups, [&](int b, int l) {
+        conv1d_3d_cf_tiled_x(src, w, dst, bc, nz, ny, nx, radius, uint(b * 256 + l), uint(l));
+    });
+}
+void msl_conv1d_tiled_yz(
+    int n_groups, const float* src, const float* w, float* dst,
+    long bc, long nz, long ny, long nx, long radius, long axis
+) {
+    msl_shim::BlockPool256::instance().run_blocks(n_groups, [&](int b, int l) {
+        conv1d_3d_cf_tiled_yz(src, w, dst, bc, nz, ny, nx, radius, axis, uint(b * 256 + l), uint(l));
+    });
+}
+}
+"""
+        cpp_p = tmp_path / "tiled_conv_shim.cpp"
+        so_p = tmp_path / "tiled_conv_shim.so"
+        cpp_p.write_text(base_cpp + wrappers)
+        subprocess.run(
+            [clang, "-std=c++17", "-O2", "-shared", "-fPIC", str(cpp_p), "-o", str(so_p)],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so_p))
+        rng = np.random.default_rng(2026)
+        bc, nz, ny, nx, r = 2, 19, 37, 269, 6
+        src = rng.standard_normal((bc, nz, ny, nx)).astype(np.float32)
+        w = rng.uniform(0.05, 0.3, size=(2 * r + 1,)).astype(np.float32)
+        w /= w.sum()
+        p_src = src.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        p_w = w.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        for ax in (0, 1, 2):
+            dst_ref = np.empty_like(src)
+            dst_til = np.empty_like(src)
+            lib.msl_conv1d_ref(
+                ctypes.c_long(src.size), p_src, p_w,
+                dst_ref.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_long(bc), ctypes.c_long(nz), ctypes.c_long(ny), ctypes.c_long(nx),
+                ctypes.c_long(r), ctypes.c_long(ax),
+            )
+            if ax == 2:
+                ng = bc * nz * ny * ((nx + 255) // 256)
+                lib.msl_conv1d_tiled_x(
+                    ctypes.c_int(ng), p_src, p_w,
+                    dst_til.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_long(bc), ctypes.c_long(nz), ctypes.c_long(ny), ctypes.c_long(nx),
+                    ctypes.c_long(r),
+                )
+            else:
+                ntx = (nx + 31) // 32
+                ng = (bc * nz * ((ny + 7) // 8) * ntx) if ax == 1 else (bc * ny * ((nz + 7) // 8) * ntx)
+                lib.msl_conv1d_tiled_yz(
+                    ctypes.c_int(ng), p_src, p_w,
+                    dst_til.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_long(bc), ctypes.c_long(nz), ctypes.c_long(ny), ctypes.c_long(nx),
+                    ctypes.c_long(r), ctypes.c_long(ax),
+                )
+            np.testing.assert_array_equal(dst_til, dst_ref)
+
+    # 2. Bit-exact parity of _cerebellum_fast_native_region_warp vs full-template 26-channel warp
+    rng2 = np.random.default_rng(77)
+    t1_arr = rng2.uniform(0.0, 100.0, size=(36, 40, 34)).astype(np.float32)
+    t1 = ants.from_numpy(t1_arr, origin=(-18.0, -20.0, -17.0), spacing=(1.0, 1.0, 1.0), direction=_make_oblique_dir())
+    cer_tpl = ants.from_numpy(
+        np.zeros((32, 44, 44), dtype=np.float32),
+        origin=(-16.0, -22.0, -22.0),
+        spacing=(0.8, 0.8, 0.8),
+    )
+    dst_sl = (slice(0, 32), slice(10, 34), slice(10, 34))
+    src_sl = (slice(2, 34), slice(0, 24), slice(0, 24))
+    fg_crop = np.zeros((36, 24, 24), dtype=np.float32)
+    fg_crop[8:28, 4:20, 4:20] = rng2.uniform(0.4, 0.99, size=(20, 16, 16)).astype(np.float32)
+    region_labels = (0, *list(range(1, 13)), *list(range(101, 113)))
+    avg_region = rng2.uniform(0.01, 1.0, size=(len(region_labels), 36, 24, 24)).astype(np.float32)
+    avg_region /= avg_region.sum(axis=0, keepdims=True)
+
+    aff_path = str(tmp_path / "id.mat")
+    tx = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
+    ants.write_transform(tx, aff_path)
+
+    cer_prob_fast, reg_seg_fast = _cerebellum_fast_native_region_warp(
+        t1=t1,
+        t1_cerebellum_template=cer_tpl,
+        decrop_dst_slices=dst_sl,
+        decrop_src_slices=src_sl,
+        fg_crop=fg_crop,
+        avg_region=avg_region,
+        cerebellum_probability_image=None,
+        invtransforms=[aff_path],
+        whichtoinvert=[True],
+        region_labels=region_labels,
+        batch_apply_fn=batch_apply_transforms_channels,
+        relabel_lut_fn=relabel_segmentation_lut,
+        device=torch.device("cpu"),
+    )
+
+    dec_m0 = np.zeros((1, *cer_tpl.shape), dtype=np.float32)
+    dec_m0[(slice(None), *dst_sl)] = fg_crop[(None, *src_sl)]
+    dec_m2 = np.zeros((len(region_labels), *cer_tpl.shape), dtype=np.float32)
+    dec_m2[(slice(None), *dst_sl)] = avg_region[(slice(None), *src_sl)]
+    warped_ref = batch_apply_transforms_channels(
+        fixed=t1,
+        moving_ref=cer_tpl,
+        channels_xyz=np.concatenate([dec_m0, dec_m2], axis=0),
+        transformlist=[aff_path],
+        whichtoinvert=[True],
+        device=torch.device("cpu"),
+    )
+    cp_ref = warped_ref[0]
+    rp_ref = warped_ref[1:].copy()
+    rp_ref[0] *= 1.0 - cp_ref
+    rp_ref[1:] *= cp_ref
+    fg_s = np.sum(rp_ref[1:], axis=0)
+    idx_ref = np.where(fg_s > rp_ref[0], np.argmax(rp_ref[1:], axis=0) + 1, 0)
+    seg_ref = relabel_segmentation_lut(idx_ref, region_labels, dtype=np.float32)
+
+    np.testing.assert_array_equal(cer_prob_fast.numpy(), cp_ref)
+    np.testing.assert_array_equal(reg_seg_fast.numpy(), seg_ref)
+
+

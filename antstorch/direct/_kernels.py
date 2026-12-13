@@ -242,6 +242,155 @@ kernel void conv1d_3d_cf(
     dst[tid] = acc;
 }
 
+[[max_total_threads_per_threadgroup(256)]]
+kernel void conv1d_3d_cf_tiled_x(
+    const device float* src,
+    const device float* weights,
+    device float* dst,
+    constant long& bc,
+    constant long& nz,
+    constant long& ny,
+    constant long& nx,
+    constant long& radius,
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float s_w[49];
+    threadgroup float s_row[304];
+
+    int r = int(radius);
+    int n_x = int(nx);
+    long n_rows = bc * nz * ny;
+    long n_tiles_x = (nx + 255) / 256;
+    long gid = long(tid >> 8u);
+    long row = (n_tiles_x > 0) ? (gid / n_tiles_x) : n_rows;
+    int tile_x0 = (n_tiles_x > 0) ? int(gid % n_tiles_x) * 256 : 0;
+
+    int tap_len = 2 * r + 1;
+    if (int(lid) < tap_len) {
+        s_w[lid] = weights[lid];
+    }
+    if (row < n_rows && n_x > 0) {
+        long row_base = row * nx;
+        int span = 256 + 2 * r;
+        for (int i = int(lid); i < span; i += 256) {
+            int gx = tile_x0 - r + i;
+            int cx = gx < 0 ? 0 : (gx >= n_x ? n_x - 1 : gx);
+            s_row[i] = src[row_base + cx];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int ix = tile_x0 + int(lid);
+    if (row < n_rows && ix < n_x) {
+        float acc = 0.0f;
+        int center = int(lid) + r;
+        for (int k = -r; k <= r; ++k) {
+            acc += s_w[k + r] * s_row[center + k];
+        }
+        dst[row * nx + ix] = acc;
+    }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void conv1d_3d_cf_tiled_yz(
+    const device float* src,
+    const device float* weights,
+    device float* dst,
+    constant long& bc,
+    constant long& nz,
+    constant long& ny,
+    constant long& nx,
+    constant long& radius,
+    constant long& axis,
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup float s_w[49];
+    threadgroup float s_tile[56 * 33];
+
+    int r = int(radius);
+    int n_z = int(nz);
+    int n_y = int(ny);
+    int n_x = int(nx);
+    int lx = int(lid & 31u);
+    int la = int(lid >> 5u);
+
+    int tap_len = 2 * r + 1;
+    if (int(lid) < tap_len) {
+        s_w[lid] = weights[lid];
+    }
+
+    long gid = long(tid >> 8u);
+    long n_tiles_x = (nx + 31) / 32;
+    long plane = ny * nx;
+
+    if (axis == 1) {
+        long n_tiles_a = (ny + 7) / 8;
+        long n_outer = bc * nz;
+        long tx = (n_tiles_x > 0) ? (gid % n_tiles_x) : 0;
+        long tmp = (n_tiles_x > 0) ? (gid / n_tiles_x) : n_outer * n_tiles_a;
+        long ta = (n_tiles_a > 0) ? (tmp % n_tiles_a) : 0;
+        long bz = (n_tiles_a > 0) ? (tmp / n_tiles_a) : n_outer;
+        int ix = int(tx) * 32 + lx;
+        int iy0 = int(ta) * 8;
+        if (bz < n_outer && ix < n_x && n_y > 0) {
+            long p_base = bz * plane + ix;
+            int span = 8 + 2 * r;
+            for (int rl = la; rl < span; rl += 8) {
+                int gy = iy0 - r + rl;
+                int cy = gy < 0 ? 0 : (gy >= n_y ? n_y - 1 : gy);
+                s_tile[rl * 33 + lx] = src[p_base + long(cy) * nx];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int iy = iy0 + la;
+        if (bz < n_outer && ix < n_x && iy < n_y) {
+            float acc = 0.0f;
+            int center = la + r;
+            for (int k = -r; k <= r; ++k) {
+                acc += s_w[k + r] * s_tile[(center + k) * 33 + lx];
+            }
+            dst[bz * plane + long(iy) * nx + ix] = acc;
+        }
+    } else {
+        long n_tiles_a = (nz + 7) / 8;
+        long n_outer = bc * ny;
+        long tx = (n_tiles_x > 0) ? (gid % n_tiles_x) : 0;
+        long tmp = (n_tiles_x > 0) ? (gid / n_tiles_x) : n_outer * n_tiles_a;
+        long ta = (n_tiles_a > 0) ? (tmp % n_tiles_a) : 0;
+        long outer = (n_tiles_a > 0) ? (tmp / n_tiles_a) : n_outer;
+        int ix = int(tx) * 32 + lx;
+        int iz0 = int(ta) * 8;
+        long vol = nz * plane;
+        if (outer < n_outer && ix < n_x && n_z > 0) {
+            long b = outer / ny;
+            long iy = outer % ny;
+            long c_base = b * vol + iy * nx + ix;
+            int span = 8 + 2 * r;
+            for (int rl = la; rl < span; rl += 8) {
+                int gz = iz0 - r + rl;
+                int cz = gz < 0 ? 0 : (gz >= n_z ? n_z - 1 : gz);
+                s_tile[rl * 33 + lx] = src[c_base + long(cz) * plane];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int iz = iz0 + la;
+        if (outer < n_outer && ix < n_x && iz < n_z) {
+            long b = outer / ny;
+            long iy = outer % ny;
+            float acc = 0.0f;
+            int center = la + r;
+            for (int k = -r; k <= r; ++k) {
+                acc += s_w[k + r] * s_tile[(center + k) * 33 + lx];
+            }
+            dst[b * vol + long(iz) * plane + iy * nx + ix] = acc;
+        }
+    }
+}
+
 kernel void conv1d_3d_cl(
     const device float* src,
     const device float* weights,
@@ -1053,6 +1202,144 @@ extern "C" __global__ void conv1d_3d_cf(
     dst[tid] = acc;
 }
 
+extern "C" __global__ void conv1d_3d_cf_tiled_x(
+    const float* __restrict__ src,
+    const float* __restrict__ weights,
+    float* __restrict__ dst,
+    int bc,
+    int nz,
+    int ny,
+    int nx,
+    int radius
+) {
+    __shared__ float s_w[49];
+    __shared__ float s_row[304];
+
+    int lid = (int)threadIdx.x;
+    long long gid = (long long)blockIdx.x;
+    long long n_rows = (long long)bc * (long long)nz * (long long)ny;
+    long long n_tiles_x = ((long long)nx + 255LL) / 256LL;
+    long long row = (n_tiles_x > 0) ? (gid / n_tiles_x) : n_rows;
+    int tile_x0 = (n_tiles_x > 0) ? (int)(gid % n_tiles_x) * 256 : 0;
+
+    int tap_len = 2 * radius + 1;
+    if (lid < tap_len) {
+        s_w[lid] = weights[lid];
+    }
+    if (row < n_rows && nx > 0) {
+        long long row_base = row * (long long)nx;
+        int span = 256 + 2 * radius;
+        for (int i = lid; i < span; i += 256) {
+            int gx = tile_x0 - radius + i;
+            int cx = gx < 0 ? 0 : (gx >= nx ? nx - 1 : gx);
+            s_row[i] = src[row_base + cx];
+        }
+    }
+    __syncthreads();
+
+    int ix = tile_x0 + lid;
+    if (row < n_rows && ix < nx) {
+        float acc = 0.0f;
+        int center = lid + radius;
+        for (int k = -radius; k <= radius; ++k) {
+            acc += s_w[k + radius] * s_row[center + k];
+        }
+        dst[row * (long long)nx + ix] = acc;
+    }
+}
+
+extern "C" __global__ void conv1d_3d_cf_tiled_yz(
+    const float* __restrict__ src,
+    const float* __restrict__ weights,
+    float* __restrict__ dst,
+    int bc,
+    int nz,
+    int ny,
+    int nx,
+    int radius,
+    int axis
+) {
+    __shared__ float s_w[49];
+    __shared__ float s_tile[56 * 33];
+
+    int lid = (int)threadIdx.x;
+    int lx = lid & 31;
+    int la = lid >> 5;
+    int tap_len = 2 * radius + 1;
+    if (lid < tap_len) {
+        s_w[lid] = weights[lid];
+    }
+
+    long long gid = (long long)blockIdx.x;
+    long long n_tiles_x = ((long long)nx + 31LL) / 32LL;
+    long long plane = (long long)ny * (long long)nx;
+
+    if (axis == 1) {
+        long long n_tiles_a = ((long long)ny + 7LL) / 8LL;
+        long long n_outer = (long long)bc * (long long)nz;
+        long long tx = (n_tiles_x > 0) ? (gid % n_tiles_x) : 0;
+        long long tmp = (n_tiles_x > 0) ? (gid / n_tiles_x) : n_outer * n_tiles_a;
+        long long ta = (n_tiles_a > 0) ? (tmp % n_tiles_a) : 0;
+        long long bz = (n_tiles_a > 0) ? (tmp / n_tiles_a) : n_outer;
+        int ix = (int)tx * 32 + lx;
+        int iy0 = (int)ta * 8;
+        if (bz < n_outer && ix < nx && ny > 0) {
+            long long p_base = bz * plane + ix;
+            int span = 8 + 2 * radius;
+            for (int rl = la; rl < span; rl += 8) {
+                int gy = iy0 - radius + rl;
+                int cy = gy < 0 ? 0 : (gy >= ny ? ny - 1 : gy);
+                s_tile[rl * 33 + lx] = src[p_base + (long long)cy * (long long)nx];
+            }
+        }
+        __syncthreads();
+
+        int iy = iy0 + la;
+        if (bz < n_outer && ix < nx && iy < ny) {
+            float acc = 0.0f;
+            int center = la + radius;
+            for (int k = -radius; k <= radius; ++k) {
+                acc += s_w[k + radius] * s_tile[(center + k) * 33 + lx];
+            }
+            dst[bz * plane + (long long)iy * (long long)nx + ix] = acc;
+        }
+    } else {
+        long long n_tiles_a = ((long long)nz + 7LL) / 8LL;
+        long long n_outer = (long long)bc * (long long)ny;
+        long long tx = (n_tiles_x > 0) ? (gid % n_tiles_x) : 0;
+        long long tmp = (n_tiles_x > 0) ? (gid / n_tiles_x) : n_outer * n_tiles_a;
+        long long ta = (n_tiles_a > 0) ? (tmp % n_tiles_a) : 0;
+        long long outer = (n_tiles_a > 0) ? (tmp / n_tiles_a) : n_outer;
+        int ix = (int)tx * 32 + lx;
+        int iz0 = (int)ta * 8;
+        long long vol = (long long)nz * plane;
+        if (outer < n_outer && ix < nx && nz > 0) {
+            long long b = outer / (long long)ny;
+            long long iy = outer % (long long)ny;
+            long long c_base = b * vol + iy * (long long)nx + ix;
+            int span = 8 + 2 * radius;
+            for (int rl = la; rl < span; rl += 8) {
+                int gz = iz0 - radius + rl;
+                int cz = gz < 0 ? 0 : (gz >= nz ? nz - 1 : gz);
+                s_tile[rl * 33 + lx] = src[c_base + (long long)cz * plane];
+            }
+        }
+        __syncthreads();
+
+        int iz = iz0 + la;
+        if (outer < n_outer && ix < nx && iz < nz) {
+            long long b = outer / (long long)ny;
+            long long iy = outer % (long long)ny;
+            float acc = 0.0f;
+            int center = la + radius;
+            for (int k = -radius; k <= radius; ++k) {
+                acc += s_w[k + radius] * s_tile[(center + k) * 33 + lx];
+            }
+            dst[b * vol + (long long)iz * plane + iy * (long long)nx + ix] = acc;
+        }
+    }
+}
+
 extern "C" __global__ void conv1d_3d_cl(
     const float* __restrict__ src,
     const float* __restrict__ weights,
@@ -1720,6 +2007,8 @@ def fused_separable_gaussian_cf_3d(
         return x
 
     dev = x.device
+    kern_tx = None
+    kern_tyz = None
     if dev.type == "mps":
         lib = _get_msl_library()
         if lib is None:
@@ -1728,6 +2017,8 @@ def fused_separable_gaussian_cf_3d(
         kern = _get_cuda_kernel(dev, "conv1d_3d_cf")
         if kern is None:
             return None
+        kern_tx = _get_cuda_kernel(dev, "conv1d_3d_cf_tiled_x")
+        kern_tyz = _get_cuda_kernel(dev, "conv1d_3d_cf_tiled_yz")
 
     from ..syn.core.smoothing import get_cached_gaussian_kernel_1d
 
@@ -1761,16 +2052,57 @@ def fused_separable_gaussian_cf_3d(
         cur_out = dst_final if (remaining % 2 == 0) else tmp
         w_1d = get_cached_gaussian_kernel_1d(sig, dev, torch.float32, maximum_error=maximum_error).contiguous()
         radius = int(w_1d.numel() // 2)
-        if dev.type == "mps":
+        ax_i = int(ax)
+        if radius <= 24 and total > 0:
+            if ax_i == 2:
+                n_grp = bc * nz * ny * ((nx + 255) // 256)
+                if dev.type == "mps":
+                    lib.conv1d_3d_cf_tiled_x(
+                        cur_in, w_1d, cur_out, bc, nz, ny, nx, radius,
+                        threads=[n_grp * _BLOCK_SIZE], group_size=[_BLOCK_SIZE],
+                    )
+                elif kern_tx is not None:
+                    kern_tx(
+                        grid=(n_grp, 1, 1),
+                        block=(_BLOCK_SIZE, 1, 1),
+                        args=[cur_in, w_1d, cur_out, bc, nz, ny, nx, radius],
+                    )
+                else:
+                    kern(
+                        grid=(n_blocks, 1, 1),
+                        block=(_BLOCK_SIZE, 1, 1),
+                        args=[cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i],
+                    )
+            else:
+                n_tx = (nx + 31) // 32
+                n_grp = (bc * nz * ((ny + 7) // 8) * n_tx) if ax_i == 1 else (bc * ny * ((nz + 7) // 8) * n_tx)
+                if dev.type == "mps":
+                    lib.conv1d_3d_cf_tiled_yz(
+                        cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i,
+                        threads=[n_grp * _BLOCK_SIZE], group_size=[_BLOCK_SIZE],
+                    )
+                elif kern_tyz is not None:
+                    kern_tyz(
+                        grid=(n_grp, 1, 1),
+                        block=(_BLOCK_SIZE, 1, 1),
+                        args=[cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i],
+                    )
+                else:
+                    kern(
+                        grid=(n_blocks, 1, 1),
+                        block=(_BLOCK_SIZE, 1, 1),
+                        args=[cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i],
+                    )
+        elif dev.type == "mps":
             lib.conv1d_3d_cf(
-                cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, int(ax),
+                cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i,
                 threads=[n_blocks * _BLOCK_SIZE], group_size=[_BLOCK_SIZE],
             )
         else:
             kern(
                 grid=(n_blocks, 1, 1),
                 block=(_BLOCK_SIZE, 1, 1),
-                args=[cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, int(ax)],
+                args=[cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i],
             )
         cur_in = cur_out
 

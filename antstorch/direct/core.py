@@ -297,8 +297,9 @@ def direct_cortical_thickness(
     forward_increment = torch.zeros_like(velocity)
     inverse_field = torch.zeros_like(velocity)
     inverse_increment = torch.zeros_like(velocity)
-    hit = torch.zeros_like(gray_probability)
-    total = torch.zeros_like(gray_probability)
+    hit_total = torch.zeros((1, 2) + domain.torch_size, dtype=dtype, device=device)
+    hit = hit_total[:, 0:1]
+    total = hit_total[:, 1:2]
     warped_white_buf: Optional[Tensor] = None
     ct_buf: Optional[Tensor] = None
     energy_steps = torch.empty((iterations,), dtype=dtype, device=device)
@@ -445,12 +446,17 @@ def direct_cortical_thickness(
 
         # ANTs uses this parameter as variance here, but sigma for the gradient.
         # See direct/README.md for the distinct smoothing conventions.
-        smooth_hit = gaussian_scalar_fast(
-            hit, smoothing_sigma ** 0.5, maximum_error=0.01, scratch=ctx._gauss_scratch_1ch
+        ht_out = ctx._error_buf[:, :2] if (ctx._error_buf is not None and ctx._error_buf.shape[1] >= 2) else None
+        ht_scratch = (
+            ctx._gauss_scratch_3ch[:, :2]
+            if (ctx._gauss_scratch_3ch is not None and ctx._gauss_scratch_3ch.shape[1] >= 2)
+            else None
         )
-        smooth_total = gaussian_scalar_fast(
-            total, smoothing_sigma ** 0.5, maximum_error=0.01, scratch=ctx._gauss_scratch_1ch
+        smooth_ht = gaussian_scalar_fast(
+            hit_total, smoothing_sigma ** 0.5, maximum_error=0.01, out=ht_out, scratch=ht_scratch
         )
+        smooth_hit = smooth_ht[:, 0:1]
+        smooth_total = smooth_ht[:, 1:2]
         estimate = torch.where(
             smooth_hit > 0.001,
             (smooth_total / smooth_hit.clamp_min(0.001)).clamp_min(0),
