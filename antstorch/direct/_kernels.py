@@ -333,28 +333,44 @@ kernel void direct_invert_residual_3d(
         float vy = v[n_vox + idx];
         float vz = v[2 * n_vox + idx];
 
-        float gx = float(ix) + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
-        float gy = float(iy) + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
-        float gz = float(iz) + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
+        bool zero_fast = false;
+        if (vx == 0.0f && vy == 0.0f && vz == 0.0f) {
+            float fx_c = field[idx];
+            float fy_c = field[n_vox + idx];
+            float fz_c = field[2 * n_vox + idx];
+            if (fx_c == 0.0f && fy_c == 0.0f && fz_c == 0.0f) {
+                err_out[idx] = 0.0f;
+                err_out[n_vox + idx] = 0.0f;
+                err_out[2 * n_vox + idx] = 0.0f;
+                snorm_out[idx] = 0.0f;
+                zero_fast = true;
+            }
+        }
 
-        float fx_v, fy_v, fz_v;
-        sample_border_3ch_msl(field, gx, gy, gz, int(nz), int(ny), int(nx), fx_v, fy_v, fz_v);
+        if (!zero_fast) {
+            float gx = float(ix) + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
+            float gy = float(iy) + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
+            float gz = float(iz) + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
 
-        float ex = vx + fx_v;
-        float ey = vy + fy_v;
-        float ez = vz + fz_v;
+            float fx_v, fy_v, fz_v;
+            sample_border_3ch_msl(field, gx, gy, gz, int(nz), int(ny), int(nx), fx_v, fy_v, fz_v);
 
-        err_out[idx] = ex;
-        err_out[n_vox + idx] = ey;
-        err_out[2 * n_vox + idx] = ez;
+            float ex = vx + fx_v;
+            float ey = vy + fy_v;
+            float ez = vz + fz_v;
 
-        float dx = ex * m_vox_inv_sp[9];
-        float dy = ey * m_vox_inv_sp[10];
-        float dz = ez * m_vox_inv_sp[11];
-        float sn = sqrt(dx * dx + dy * dy + dz * dz);
-        snorm_out[idx] = sn;
-        local_max = sn;
-        local_sum = sn;
+            err_out[idx] = ex;
+            err_out[n_vox + idx] = ey;
+            err_out[2 * n_vox + idx] = ez;
+
+            float dx = ex * m_vox_inv_sp[9];
+            float dy = ey * m_vox_inv_sp[10];
+            float dz = ez * m_vox_inv_sp[11];
+            float sn = sqrt(dx * dx + dy * dy + dz * dz);
+            snorm_out[idx] = sn;
+            local_max = sn;
+            local_sum = sn;
+        }
     }
 
     s_max[lid] = local_max;
@@ -451,28 +467,44 @@ kernel void direct_invert_residual_guarded_3d(
         float vy = v[n_vox + idx];
         float vz = v[2 * n_vox + idx];
 
-        float gx = float(ix) + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
-        float gy = float(iy) + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
-        float gz = float(iz) + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
+        bool zero_fast = false;
+        if (vx == 0.0f && vy == 0.0f && vz == 0.0f) {
+            float fx_c = field[idx];
+            float fy_c = field[n_vox + idx];
+            float fz_c = field[2 * n_vox + idx];
+            if (fx_c == 0.0f && fy_c == 0.0f && fz_c == 0.0f) {
+                err_out[idx] = 0.0f;
+                err_out[n_vox + idx] = 0.0f;
+                err_out[2 * n_vox + idx] = 0.0f;
+                snorm_out[idx] = 0.0f;
+                zero_fast = true;
+            }
+        }
 
-        float fx_v, fy_v, fz_v;
-        sample_border_3ch_msl(field, gx, gy, gz, int(nz), int(ny), int(nx), fx_v, fy_v, fz_v);
+        if (!zero_fast) {
+            float gx = float(ix) + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
+            float gy = float(iy) + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
+            float gz = float(iz) + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
 
-        float ex = vx + fx_v;
-        float ey = vy + fy_v;
-        float ez = vz + fz_v;
+            float fx_v, fy_v, fz_v;
+            sample_border_3ch_msl(field, gx, gy, gz, int(nz), int(ny), int(nx), fx_v, fy_v, fz_v);
 
-        err_out[idx] = ex;
-        err_out[n_vox + idx] = ey;
-        err_out[2 * n_vox + idx] = ez;
+            float ex = vx + fx_v;
+            float ey = vy + fy_v;
+            float ez = vz + fz_v;
 
-        float dx = ex * m_vox_inv_sp[9];
-        float dy = ey * m_vox_inv_sp[10];
-        float dz = ez * m_vox_inv_sp[11];
-        float sn = sqrt(dx * dx + dy * dy + dz * dz);
-        snorm_out[idx] = sn;
-        local_max = sn;
-        local_sum = sn;
+            err_out[idx] = ex;
+            err_out[n_vox + idx] = ey;
+            err_out[2 * n_vox + idx] = ez;
+
+            float dx = ex * m_vox_inv_sp[9];
+            float dy = ey * m_vox_inv_sp[10];
+            float dz = ez * m_vox_inv_sp[11];
+            float sn = sqrt(dx * dx + dy * dy + dz * dz);
+            snorm_out[idx] = sn;
+            local_max = sn;
+            local_sum = sn;
+        }
     }
 
     s_max[lid] = local_max;
@@ -1083,28 +1115,44 @@ extern "C" __global__ void direct_invert_residual_3d(
         float vy = v[n_vox + tid];
         float vz = v[2 * n_vox + tid];
 
-        float gx = (float)ix + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
-        float gy = (float)iy + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
-        float gz = (float)iz + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
+        bool zero_fast = false;
+        if (vx == 0.0f && vy == 0.0f && vz == 0.0f) {
+            float fx_c = field[tid];
+            float fy_c = field[n_vox + tid];
+            float fz_c = field[2 * n_vox + tid];
+            if (fx_c == 0.0f && fy_c == 0.0f && fz_c == 0.0f) {
+                err_out[tid] = 0.0f;
+                err_out[n_vox + tid] = 0.0f;
+                err_out[2 * n_vox + tid] = 0.0f;
+                snorm_out[tid] = 0.0f;
+                zero_fast = true;
+            }
+        }
 
-        float fx_v, fy_v, fz_v;
-        sample_border_3ch_cuda(field, gx, gy, gz, nz, ny, nx, &fx_v, &fy_v, &fz_v);
+        if (!zero_fast) {
+            float gx = (float)ix + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
+            float gy = (float)iy + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
+            float gz = (float)iz + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
 
-        float ex = vx + fx_v;
-        float ey = vy + fy_v;
-        float ez = vz + fz_v;
+            float fx_v, fy_v, fz_v;
+            sample_border_3ch_cuda(field, gx, gy, gz, nz, ny, nx, &fx_v, &fy_v, &fz_v);
 
-        err_out[tid] = ex;
-        err_out[n_vox + tid] = ey;
-        err_out[2 * n_vox + tid] = ez;
+            float ex = vx + fx_v;
+            float ey = vy + fy_v;
+            float ez = vz + fz_v;
 
-        float dx = ex * m_vox_inv_sp[9];
-        float dy = ey * m_vox_inv_sp[10];
-        float dz = ez * m_vox_inv_sp[11];
-        float sn = sqrtf(dx * dx + dy * dy + dz * dz);
-        snorm_out[tid] = sn;
-        local_max = sn;
-        local_sum = sn;
+            err_out[tid] = ex;
+            err_out[n_vox + tid] = ey;
+            err_out[2 * n_vox + tid] = ez;
+
+            float dx = ex * m_vox_inv_sp[9];
+            float dy = ey * m_vox_inv_sp[10];
+            float dz = ez * m_vox_inv_sp[11];
+            float sn = sqrtf(dx * dx + dy * dy + dz * dz);
+            snorm_out[tid] = sn;
+            local_max = sn;
+            local_sum = sn;
+        }
     }
 
     s_max[lid] = local_max;
@@ -1201,28 +1249,44 @@ extern "C" __global__ void direct_invert_residual_guarded_3d(
         float vy = v[n_vox + tid];
         float vz = v[2 * n_vox + tid];
 
-        float gx = (float)ix + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
-        float gy = (float)iy + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
-        float gz = (float)iz + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
+        bool zero_fast = false;
+        if (vx == 0.0f && vy == 0.0f && vz == 0.0f) {
+            float fx_c = field[tid];
+            float fy_c = field[n_vox + tid];
+            float fz_c = field[2 * n_vox + tid];
+            if (fx_c == 0.0f && fy_c == 0.0f && fz_c == 0.0f) {
+                err_out[tid] = 0.0f;
+                err_out[n_vox + tid] = 0.0f;
+                err_out[2 * n_vox + tid] = 0.0f;
+                snorm_out[tid] = 0.0f;
+                zero_fast = true;
+            }
+        }
 
-        float fx_v, fy_v, fz_v;
-        sample_border_3ch_cuda(field, gx, gy, gz, nz, ny, nx, &fx_v, &fy_v, &fz_v);
+        if (!zero_fast) {
+            float gx = (float)ix + m_vox_inv_sp[0] * vx + m_vox_inv_sp[1] * vy + m_vox_inv_sp[2] * vz;
+            float gy = (float)iy + m_vox_inv_sp[3] * vx + m_vox_inv_sp[4] * vy + m_vox_inv_sp[5] * vz;
+            float gz = (float)iz + m_vox_inv_sp[6] * vx + m_vox_inv_sp[7] * vy + m_vox_inv_sp[8] * vz;
 
-        float ex = vx + fx_v;
-        float ey = vy + fy_v;
-        float ez = vz + fz_v;
+            float fx_v, fy_v, fz_v;
+            sample_border_3ch_cuda(field, gx, gy, gz, nz, ny, nx, &fx_v, &fy_v, &fz_v);
 
-        err_out[tid] = ex;
-        err_out[n_vox + tid] = ey;
-        err_out[2 * n_vox + tid] = ez;
+            float ex = vx + fx_v;
+            float ey = vy + fy_v;
+            float ez = vz + fz_v;
 
-        float dx = ex * m_vox_inv_sp[9];
-        float dy = ey * m_vox_inv_sp[10];
-        float dz = ez * m_vox_inv_sp[11];
-        float sn = sqrtf(dx * dx + dy * dy + dz * dz);
-        snorm_out[tid] = sn;
-        local_max = sn;
-        local_sum = sn;
+            err_out[tid] = ex;
+            err_out[n_vox + tid] = ey;
+            err_out[2 * n_vox + tid] = ez;
+
+            float dx = ex * m_vox_inv_sp[9];
+            float dy = ey * m_vox_inv_sp[10];
+            float dz = ez * m_vox_inv_sp[11];
+            float sn = sqrtf(dx * dx + dy * dy + dz * dz);
+            snorm_out[tid] = sn;
+            local_max = sn;
+            local_sum = sn;
+        }
     }
 
     s_max[lid] = local_max;
@@ -1830,6 +1894,9 @@ def fused_direct_invert_3d(
                 block=(_BLOCK_SIZE, 1, 1),
                 args=[v, err_buf, snorm_buf, state_buf, nz, ny, nx, float(epsilon)],
             )
+        if iteration in (3, 7, 11) and (iteration + 1 < iterations):
+            if float(state_buf[2].item()) < 0.5:
+                break
 
     return v
 

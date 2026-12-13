@@ -31,7 +31,7 @@ def test_template_mask_is_cached(monkeypatch):
     assert sum(1 for im in seen if im is template) == 1
 
 
-def test_dkt_and_hoa_do_not_forward_brain_mask_to_t1hemi(monkeypatch):
+def test_dkt_and_hoa_forward_native_brain_mask_to_t1hemi(monkeypatch):
     import numpy as np
     import torch
 
@@ -114,7 +114,9 @@ def test_dkt_and_hoa_do_not_forward_brain_mask_to_t1hemi(monkeypatch):
         clear_utility_caches()
 
     assert len(hemi_calls) == 4
-    for call in hemi_calls:
+    expected_masks = [None, None, native_mask, native_mask]
+    for call, exp_mask in zip(hemi_calls, expected_masks):
         assert call["modality"] == "t1hemi"
-        assert call["kwargs"] == {}
+        assert call["kwargs"] == {"brain_mask": exp_mask}
+        assert call["kwargs"]["brain_mask"] is not template_space_mask
         assert call["image"] is not template_space_mask

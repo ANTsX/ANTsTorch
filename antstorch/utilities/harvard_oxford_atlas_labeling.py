@@ -259,7 +259,7 @@ def harvard_oxford_atlas_labeling(t1,
     if hemi_mask is not None:
         bext = hemi_mask
     else:
-        bext = brain_extraction(t1, modality="t1hemi", device=device, verbose=verbose)
+        bext = brain_extraction(t1, modality="t1hemi", brain_mask=brain_mask, device=device, verbose=verbose)
 
     hemi_left = bext['probability_images'][1].numpy().astype(np.float32, copy=False)
     hemi_right = bext['probability_images'][2].numpy().astype(np.float32, copy=False)

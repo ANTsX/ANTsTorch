@@ -13,7 +13,9 @@ def cerebellum_morphology(t1,
                           do_bias_correction=True,
                           device=None,
                           verbose=False,
-                          backend=None):
+                          backend=None,
+                          do_tissue_segmentation: bool = True,
+                          return_probability_images: bool = True):
     """
     Cerebellum tissue segmentation, Schmahmann parcellation, and thickness.
 
@@ -111,6 +113,8 @@ def cerebellum_morphology(t1,
 
     if t1.dimension != 3:
         raise ValueError("Image dimension must be 3.")
+    if compute_thickness_image and not do_tissue_segmentation:
+        raise ValueError("compute_thickness_image=True requires do_tissue_segmentation=True.")
     t1 = ants.image_clone(t1, pixeltype='float')
 
     # SyN with the deterministic ("Repro") variant; backend="antstorch" maps it to greedy_registration.
@@ -311,6 +315,15 @@ def cerebellum_morphology(t1,
         cerebellum_probability_image = ants.image_clone(cerebellum_mask)
 
     for m in range(start_m, 3):
+        if m == 1 and not do_tissue_segmentation:
+            if start_m == 1:
+                t1_preprocessed_in_cerebellum_space *= t1_preprocessed_mask_in_cerebellum_space
+                t1_preprocessed_in_cerebellum_space = (
+                    (t1_preprocessed_in_cerebellum_space - t1_preprocessed_in_cerebellum_space.min())
+                    / (t1_preprocessed_in_cerebellum_space.max() - t1_preprocessed_in_cerebellum_space.min())
+                )
+            continue
+
         if m == 0:
             labels = (0, 1)
             channel_size = 2
@@ -421,7 +434,8 @@ def cerebellum_morphology(t1,
     stack_parts = []
     if decropped_m0 is not None:
         stack_parts.append(decropped_m0)
-    stack_parts.append(decropped_m1)
+    if decropped_m1 is not None:
+        stack_parts.append(decropped_m1)
     stack_parts.append(decropped_m2)
     all_cer_channels = np.concatenate(stack_parts, axis=0)
 
@@ -448,13 +462,45 @@ def cerebellum_morphology(t1,
     else:
         cer_prob_np = cerebellum_probability_image.numpy().astype(np.float32, copy=False)
 
-    n_tissue = len(tissue_labels)
-    tissue_probs_np = warped_native[offset : offset + n_tissue]
-    region_probs_np = warped_native[offset + n_tissue :]
-
     bg_weight = 1.0 - cer_prob_np
-    tissue_probs_np[0] *= bg_weight
-    tissue_probs_np[1:] *= cer_prob_np
+    n_tissue = len(tissue_labels)
+    if do_tissue_segmentation:
+        tissue_probs_np = warped_native[offset : offset + n_tissue]
+        region_probs_np = warped_native[offset + n_tissue :]
+        tissue_probs_np[0] *= bg_weight
+        tissue_probs_np[1:] *= cer_prob_np
+
+        tissue_fg_sum = np.sum(tissue_probs_np[1:], axis=0)
+        tissue_idx = np.where(
+            tissue_fg_sum > tissue_probs_np[0],
+            np.argmax(tissue_probs_np[1:], axis=0) + 1,
+            0,
+        )
+        tissue_seg_arr = relabel_segmentation_lut(tissue_idx, tissue_labels, dtype=np.float32)
+        tissue_segmentation = ants.from_numpy(
+            tissue_seg_arr,
+            origin=t1.origin,
+            spacing=t1.spacing,
+            direction=t1.direction,
+        )
+        if return_probability_images:
+            tissue_probability_images = [
+                ants.from_numpy(
+                    np.ascontiguousarray(tissue_probs_np[i]),
+                    origin=t1.origin,
+                    spacing=t1.spacing,
+                    direction=t1.direction,
+                )
+                for i in range(n_tissue)
+            ]
+        else:
+            tissue_probability_images = None
+    else:
+        tissue_probs_np = None
+        region_probs_np = warped_native[offset:]
+        tissue_segmentation = None
+        tissue_probability_images = None
+
     region_probs_np[0] *= bg_weight
     region_probs_np[1:] *= cer_prob_np
 
@@ -473,46 +519,45 @@ def cerebellum_morphology(t1,
         direction=t1.direction,
     )
 
-    # Tissue segmentation via vectorized NumPy argmax + LUT
-    tissue_fg_sum = np.sum(tissue_probs_np[1:], axis=0)
-    tissue_idx = np.where(
-        tissue_fg_sum > tissue_probs_np[0],
-        np.argmax(tissue_probs_np[1:], axis=0) + 1,
-        0,
-    )
-    tissue_seg_arr = relabel_segmentation_lut(tissue_idx, tissue_labels, dtype=np.float32)
-    tissue_segmentation = ants.from_numpy(
-        tissue_seg_arr,
-        origin=t1.origin,
-        spacing=t1.spacing,
-        direction=t1.direction,
-    )
-
-    tissue_probability_images = [
-        ants.from_numpy(
-            np.ascontiguousarray(tissue_probs_np[i]),
-            origin=t1.origin,
-            spacing=t1.spacing,
-            direction=t1.direction,
-        )
-        for i in range(n_tissue)
-    ]
-    region_probability_images = [
-        ants.from_numpy(
-            np.ascontiguousarray(region_probs_np[i]),
-            origin=t1.origin,
-            spacing=t1.spacing,
-            direction=t1.direction,
-        )
-        for i in range(len(region_labels))
-    ]
+    if return_probability_images:
+        region_probability_images = [
+            ants.from_numpy(
+                np.ascontiguousarray(region_probs_np[i]),
+                origin=t1.origin,
+                spacing=t1.spacing,
+                direction=t1.direction,
+            )
+            for i in range(len(region_labels))
+        ]
+    else:
+        region_probability_images = None
 
     if compute_thickness_image:
+        gm_prob_img = (
+            tissue_probability_images[2]
+            if tissue_probability_images is not None
+            else ants.from_numpy(
+                np.ascontiguousarray(tissue_probs_np[2]),
+                origin=t1.origin,
+                spacing=t1.spacing,
+                direction=t1.direction,
+            )
+        )
+        wm_prob_img = (
+            tissue_probability_images[3]
+            if tissue_probability_images is not None
+            else ants.from_numpy(
+                np.ascontiguousarray(tissue_probs_np[3]),
+                origin=t1.origin,
+                spacing=t1.spacing,
+                direction=t1.direction,
+            )
+        )
         # Kelly–Kapowski thickness
         kk = run_kelly_kapowski(
             tissue_segmentation,
-            tissue_probability_images[2],
-            tissue_probability_images[3],
+            gm_prob_img,
+            wm_prob_img,
             iterations=45, gradient_step=0.025, velocity_smoothing_variance=1.5,
             backend=backend, device=device, verbose=verbose
         )

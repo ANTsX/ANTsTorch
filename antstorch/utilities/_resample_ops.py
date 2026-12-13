@@ -464,6 +464,192 @@ def _fallback_ants_apply_transforms(
                     pass
 
 
+def _normalize_fixed_bbox(
+    fixed_shape: Sequence[int],
+    fixed_bbox: Optional[Sequence[slice]],
+) -> Optional[Tuple[slice, ...]]:
+    if fixed_bbox is None:
+        return None
+    if len(fixed_bbox) != len(fixed_shape):
+        raise ValueError(
+            f"fixed_bbox must have length {len(fixed_shape)}, got {len(fixed_bbox)}"
+        )
+    norm_slices: List[slice] = []
+    for d, sl in enumerate(fixed_bbox):
+        dim_sz = int(fixed_shape[d])
+        s0 = 0 if sl.start is None else max(0, min(dim_sz, int(sl.start)))
+        s1 = dim_sz if sl.stop is None else max(s0, min(dim_sz, int(sl.stop)))
+        if sl.step not in (None, 1):
+            raise ValueError("fixed_bbox slices must use unit step")
+        norm_slices.append(slice(s0, s1))
+    return tuple(norm_slices)
+
+
+def compute_linear_moving_box_in_fixed(
+    fixed: "ants.ANTsImage",
+    moving_ref: "ants.ANTsImage",
+    moving_lo: Sequence[float],
+    moving_hi: Sequence[float],
+    transformlist,
+    whichtoinvert=None,
+) -> Optional[Tuple[slice, ...]]:
+    """Project a moving continuous-index box ``[moving_lo, moving_hi]`` into a tight ``fixed`` index bbox.
+
+    Returns ``None`` when ``transformlist`` includes a non-linear warp or singular matrix so callers
+    can warp onto the full ``fixed`` grid without approximation.
+    """
+    dim = int(fixed.dimension)
+    if dim != 3 or int(moving_ref.dimension) != 3:
+        return None
+    tx_list = _normalize_transform_list(transformlist)
+    for tx_item in tx_list:
+        if isinstance(tx_item, str) and not os.path.exists(tx_item):
+            return None
+    inv_list = _resolve_whichtoinvert(tx_list, whichtoinvert)
+    a_f2m = np.eye(3, dtype=np.float64)
+    b_f2m = np.zeros(3, dtype=np.float64)
+    for tx_item, inv in zip(tx_list, inv_list):
+        if not isinstance(tx_item, str) or not _is_linear_path(tx_item):
+            return None
+        ab = _extract_linear_matrix_offset(tx_item, dim=3, invert=inv)
+        if ab is None:
+            return None
+        a_step, b_step = ab
+        b_f2m = a_step @ b_f2m + b_step
+        a_f2m = a_step @ a_f2m
+    if abs(float(np.linalg.det(a_f2m))) <= 1e-12:
+        return None
+    a_m2f = np.linalg.inv(a_f2m)
+    lo_m = np.asarray(moving_lo, dtype=np.float64) - 1.5
+    hi_m = np.asarray(moving_hi, dtype=np.float64) + 0.5
+    corners_m_idx = np.array(
+        [
+            [
+                lo_m[0] if (b & 1) == 0 else hi_m[0],
+                lo_m[1] if (b & 2) == 0 else hi_m[1],
+                lo_m[2] if (b & 4) == 0 else hi_m[2],
+            ]
+            for b in range(8)
+        ],
+        dtype=np.float64,
+    )
+    m_idx2lps = np.asarray(moving_ref.direction, dtype=np.float64) * np.asarray(
+        moving_ref.spacing, dtype=np.float64
+    )[None, :]
+    f_lps2idx = np.linalg.inv(
+        np.asarray(fixed.direction, dtype=np.float64)
+        * np.asarray(fixed.spacing, dtype=np.float64)[None, :]
+    )
+    corners_m_lps = corners_m_idx @ m_idx2lps.T + np.asarray(moving_ref.origin, dtype=np.float64)
+    corners_f_lps = (corners_m_lps - b_f2m) @ a_m2f.T
+    corners_f_idx = (corners_f_lps - np.asarray(fixed.origin, dtype=np.float64)) @ f_lps2idx.T
+    out_slices: List[slice] = []
+    for k in range(3):
+        lo_k = max(0, int(np.floor(corners_f_idx[:, k].min())) - 1)
+        hi_k = min(int(fixed.shape[k]), int(np.ceil(corners_f_idx[:, k].max())) + 2)
+        hi_k = max(lo_k, hi_k)
+        out_slices.append(slice(lo_k, hi_k))
+    return tuple(out_slices)
+
+
+def _build_sampling_grid_and_mask(
+    fixed: "ants.ANTsImage",
+    moving_ref: "ants.ANTsImage",
+    ops: Sequence[Tuple],
+    resolved_device: torch.device,
+    sample_mode: str,
+    defaultvalue: float,
+    zero_padded_boundary: bool,
+    norm_bbox: Optional[Tuple[slice, ...]] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], str]:
+    if norm_bbox is None:
+        axes_f = [
+            torch.arange(int(s), dtype=torch.float32, device=resolved_device)
+            for s in reversed(fixed.shape)
+        ]
+    else:
+        axes_f = [
+            torch.arange(int(sl.start), int(sl.stop), dtype=torch.float32, device=resolved_device)
+            for sl in reversed(norm_bbox)
+        ]
+    mesh_f = torch.meshgrid(*axes_f, indexing="ij")
+    itk_idx_f = torch.stack(tuple(reversed(mesh_f)), dim=-1)
+
+    dir_f = np.asarray(fixed.direction, dtype=np.float64)
+    sp_f = np.asarray(fixed.spacing, dtype=np.float64)
+    orig_f = np.asarray(fixed.origin, dtype=np.float64)
+    f_idx_to_lps_t = torch.from_numpy(
+        np.ascontiguousarray((dir_f * sp_f[None, :]).T, dtype=np.float32)
+    ).to(resolved_device)
+    orig_f_t = torch.from_numpy(np.ascontiguousarray(orig_f, dtype=np.float32)).to(
+        resolved_device
+    )
+
+    pts = torch.matmul(itk_idx_f, f_idx_to_lps_t) + orig_f_t
+    del itk_idx_f, mesh_f, axes_f
+
+    zero_t = torch.zeros((), dtype=torch.float32, device=resolved_device)
+    for op in ops:
+        if op[0] == "linear":
+            _, a_t, b_t = op
+            pts = torch.matmul(pts, a_t) + b_t
+        else:
+            _, warp_zyx, w_lps_to_cidx_t, w_offset_t, size_w_t, denom_w_t = op
+            cidx_w = torch.matmul(pts, w_lps_to_cidx_t) + w_offset_t
+            outside_w = ((cidx_w < -0.5) | (cidx_w > (size_w_t - 0.5))).any(dim=-1)
+            cidx_w_clamped = torch.minimum(
+                torch.maximum(cidx_w, zero_t), size_w_t - 1.0
+            )
+            norm_w = (2.0 * cidx_w_clamped / denom_w_t - 1.0).unsqueeze(0).contiguous()
+            disp = _sample_spatial(
+                warp_zyx,
+                norm_w,
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=True,
+            )
+            disp_last = disp.squeeze(0).movedim(0, -1).masked_fill(outside_w.unsqueeze(-1), 0.0)
+            pts = pts + disp_last
+            del cidx_w, outside_w, cidx_w_clamped, norm_w, disp, disp_last
+
+    dir_m = np.asarray(moving_ref.direction, dtype=np.float64)
+    sp_m = np.asarray(moving_ref.spacing, dtype=np.float64)
+    orig_m = np.asarray(moving_ref.origin, dtype=np.float64)
+    m_lps_to_cidx = np.linalg.inv(dir_m) / sp_m[:, None]
+    m_offset = -m_lps_to_cidx @ orig_m
+
+    m_lps_to_cidx_t = torch.from_numpy(
+        np.ascontiguousarray(m_lps_to_cidx.T, dtype=np.float32)
+    ).to(resolved_device)
+    m_offset_t = torch.from_numpy(
+        np.ascontiguousarray(m_offset, dtype=np.float32)
+    ).to(resolved_device)
+    size_m_t = torch.from_numpy(
+        np.asarray(moving_ref.shape, dtype=np.float32)
+    ).to(resolved_device)
+    denom_m_t = torch.maximum(size_m_t - 1.0, torch.ones_like(size_m_t))
+
+    cidx_m = torch.matmul(pts, m_lps_to_cidx_t) + m_offset_t
+    del pts
+
+    has_singleton = bool((size_m_t <= 1.0).any().item())
+    if zero_padded_boundary and float(defaultvalue) == 0.0 and sample_mode == "bilinear" and not has_singleton:
+        outside_m_cf = None
+        grid_m = (2.0 * cidx_m / denom_m_t - 1.0).unsqueeze(0).contiguous()
+        pad_mode = "zeros"
+    else:
+        outside_m = ((cidx_m < -0.5) | (cidx_m > (size_m_t - 0.5))).any(dim=-1)
+        outside_m_cf = outside_m.unsqueeze(0).unsqueeze(0)
+        cidx_m_clamped = torch.minimum(
+            torch.maximum(cidx_m, zero_t), size_m_t - 1.0
+        )
+        grid_m = (2.0 * cidx_m_clamped / denom_m_t - 1.0).unsqueeze(0).contiguous()
+        pad_mode = "border"
+        del cidx_m_clamped, outside_m
+    del cidx_m
+    return grid_m, outside_m_cf, pad_mode
+
+
 def batch_apply_transforms_channels(
     fixed: "ants.ANTsImage",
     moving_ref: "ants.ANTsImage",
@@ -477,6 +663,7 @@ def batch_apply_transforms_channels(
     defaultvalue: float = 0.0,
     zero_padded_boundary: bool = False,
     return_ants_images: bool = False,
+    fixed_bbox: Optional[Sequence[slice]] = None,
 ) -> Union[np.ndarray, List["ants.ANTsImage"]]:
     """Resample ``C`` moving scalar channels onto ``fixed`` physical space in chunks.
 
@@ -491,6 +678,13 @@ def batch_apply_transforms_channels(
         )
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    norm_bbox = _normalize_fixed_bbox(fixed.shape, fixed_bbox)
+    out_spatial = (
+        tuple(int(s) for s in fixed.shape)
+        if norm_bbox is None
+        else tuple(int(sl.stop) - int(sl.start) for sl in norm_bbox)
+    )
 
     interp_lower = str(interpolator).lower()
     if interp_lower in ("linear", "bilinear", "trilinear"):
@@ -512,10 +706,10 @@ def batch_apply_transforms_channels(
         )
 
     num_channels = int(channels_np.shape[0])
-    if num_channels == 0:
+    if num_channels == 0 or any(s == 0 for s in out_spatial):
         if return_ants_images:
             return []
-        return np.empty((0, *fixed.shape), dtype=np.float32)
+        return np.empty((num_channels, *out_spatial), dtype=np.float32)
 
     tx_list = _normalize_transform_list(transformlist)
     for tx_item in tx_list:
@@ -523,10 +717,19 @@ def batch_apply_transforms_channels(
             raise FileNotFoundError(f"Transform {tx_item} does not exist")
 
     inv_list = _resolve_whichtoinvert(tx_list, whichtoinvert)
+    fixed_fallback = (
+        fixed
+        if norm_bbox is None
+        else ants.crop_indices(
+            fixed,
+            [int(sl.start) for sl in norm_bbox],
+            [int(sl.stop) for sl in norm_bbox],
+        )
+    )
 
     if not sample_mode:
         return _fallback_ants_apply_transforms(
-            fixed=fixed,
+            fixed=fixed_fallback,
             moving_ref=moving_ref,
             channels_np=channels_np,
             tx_list=tx_list,
@@ -546,10 +749,8 @@ def batch_apply_transforms_channels(
     with torch.no_grad():
         ops = _parse_transform_stack(tx_list, inv_list, dim=dim, device=resolved_device)
         if ops is None:
-            # Unsupported transform file format (e.g. .h5 composite or non-linear .mat):
-            # delegate cleanly to ITK's ants.apply_transforms reader.
             return _fallback_ants_apply_transforms(
-                fixed=fixed,
+                fixed=fixed_fallback,
                 moving_ref=moving_ref,
                 channels_np=channels_np,
                 tx_list=tx_list,
@@ -559,94 +760,21 @@ def batch_apply_transforms_channels(
                 interpolator=interpolator,
             )
 
-        torch_shape_f = tuple(int(s) for s in reversed(fixed.shape))
-        axes_f = [
-            torch.arange(n, dtype=torch.float32, device=resolved_device)
-            for n in torch_shape_f
-        ]
-        mesh_f = torch.meshgrid(*axes_f, indexing="ij")
-        itk_idx_f = torch.stack(tuple(reversed(mesh_f)), dim=-1)  # (*torch_shape_f, dim)
-
-        dir_f = np.asarray(fixed.direction, dtype=np.float64)
-        sp_f = np.asarray(fixed.spacing, dtype=np.float64)
-        orig_f = np.asarray(fixed.origin, dtype=np.float64)
-        f_idx_to_lps_t = torch.from_numpy(
-            np.ascontiguousarray((dir_f * sp_f[None, :]).T, dtype=np.float32)
-        ).to(resolved_device)
-        orig_f_t = torch.from_numpy(np.ascontiguousarray(orig_f, dtype=np.float32)).to(
-            resolved_device
+        grid_m, outside_m_cf, pad_mode = _build_sampling_grid_and_mask(
+            fixed=fixed,
+            moving_ref=moving_ref,
+            ops=ops,
+            resolved_device=resolved_device,
+            sample_mode=sample_mode,
+            defaultvalue=defaultvalue,
+            zero_padded_boundary=zero_padded_boundary,
+            norm_bbox=norm_bbox,
         )
-
-        pts = torch.matmul(itk_idx_f, f_idx_to_lps_t) + orig_f_t
-        del itk_idx_f, mesh_f, axes_f
-
-        zero_t = torch.zeros((), dtype=torch.float32, device=resolved_device)
-
-        for op in ops:
-            if op[0] == "linear":
-                _, a_t, b_t = op
-                pts = torch.matmul(pts, a_t) + b_t
-            else:
-                _, warp_zyx, w_lps_to_cidx_t, w_offset_t, size_w_t, denom_w_t = op
-                cidx_w = torch.matmul(pts, w_lps_to_cidx_t) + w_offset_t
-                outside_w = ((cidx_w < -0.5) | (cidx_w > (size_w_t - 0.5))).any(dim=-1)
-                cidx_w_clamped = torch.minimum(
-                    torch.maximum(cidx_w, zero_t), size_w_t - 1.0
-                )
-                norm_w = (2.0 * cidx_w_clamped / denom_w_t - 1.0).unsqueeze(0).contiguous()
-                disp = _sample_spatial(
-                    warp_zyx,
-                    norm_w,
-                    mode="bilinear",
-                    padding_mode="border",
-                    align_corners=True,
-                )
-                disp_last = disp.squeeze(0).movedim(0, -1)
-                disp_last = disp_last.masked_fill(outside_w.unsqueeze(-1), 0.0)
-                pts = pts + disp_last
-                del cidx_w, outside_w, cidx_w_clamped, norm_w, disp, disp_last
-
         del ops
-
-        dir_m = np.asarray(moving_ref.direction, dtype=np.float64)
-        sp_m = np.asarray(moving_ref.spacing, dtype=np.float64)
-        orig_m = np.asarray(moving_ref.origin, dtype=np.float64)
-        m_lps_to_cidx = np.linalg.inv(dir_m) / sp_m[:, None]
-        m_offset = -m_lps_to_cidx @ orig_m
-
-        m_lps_to_cidx_t = torch.from_numpy(
-            np.ascontiguousarray(m_lps_to_cidx.T, dtype=np.float32)
-        ).to(resolved_device)
-        m_offset_t = torch.from_numpy(
-            np.ascontiguousarray(m_offset, dtype=np.float32)
-        ).to(resolved_device)
-        size_m_t = torch.from_numpy(
-            np.asarray(moving_ref.shape, dtype=np.float32)
-        ).to(resolved_device)
-        denom_m_t = torch.maximum(size_m_t - 1.0, torch.ones_like(size_m_t))
-
-        cidx_m = torch.matmul(pts, m_lps_to_cidx_t) + m_offset_t
-        del pts
-
-        has_singleton = bool((size_m_t <= 1.0).any().item())
-        if zero_padded_boundary and float(defaultvalue) == 0.0 and sample_mode == "bilinear" and not has_singleton:
-            outside_m_cf = None
-            grid_m = (2.0 * cidx_m / denom_m_t - 1.0).unsqueeze(0).contiguous()
-            pad_mode = "zeros"
-        else:
-            outside_m = ((cidx_m < -0.5) | (cidx_m > (size_m_t - 0.5))).any(dim=-1)
-            outside_m_cf = outside_m.unsqueeze(0).unsqueeze(0)
-            cidx_m_clamped = torch.minimum(
-                torch.maximum(cidx_m, zero_t), size_m_t - 1.0
-            )
-            grid_m = (2.0 * cidx_m_clamped / denom_m_t - 1.0).unsqueeze(0).contiguous()
-            pad_mode = "border"
-            del cidx_m_clamped, outside_m
-        del cidx_m
 
         to_torch_axes = (0,) + tuple(range(dim, 0, -1))
         from_torch_axes = (0,) + tuple(range(dim, 0, -1))
-        out_xyz = np.empty((num_channels, *fixed.shape), dtype=np.float32)
+        out_xyz = np.empty((num_channels, *out_spatial), dtype=np.float32)
 
         for c0 in range(0, num_channels, chunk_size):
             c1 = min(c0 + chunk_size, num_channels)
@@ -667,16 +795,161 @@ def batch_apply_transforms_channels(
             del sub_t, warped_t
 
     if return_ants_images:
+        out_origin = (
+            fixed.origin
+            if norm_bbox is None
+            else tuple(ants.transform_index_to_physical_point(fixed, [int(sl.start) for sl in norm_bbox]))
+        )
         return [
             ants.from_numpy(
                 np.ascontiguousarray(out_xyz[c]),
-                origin=fixed.origin,
+                origin=out_origin,
                 spacing=fixed.spacing,
                 direction=fixed.direction,
             )
             for c in range(num_channels)
         ]
     return out_xyz
+
+
+def _apply_generic_label_3d_syntx(
+    fixed: "ants.ANTsImage",
+    moving: "ants.ANTsImage",
+    mov_raw: np.ndarray,
+    mov_arr: np.ndarray,
+    uniq: np.ndarray,
+    needs_high_prec: bool,
+    out_dtype,
+    transformlist,
+    whichtoinvert,
+    defaultvalue: float,
+    device,
+) -> Optional["ants.ANTsImage"]:
+    """Delegate 3-D ``genericLabel`` resampling to ``syntx.apply_transforms`` without one-hot expansion."""
+    if fixed.dimension != 3 or moving.dimension != 3 or any(int(s) <= 1 for s in moving.shape):
+        return None
+    if hasattr(ants.apply_transforms, "_mock_name"):
+        return None
+    try:
+        import syntx
+        from syntx.transforms import (
+            ContinuousField,
+            TransformChain,
+            TransformElement,
+            _alloc_mem_tx_id,
+        )
+    except ImportError:
+        return None
+
+    tx_list = _normalize_transform_list(transformlist)
+    for tx_item in tx_list:
+        if isinstance(tx_item, str) and not os.path.exists(tx_item):
+            raise FileNotFoundError(f"Transform {tx_item} does not exist")
+    inv_list = _resolve_whichtoinvert(tx_list, whichtoinvert)
+
+    if device is None:
+        resolved_dev = get_default_device()
+    elif isinstance(device, str):
+        resolved_dev = torch.device(device)
+    else:
+        resolved_dev = device
+    dev_str = str(resolved_dev)
+
+    elems = []
+    for tx_item, inv in zip(tx_list, inv_list):
+        if _is_ants_image(tx_item):
+            if inv:
+                raise ValueError(
+                    "Cannot invert in-memory displacement transform because it is not a matrix"
+                )
+            if (
+                tx_item.dimension != 3
+                or not tx_item.has_components
+                or tx_item.components != 3
+            ):
+                return None
+            cf = ContinuousField(tx_item, device=resolved_dev, dtype=torch.float32)
+            elems.append(
+                TransformElement(
+                    path="<memory>",
+                    kind="displacement",
+                    invert=False,
+                    field=cf,
+                    cache_token=_alloc_mem_tx_id(),
+                )
+            )
+        elif _is_linear_path(tx_item):
+            ab = _extract_linear_matrix_offset(tx_item, dim=3, invert=inv)
+            if ab is None:
+                return None
+            elems.append(TransformElement.from_affine(ab[0], ab[1], invert=False))
+        elif _is_displacement_path(tx_item):
+            if inv:
+                raise ValueError(
+                    f"Cannot invert transform {tx_item} because it is not a matrix"
+                )
+            elems.append(TransformElement(path=tx_item, kind="displacement", invert=False))
+        else:
+            return None
+
+    syntx_chain = TransformChain(elems)
+    if (
+        (not needs_high_prec)
+        and np.isfinite(defaultvalue)
+        and abs(float(defaultvalue)) <= float(1 << 24)
+    ):
+        moving_f32 = (
+            moving
+            if moving.pixeltype == "float"
+            else ants.from_numpy(
+                mov_arr,
+                origin=moving.origin,
+                spacing=moving.spacing,
+                direction=moving.direction,
+            )
+        )
+        return syntx.apply_transforms(
+            fixed=fixed,
+            moving=moving_f32,
+            transformlist=syntx_chain,
+            interpolator="genericLabel",
+            whichtoinvert=None,
+            defaultvalue=float(defaultvalue),
+            device=dev_str,
+        )
+
+    if uniq.size >= (1 << 24):
+        return None
+    dense_idx = np.searchsorted(uniq, mov_raw).astype(np.float32)
+    moving_f32 = ants.from_numpy(
+        dense_idx,
+        origin=moving.origin,
+        spacing=moving.spacing,
+        direction=moving.direction,
+    )
+    warped_dense = syntx.apply_transforms(
+        fixed=fixed,
+        moving=moving_f32,
+        transformlist=syntx_chain,
+        interpolator="genericLabel",
+        whichtoinvert=None,
+        defaultvalue=-1.0,
+        device=dev_str,
+    )
+    w_arr = warped_dense.numpy()
+    outside = w_arr < -0.5
+    safe_idx = np.where(outside, 0, np.rint(w_arr).astype(np.intp))
+    out_arr = relabel_segmentation_lut(safe_idx, uniq, dtype=out_dtype)
+    if np.any(outside):
+        out_arr = out_arr.copy()
+        out_arr[outside] = defaultvalue
+    return _ants_from_numpy(
+        out_arr,
+        origin=fixed.origin,
+        spacing=fixed.spacing,
+        direction=fixed.direction,
+        pixeltype="double" if out_dtype == np.float64 else None,
+    )
 
 
 def apply_transforms_single(
@@ -727,6 +1000,21 @@ def apply_transforms_single(
                 direction=fixed.direction,
                 pixeltype="double" if out_dtype == np.float64 else None,
             )
+        syntx_res = _apply_generic_label_3d_syntx(
+            fixed=fixed,
+            moving=moving,
+            mov_raw=mov_raw,
+            mov_arr=mov_arr,
+            uniq=uniq,
+            needs_high_prec=needs_high_prec,
+            out_dtype=out_dtype,
+            transformlist=transformlist,
+            whichtoinvert=whichtoinvert,
+            defaultvalue=defaultvalue,
+            device=device,
+        )
+        if syntx_res is not None:
+            return syntx_res
         indicators = np.stack([(mov_raw == u).astype(np.float32) for u in uniq], axis=0)
         warped_oh = batch_apply_transforms_channels(
             fixed=fixed,

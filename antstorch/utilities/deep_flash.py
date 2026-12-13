@@ -11,7 +11,8 @@ def deep_flash(t1,
                use_rank_intensity=True,
                device=None,
                verbose=False,
-               backend=None):
+               backend=None,
+               return_probability_images: bool = True):
 
     """
     Hippocampal/Enthorhinal segmentation using "Deep Flash"
@@ -123,7 +124,11 @@ def deep_flash(t1,
     from ..architectures import create_multihead_unet_model_3d
     from ..utilities.device_manager import get_default_device, inference_context
     from ._cache import get_cached_data, get_cached_model
-    from ._resample_ops import batch_apply_transforms_channels, relabel_segmentation_lut
+    from ._resample_ops import (
+        batch_apply_transforms_channels,
+        compute_linear_moving_box_in_fixed,
+        relabel_segmentation_lut,
+    )
 
     if device is None:
         device = get_default_device()   
@@ -154,7 +159,7 @@ def deep_flash(t1,
         # priors stacked at end
         pri_start = channel_size - npri
         for i, p in enumerate(priors_list):
-            arr = p.numpy()
+            arr = p if isinstance(p, np.ndarray) else p.numpy()
             for j in range(N):
                 batchX[j, :, :, :, pri_start + i] = arr
 
@@ -215,7 +220,10 @@ def deep_flash(t1,
     t2_preprocessed_flipped = None
     t2_template = None
     if t2 is not None:
-        t2_template = ants.image_read(get_antstorch_data("deepFlashTemplateT2SkullStripped"))
+        t2_template = get_cached_data(
+            ("template_image", "deepFlashTemplateT2SkullStripped"),
+            lambda: ants.image_read(get_antstorch_data("deepFlashTemplateT2SkullStripped")),
+        ).clone()
         t2_template = ants.copy_image_info(t1_template, t2_template)
 
         if do_preprocessing:
@@ -256,56 +264,82 @@ def deep_flash(t1,
 
     ################################
     #
-    # Download spatial priors
+    # Retrieve cached cropped spatial priors
     #
     ################################
 
-    spatial_priors_file_name_path = get_antstorch_data("deepFlashPriors")
-    spatial_priors = ants.image_read(spatial_priors_file_name_path)
-    priors_image_list = ants.ndimage_to_list(spatial_priors)
-    for i in range(len(priors_image_list)):
-        priors_image_list[i] = ants.copy_image_info(t1_preprocessed, priors_image_list[i])
-
     labels_left = labels[1::2]
-    priors_image_left_list = priors_image_list[1::2]
-    
-    probability_images_left = list()
-    foreground_probability_images_left = list()
+    labels_right = labels[2::2]
     lower_bound_left = (76, 74, 56)
     upper_bound_left = (140, 138, 152)
-    priors_image_left_cropped_list  = [ants.crop_indices(p,  lower_bound_left,  upper_bound_left)  for p in priors_image_left_list]
-
-    tmp_cropped = ants.crop_indices(t1_preprocessed, lower_bound_left, upper_bound_left)
-    origin_left = tmp_cropped.origin
-
-    spacing = tmp_cropped.spacing
-    direction = tmp_cropped.direction
-
-    t1_template_roi_left = ants.crop_indices(t1_template, lower_bound_left, upper_bound_left)
-    t1_template_roi_left = (t1_template_roi_left - t1_template_roi_left.min()) / (t1_template_roi_left.max() - t1_template_roi_left.min()) * 2.0 - 1.0
-    t2_template_roi_left = None
-    if t2_template is not None:
-        t2_template_roi_left = ants.crop_indices(t2_template, lower_bound_left, upper_bound_left)
-        t2_template_roi_left = (t2_template_roi_left - t2_template_roi_left.min()) / (t2_template_roi_left.max() - t2_template_roi_left.min()) * 2.0 - 1.0
-
-    labels_right = labels[2::2]
-    priors_image_right_list = priors_image_list[2::2]
-
-    probability_images_right = list()
-    foreground_probability_images_right = list()
     lower_bound_right = (20, 74, 56)
     upper_bound_right = (84, 138, 152)
-    priors_image_right_cropped_list = [ants.crop_indices(p,  lower_bound_right, upper_bound_right) for p in priors_image_right_list]
 
-    tmp_cropped = ants.crop_indices(t1_preprocessed, lower_bound_right, upper_bound_right)
-    origin_right = tmp_cropped.origin
+    def _build_deepflash_cropped_priors():
+        spatial_priors_path = get_antstorch_data("deepFlashPriors")
+        spatial_priors = ants.image_read(spatial_priors_path)
+        priors_list = ants.ndimage_to_list(spatial_priors)
+        left_np = tuple(
+            np.ascontiguousarray(
+                ants.crop_indices(p, lower_bound_left, upper_bound_left).numpy(),
+                dtype=np.float32,
+            )
+            for p in priors_list[1::2]
+        )
+        right_np = tuple(
+            np.ascontiguousarray(
+                ants.crop_indices(p, lower_bound_right, upper_bound_right).numpy(),
+                dtype=np.float32,
+            )
+            for p in priors_list[2::2]
+        )
+        return left_np, right_np
 
-    t1_template_roi_right = ants.crop_indices(t1_template, lower_bound_right, upper_bound_right)
-    t1_template_roi_right = (t1_template_roi_right - t1_template_roi_right.min()) / (t1_template_roi_right.max() - t1_template_roi_right.min()) * 2.0 - 1.0
+    priors_image_left_cropped_list, priors_image_right_cropped_list = get_cached_data(
+        (
+            "deep_flash_priors_cropped_v1",
+            lower_bound_left,
+            upper_bound_left,
+            lower_bound_right,
+            upper_bound_right,
+        ),
+        _build_deepflash_cropped_priors,
+    )
+
+    t1_template_roi_left = None
+    t2_template_roi_left = None
+    t1_template_roi_right = None
     t2_template_roi_right = None
-    if t2_template is not None:
-        t2_template_roi_right = ants.crop_indices(t2_template, lower_bound_right, upper_bound_right)
-        t2_template_roi_right = (t2_template_roi_right - t2_template_roi_right.min()) / (t2_template_roi_right.max() - t2_template_roi_right.min()) * 2.0 - 1.0
+    if not use_rank_intensity:
+        t1_template_roi_left = ants.crop_indices(t1_template, lower_bound_left, upper_bound_left)
+        t1_template_roi_left = (
+            (t1_template_roi_left - t1_template_roi_left.min())
+            / (t1_template_roi_left.max() - t1_template_roi_left.min())
+            * 2.0
+            - 1.0
+        )
+        t1_template_roi_right = ants.crop_indices(t1_template, lower_bound_right, upper_bound_right)
+        t1_template_roi_right = (
+            (t1_template_roi_right - t1_template_roi_right.min())
+            / (t1_template_roi_right.max() - t1_template_roi_right.min())
+            * 2.0
+            - 1.0
+        )
+        if t2_template is not None:
+            t2_template_roi_left = ants.crop_indices(t2_template, lower_bound_left, upper_bound_left)
+            t2_template_roi_left = (
+                (t2_template_roi_left - t2_template_roi_left.min())
+                / (t2_template_roi_left.max() - t2_template_roi_left.min())
+                * 2.0
+                - 1.0
+            )
+            t2_template_roi_right = ants.crop_indices(t2_template, lower_bound_right, upper_bound_right)
+            t2_template_roi_right = (
+                (t2_template_roi_right - t2_template_roi_right.min())
+                / (t2_template_roi_right.max() - t2_template_roi_right.min())
+                * 2.0
+                - 1.0
+            )
 
     ################################
     #
@@ -499,8 +533,9 @@ def deep_flash(t1,
         sl_right[2],
     )
 
-    # Channels: [7 left ROIs, 7 right ROIs, n_aux_out summed L+R foreground heads]
-    tpl_channels = np.zeros((2 * n_sub + n_aux_out, *tpl_shape), dtype=np.float32)
+    # Channels: [7 left ROIs, 7 right ROIs, optional n_aux_out summed L+R foreground heads]
+    n_aux_warp = n_aux_out if return_probability_images else 0
+    tpl_channels = np.zeros((2 * n_sub + n_aux_warp, *tpl_shape), dtype=np.float32)
     main_l = pred_left[0]
     main_r = pred_right[0]
 
@@ -518,7 +553,7 @@ def deep_flash(t1,
         )
         tpl_channels[n_sub : 2 * n_sub] *= 0.5
 
-    for k in range(n_aux_out):
+    for k in range(n_aux_warp):
         aux_l = pred_left[k + 1]
         aux_r = pred_right[k + 1]
         ch = 2 * n_sub + k
@@ -537,15 +572,42 @@ def deep_flash(t1,
 
     del pred_left, pred_right, main_l, main_r
 
+    native_bbox = None
     if do_preprocessing:
         inv_tx = list(template_transforms['invtransforms'])
+        inv_flags = [str(tx).lower().endswith((".mat", ".txt")) for tx in inv_tx]
+        if not return_probability_images:
+            x_starts = [lower_bound_left[0], lower_bound_right[0]]
+            x_stops = [upper_bound_left[0], upper_bound_right[0]]
+            if use_contralaterality:
+                x_starts.extend([tpl_shape[0] - upper_bound_left[0], tpl_shape[0] - upper_bound_right[0]])
+                x_stops.extend([tpl_shape[0] - lower_bound_left[0], tpl_shape[0] - lower_bound_right[0]])
+            mtl_lo = (
+                float(min(x_starts)),
+                float(min(lower_bound_left[1], lower_bound_right[1])),
+                float(min(lower_bound_left[2], lower_bound_right[2])),
+            )
+            mtl_hi = (
+                float(max(x_stops)),
+                float(max(upper_bound_left[1], upper_bound_right[1])),
+                float(max(upper_bound_left[2], upper_bound_right[2])),
+            )
+            native_bbox = compute_linear_moving_box_in_fixed(
+                fixed=t1,
+                moving_ref=t1_preprocessed,
+                moving_lo=mtl_lo,
+                moving_hi=mtl_hi,
+                transformlist=inv_tx,
+                whichtoinvert=inv_flags,
+            )
         warped_all = batch_apply_transforms_channels(
             fixed=t1,
             moving_ref=t1_preprocessed,
             channels_xyz=tpl_channels,
             transformlist=inv_tx,
-            whichtoinvert=[str(tx).lower().endswith((".mat", ".txt")) for tx in inv_tx],
+            whichtoinvert=inv_flags,
             device=device,
+            fixed_bbox=native_bbox,
         )
     else:
         warped_all = tpl_channels
@@ -560,21 +622,37 @@ def deep_flash(t1,
     # Combine priors & convert to segmentation via NumPy argmax + LUT
     #
     ################################
-    probs_fg_14 = np.empty((2 * n_sub, *t1.shape), dtype=np.float32)
+    box_shape = warped_left.shape[1:]
+    probs_fg_14 = np.empty((2 * n_sub, *box_shape), dtype=np.float32)
     probs_fg_14[0::2] = warped_left
     probs_fg_14[1::2] = warped_right
 
     fg_sum = np.sum(probs_fg_14, axis=0)
     bg_prob = 1.0 - fg_sum
 
-    seg_idx = np.where(fg_sum > bg_prob, np.argmax(probs_fg_14, axis=0) + 1, 0)
-    relabeled_arr = relabel_segmentation_lut(seg_idx, labels, dtype=np.float32)
+    sub_seg_idx = np.where(fg_sum > bg_prob, np.argmax(probs_fg_14, axis=0) + 1, 0)
+    sub_relabeled = relabel_segmentation_lut(sub_seg_idx, labels, dtype=np.float32)
+    if native_bbox is None:
+        relabeled_arr = sub_relabeled
+    else:
+        relabeled_arr = np.zeros(t1.shape, dtype=np.float32)
+        if sub_relabeled.size > 0:
+            relabeled_arr[native_bbox] = sub_relabeled
     relabeled_image = ants.from_numpy(
         relabeled_arr,
         origin=t1.origin,
         spacing=t1.spacing,
         direction=t1.direction,
     )
+
+    if not return_probability_images:
+        return {
+            'segmentation_image': relabeled_image,
+            'probability_images': None,
+            'medial_temporal_lobe_probability_image': None,
+            'other_region_probability_image': None,
+            'hippocampal_probability_image': None,
+        }
 
     probability_images.append(
         ants.from_numpy(
