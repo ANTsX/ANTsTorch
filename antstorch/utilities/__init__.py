@@ -71,3 +71,4 @@ from .backend_manager import set_default_backend, get_default_backend
 
 from .weingarten_image_curvature import weingarten_image_curvature
 from .denoise_image import denoise_image
+from ..socrates import atropos_socrates

@@ -3,6 +3,8 @@ from functools import lru_cache
 import torch
 from torch.autograd.function import once_differentiable
 
+from ._aot import get_aot_ext
+
 _SOURCE = r'''
 #include <metal_stdlib>
 using namespace metal;
@@ -115,9 +117,22 @@ class _Sample(torch.autograd.Function):
     @staticmethod
     def forward(ctx, image, grid, mode, padding, align):
         image, grid = image.contiguous(), grid.contiguous()
+        is_nearest = mode == 'nearest'
+        aot_ext = get_aot_ext()
+        if aot_ext is not None and aot_ext.has_mps():
+            ctx.use_aot = True
+            ctx.align = bool(align)
+            ctx.padding = int(padding)
+            ctx.is_nearest = bool(is_nearest)
+            ctx.save_for_backward(image, grid)
+            return aot_ext.grid_sample_3d_forward_mps(
+                image, grid, bool(align), int(padding), bool(is_nearest)
+            )
+
+        ctx.use_aot = False
         n,c,d,h,w=image.shape
         points=grid.shape[1]*grid.shape[2]*grid.shape[3]
-        params=torch.tensor([n,c,d,h,w,points,int(align),padding,int(mode=='nearest'),
+        params=torch.tensor([n,c,d,h,w,points,int(align),padding,int(is_nearest),
                              int(ctx.needs_input_grad[0]),int(ctx.needs_input_grad[1])],
                             dtype=torch.int32,device=image.device)
         output=torch.empty((n,c,*grid.shape[1:4]),dtype=image.dtype,device=image.device)
@@ -133,10 +148,25 @@ class _Sample(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        image,grid,params=ctx.saved_tensors
         need_image,need_grid=ctx.needs_input_grad[:2]
         if need_image and torch.are_deterministic_algorithms_enabled():
             raise RuntimeError('Metal grid_sample image backward uses nondeterministic atomic additions')
+        if getattr(ctx, 'use_aot', False):
+            image, grid = ctx.saved_tensors
+            aot_ext = get_aot_ext()
+            gi, gg = aot_ext.grid_sample_3d_backward_mps(
+                image,
+                grid,
+                grad.contiguous(),
+                ctx.align,
+                ctx.padding,
+                ctx.is_nearest,
+                bool(need_image),
+                bool(need_grid),
+            )
+            return gi if need_image else None, gg if need_grid else None, None, None, None
+
+        image,grid,params=ctx.saved_tensors
         gi=torch.zeros_like(image) if need_image else image.new_zeros(1)
         gg=torch.zeros_like(grid) if need_grid else image.new_zeros(1)
         points=grid.numel()//3
@@ -163,6 +193,7 @@ def grid_sample_3d_metal(input, grid, mode='bilinear', padding_mode='zeros', ali
         raise ValueError('Metal sampler currently requires 32-bit indexing')
     if mode not in ('bilinear','nearest') or padding_mode not in ('zeros','border','reflection'):
         raise ValueError('unsupported sampling or padding mode')
-    if not hasattr(torch.mps,'compile_shader'):
-        raise RuntimeError('This PyTorch build lacks torch.mps.compile_shader')
+    aot_ext = get_aot_ext()
+    if not ((aot_ext is not None and aot_ext.has_mps()) or hasattr(torch.mps,'compile_shader')):
+        raise RuntimeError('This PyTorch build lacks Metal shader compilation and antstorch._C MPS support')
     return _Sample.apply(input,grid,mode,{'zeros':0,'border':1,'reflection':2}[padding_mode],bool(align_corners))

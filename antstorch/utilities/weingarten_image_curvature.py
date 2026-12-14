@@ -4,6 +4,7 @@ from typing import Optional, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
+from .._aot import get_aot_op
 from .._torch_compat import grid_sample
 import ants
 
@@ -55,6 +56,7 @@ def _compute_cse_gradient_3d(
     spacing: np.ndarray,
     sigma_f: float,
     truncate: float = 4.0,
+    g_mat_t: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute physical 3D Gaussian gradient `(1, 3, D, H, W)` with separable CSE convolutions."""
     s0, s1, s2 = float(spacing[0]), float(spacing[1]), float(spacing[2])
@@ -65,6 +67,17 @@ def _compute_cse_gradient_3d(
     k1_h = _get_gaussian_kernel_1d(sigma_f / s1, 1, truncate, device=dev).flip(0)
     k0_w = _get_gaussian_kernel_1d(sigma_f / s2, 0, truncate, device=dev).flip(0)
     k1_w = _get_gaussian_kernel_1d(sigma_f / s2, 1, truncate, device=dev).flip(0)
+
+    if vol3.dtype == torch.float32 and not (torch.is_grad_enabled() and vol3.requires_grad):
+        aot_cse = get_aot_op(dev, "weingarten_cse_grad_3d")
+        if aot_cse is not None:
+            gm = (
+                g_mat_t
+                if g_mat_t is not None
+                else torch.eye(3, dtype=torch.float32, device=dev).contiguous()
+            )
+            return aot_cse(vol3, k0_d, k1_d, k0_h, k1_h, k0_w, k1_w, s0, s1, s2, gm)
+
     rd, rh, rw = k0_d.shape[0] // 2, k0_h.shape[0] // 2, k0_w.shape[0] // 2
 
     if dev.type == "cpu":
@@ -81,38 +94,44 @@ def _compute_cse_gradient_3d(
         ix = F.conv3d(_pad_symmetric_1d(gh00, rd, 2), k1_d.view(1, 1, -1, 1, 1)) / s0
         iy = F.conv3d(_pad_symmetric_1d(gh10, rd, 2), k0_d.view(1, 1, -1, 1, 1)) / s1
         iz = F.conv3d(_pad_symmetric_1d(gh01, rd, 2), k0_d.view(1, 1, -1, 1, 1)) / s2
-        return torch.cat([ix, iy, iz], dim=1)
+        grad = torch.cat([ix, iy, iz], dim=1)
+    else:
+        vw = _pad_symmetric_1d(vol3.unsqueeze(1), rw, 3)
+        gw0 = F.conv2d(vw, k0_w.view(1, 1, 1, -1))
+        gw1 = F.conv2d(vw, k1_w.view(1, 1, 1, -1))
 
-    vw = _pad_symmetric_1d(vol3.unsqueeze(1), rw, 3)
-    gw0 = F.conv2d(vw, k0_w.view(1, 1, 1, -1))
-    gw1 = F.conv2d(vw, k1_w.view(1, 1, 1, -1))
+        vh0 = _pad_symmetric_1d(gw0, rh, 2)
+        gh00 = F.conv2d(vh0, k0_h.view(1, 1, -1, 1))
+        gh10 = F.conv2d(vh0, k1_h.view(1, 1, -1, 1))
+        gh01 = F.conv2d(_pad_symmetric_1d(gw1, rh, 2), k0_h.view(1, 1, -1, 1))
 
-    vh0 = _pad_symmetric_1d(gw0, rh, 2)
-    gh00 = F.conv2d(vh0, k0_h.view(1, 1, -1, 1))
-    gh10 = F.conv2d(vh0, k1_h.view(1, 1, -1, 1))
-    gh01 = F.conv2d(_pad_symmetric_1d(gw1, rh, 2), k0_h.view(1, 1, -1, 1))
-
-    pd0 = _pad_symmetric_1d(gh00.squeeze(1).permute(1, 0, 2).unsqueeze(1), rd, 2)
-    ix = F.conv2d(pd0, k1_d.view(1, 1, -1, 1)).squeeze(1).permute(1, 0, 2) / s0
-    iy = (
-        F.conv2d(
-            _pad_symmetric_1d(gh10.squeeze(1).permute(1, 0, 2).unsqueeze(1), rd, 2),
-            k0_d.view(1, 1, -1, 1),
+        pd0 = _pad_symmetric_1d(gh00.squeeze(1).permute(1, 0, 2).unsqueeze(1), rd, 2)
+        ix = F.conv2d(pd0, k1_d.view(1, 1, -1, 1)).squeeze(1).permute(1, 0, 2) / s0
+        iy = (
+            F.conv2d(
+                _pad_symmetric_1d(gh10.squeeze(1).permute(1, 0, 2).unsqueeze(1), rd, 2),
+                k0_d.view(1, 1, -1, 1),
+            )
+            .squeeze(1)
+            .permute(1, 0, 2)
+            / s1
         )
-        .squeeze(1)
-        .permute(1, 0, 2)
-        / s1
-    )
-    iz = (
-        F.conv2d(
-            _pad_symmetric_1d(gh01.squeeze(1).permute(1, 0, 2).unsqueeze(1), rd, 2),
-            k0_d.view(1, 1, -1, 1),
+        iz = (
+            F.conv2d(
+                _pad_symmetric_1d(gh01.squeeze(1).permute(1, 0, 2).unsqueeze(1), rd, 2),
+                k0_d.view(1, 1, -1, 1),
+            )
+            .squeeze(1)
+            .permute(1, 0, 2)
+            / s2
         )
-        .squeeze(1)
-        .permute(1, 0, 2)
-        / s2
-    )
-    return torch.stack([ix, iy, iz], dim=0).unsqueeze(0)
+        grad = torch.stack([ix, iy, iz], dim=0).unsqueeze(0)
+
+    if g_mat_t is not None and not torch.allclose(
+        g_mat_t, torch.eye(3, dtype=g_mat_t.dtype, device=g_mat_t.device), atol=1e-6
+    ):
+        grad = torch.einsum("ab,nbdhw->nadhw", g_mat_t.to(device=dev, dtype=grad.dtype), grad).contiguous()
+    return grad
 
 
 def _classify_hk_8class(H: torch.Tensor, K: torch.Tensor, th: float = 1e-6) -> torch.Tensor:
@@ -238,12 +257,16 @@ def weingarten_image_curvature(
         device = torch.device(device)
 
     d_mat = np.asarray(image.direction, dtype=np.float64)
-    if d_mat.shape != (image.dimension, image.dimension) or not np.allclose(
-        d_mat.T @ d_mat, np.eye(image.dimension), atol=1e-3
+    if (
+        d_mat.shape != (image.dimension, image.dimension)
+        or not np.all(np.isfinite(d_mat))
+        or abs(float(np.linalg.det(d_mat))) <= 1e-6
     ):
-        raise ValueError(
-            "image.direction must be orthonormal (no shear); resample to an orthonormal grid first."
-        )
+        raise ValueError("image.direction must be a finite non-singular matrix.")
+
+    is_orthonormal = bool(
+        np.allclose(d_mat.T @ d_mat, np.eye(image.dimension), atol=1e-3)
+    )
 
     # Replicate 2D slice into a 3D volume matching ANTsPy/ITK conventions
     if image.dimension == 2:
@@ -252,21 +275,31 @@ def weingarten_image_curvature(
         voxvals = image.numpy()
         for k in range(1, 7):
             temp[: d[0], : d[1], k] = voxvals
-        temp_img = ants.from_numpy(temp)
-        myspc = list(image.spacing) + [min(image.spacing)]
-        temp_img.set_spacing(myspc)
-        temp_img.set_direction(np.eye(3))
-        temp_img = temp_img.clone("float")
+        spacing = np.array(list(image.spacing) + [min(image.spacing)], dtype=np.float32)
+        array = temp
+        d3_mat = np.eye(3, dtype=np.float64)
+        d3_mat[:2, :2] = d_mat
     else:
-        temp_img = image.clone("float")
-        temp_img.set_direction(np.eye(3))
+        spacing = np.array(image.spacing, dtype=np.float32)
+        img_np = image.view() if hasattr(image, "view") else image.numpy()
+        array = np.ascontiguousarray(img_np, dtype=np.float32)
+        d3_mat = d_mat
 
-    spacing = np.array(temp_img.spacing, dtype=np.float32)
-    array = temp_img.numpy().astype(np.float32)
+    if is_orthonormal:
+        g_mat_np = np.eye(3, dtype=np.float32)
+        v_mat_np = np.diag(1.0 / spacing.astype(np.float64)).astype(np.float32)
+    else:
+        inv_d3 = np.linalg.inv(d3_mat)
+        g_mat_np = inv_d3.T.astype(np.float32)
+        v_mat_np = (np.diag(1.0 / spacing.astype(np.float64)) @ inv_d3).astype(np.float32)
+
+    g_mat_t = torch.from_numpy(np.ascontiguousarray(g_mat_np)).to(device=device, dtype=torch.float32)
+    v_mat_t = torch.from_numpy(np.ascontiguousarray(v_mat_np)).to(device=device, dtype=torch.float32)
 
     # Process mask and 3-voxel border exclusion on full grid
     margin = 3
-    if mask is not None:
+    has_user_mask = mask is not None
+    if has_user_mask:
         if isinstance(mask, ants.ANTsImage):
             if mask.shape != image.shape or not ants.image_physical_space_consistency(image, mask):
                 raise ValueError("mask physical space (origin/spacing/direction) and shape must match image.")
@@ -289,20 +322,6 @@ def weingarten_image_curvature(
             mask_bool = mask_arr
     else:
         mask_bool = array > 0.0
-
-    mask_np = np.array(mask_bool, copy=True)
-    if min(mask_np.shape) <= 2 * margin:
-        mask_np[...] = False
-    else:
-        mask_np[:margin, :, :] = False
-        mask_np[-margin:, :, :] = False
-        mask_np[:, :margin, :] = False
-        mask_np[:, -margin:, :] = False
-        mask_np[:, :, :margin] = False
-        mask_np[:, :, -margin:] = False
-
-    valid_indices = np.argwhere(mask_np)
-    num_voxels = len(valid_indices)
 
     full_shape = array.shape
     need_h = opt_mode in ("mean", "both", "all")
@@ -333,7 +352,7 @@ def weingarten_image_curvature(
         assert h_full is not None and k_full is not None and c_full is not None
         return _package_single(h_full), _package_single(k_full), _package_single(c_full)
 
-    if num_voxels == 0:
+    if min(full_shape) <= 2 * margin:
         zeros = np.zeros(full_shape, dtype=np.float32)
         return _package_outputs(
             zeros if need_h else None,
@@ -341,32 +360,50 @@ def weingarten_image_curvature(
             zeros.copy() if need_c else None,
         )
 
+    interior_view = mask_bool[
+        margin : full_shape[0] - margin,
+        margin : full_shape[1] - margin,
+        margin : full_shape[2] - margin,
+    ]
+    proj0 = interior_view.any(axis=(1, 2))
+    if not bool(proj0.any()):
+        zeros = np.zeros(full_shape, dtype=np.float32)
+        return _package_outputs(
+            zeros if need_h else None,
+            zeros.copy() if need_k else None,
+            zeros.copy() if need_c else None,
+        )
+
+    nz0 = np.flatnonzero(proj0) + margin
+    nz1 = np.flatnonzero(interior_view.any(axis=(0, 2))) + margin
+    nz2 = np.flatnonzero(interior_view.any(axis=(0, 1))) + margin
+    min_idx = np.array([int(nz0[0]), int(nz1[0]), int(nz2[0])], dtype=np.int64)
+    max_idx = np.array([int(nz0[-1]), int(nz1[-1]), int(nz2[-1])], dtype=np.int64)
+
     # Halo-padded bounding box crop on 3D volumes when mask is localized (<85% of voxels)
     lo = np.array([0, 0, 0], dtype=np.int64)
     hi = np.array(full_shape, dtype=np.int64)
     if image.dimension == 3:
         delta_diag = 0.5 * float(np.sqrt(3.0)) * float(np.min(spacing))
-        pads = [
-            max(int(4.0 * (sigma_f / float(spacing[a])) + 0.5), 1)
-            + int(np.ceil(delta_diag / float(spacing[a])))
-            + 3
-            for a in range(3)
-        ]
-        cand_lo = np.maximum(valid_indices.min(axis=0) - pads, 0)
-        cand_hi = np.minimum(valid_indices.max(axis=0) + pads + 1, full_shape)
+        pads = np.array(
+            [
+                max(int(4.0 * (sigma_f / float(spacing[a])) + 0.5), 1)
+                + int(np.ceil(delta_diag / float(spacing[a])))
+                + 3
+                for a in range(3)
+            ],
+            dtype=np.int64,
+        )
+        cand_lo = np.maximum(min_idx - pads, 0)
+        cand_hi = np.minimum(max_idx + pads + 1, full_shape)
         if int(np.prod(cand_hi - cand_lo)) < int(0.85 * array.size):
             lo = cand_lo
             hi = cand_hi
 
-    sub_array = array[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
+    sub_array = np.ascontiguousarray(array[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]], dtype=np.float32)
     shape_d, shape_h, shape_w = sub_array.shape
-    img_t = torch.from_numpy(np.ascontiguousarray(sub_array)).to(device)
-    grad_vol = _compute_cse_gradient_3d(img_t, spacing, sigma_f)
-    del img_t
-
-    out_h_sub = torch.zeros((shape_d, shape_h, shape_w), dtype=torch.float32, device=device) if need_h else None
-    out_k_sub = torch.zeros((shape_d, shape_h, shape_w), dtype=torch.float32, device=device) if need_k else None
-    out_c_sub = torch.zeros((shape_d, shape_h, shape_w), dtype=torch.float32, device=device) if need_c else None
+    img_t = torch.from_numpy(sub_array).to(device)
+    grad_vol = _compute_cse_gradient_3d(img_t, spacing, sigma_f, g_mat_t=g_mat_t)
 
     # Precompute 27-neighborhood offsets and pseudo-inverse matrix D_pinv
     delta = 0.5 * float(np.min(spacing))
@@ -379,15 +416,76 @@ def weingarten_image_curvature(
     )  # (27, 3)
     D_pinv = np.linalg.pinv(D)  # (3, 27)
 
-    grid_coeffs_t = torch.from_numpy(grid_coeffs.astype(np.float32)).to(device)
-    D_pinv_t = torch.from_numpy(D_pinv.astype(np.float32)).to(device)
+    grid_coeffs_t = torch.from_numpy(np.ascontiguousarray(grid_coeffs, dtype=np.float32)).to(device)
+    D_pinv_t = torch.from_numpy(np.ascontiguousarray(D_pinv, dtype=np.float32)).to(device)
+
+    aot_w27 = get_aot_op(device, "weingarten_tangent27_3d")
+    if aot_w27 is not None:
+        if has_user_mask:
+            sub_mask_u8 = torch.from_numpy(
+                np.ascontiguousarray(mask_bool[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]], dtype=np.uint8)
+            ).to(device)
+        else:
+            sub_mask_u8 = torch.empty(0, dtype=torch.uint8, device=device)
+        d_pinv_uv_2d = D_pinv_t[1:3].contiguous()
+        h_t, k_t, c_t = aot_w27(
+            img_t,
+            grad_vol,
+            sub_mask_u8,
+            grid_coeffs_t,
+            d_pinv_uv_2d,
+            v_mat_t,
+            int(lo[0]),
+            int(lo[1]),
+            int(lo[2]),
+            int(full_shape[0]),
+            int(full_shape[1]),
+            int(full_shape[2]),
+            bool(need_h),
+            bool(need_k),
+            bool(need_c),
+        )
+        del img_t, grad_vol
+        out_h_sub = h_t if need_h else None
+        out_k_sub = k_t if need_k else None
+        out_c_sub = c_t if need_c else None
+
+        def _scatter_full_aot(sub_t: Optional[torch.Tensor]) -> Optional[np.ndarray]:
+            if sub_t is None:
+                return None
+            sub_np = sub_t.cpu().numpy()
+            if sub_np.shape == full_shape:
+                return sub_np
+            full_np = np.zeros(full_shape, dtype=np.float32)
+            full_np[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]] = sub_np
+            return full_np
+
+        return _package_outputs(
+            _scatter_full_aot(out_h_sub),
+            _scatter_full_aot(out_k_sub),
+            _scatter_full_aot(out_c_sub),
+        )
+
+    del img_t
+    mask_np = np.array(mask_bool, copy=True)
+    mask_np[:margin, :, :] = False
+    mask_np[-margin:, :, :] = False
+    mask_np[:, :margin, :] = False
+    mask_np[:, -margin:, :] = False
+    mask_np[:, :, :margin] = False
+    mask_np[:, :, -margin:] = False
+    valid_indices = np.argwhere(mask_np)
+    num_voxels = len(valid_indices)
+
+    out_h_sub = torch.zeros((shape_d, shape_h, shape_w), dtype=torch.float32, device=device) if need_h else None
+    out_k_sub = torch.zeros((shape_d, shape_h, shape_w), dtype=torch.float32, device=device) if need_k else None
+    out_c_sub = torch.zeros((shape_d, shape_h, shape_w), dtype=torch.float32, device=device) if need_c else None
 
     D_pinv_uv_t = D_pinv_t[1:3].unsqueeze(0)  # (1, 2, 27)
     ui = grid_coeffs_t[:, 1].view(1, 27, 1)
     vi = grid_coeffs_t[:, 2].view(1, 27, 1)
     zi = grid_coeffs_t[:, 0].view(1, 27, 1)
 
-    spacing_t = torch.from_numpy(spacing).to(device)
     valid_local_t = torch.from_numpy((valid_indices - lo[None, :]).astype(np.int64)).to(device)
 
     for start_idx in range(0, num_voxels, chunk_size):
@@ -397,12 +495,10 @@ def weingarten_image_curvature(
         h_idx = idx_chunk[:, 1]
         w_idx = idx_chunk[:, 2]
 
-        # 1. Local physical coordinates (origin cancels analytically in P -> voxel_coords)
-        Q = spacing_t * idx_chunk.to(torch.float32)  # (M, 3)
-
-        # 2. Vectorized gradient at voxel centers
+        # 1. Vectorized gradient at voxel centers
         normal_unnorm = grad_vol[0, :, d_idx, h_idx, w_idx].t()  # (M, 3)
         mag = torch.norm(normal_unnorm, dim=1, keepdim=True)
+        stat_mask = (mag <= 1e-5).squeeze(1)
         normal = torch.where(mag > 1e-5, normal_unnorm / mag, torch.zeros_like(normal_unnorm))
 
         # 3. Construct orthonormal tangent frame (tangent1, tangent2)
@@ -453,15 +549,15 @@ def weingarten_image_curvature(
         t2_mag = torch.where(t2_mag > 1e-9, t2_mag, torch.ones_like(t2_mag))
         tangent2 = tangent2 / t2_mag
 
-        # 4. Generate 27 neighborhood points P in cropped physical space
-        P = (
-            Q.unsqueeze(1)
-            + ui * tangent1.unsqueeze(1)
+        # 4. Generate 27 neighborhood continuous voxel offsets via V_mat = diag(1/sp) @ D^{-1}
+        phys_delta = (
+            ui * tangent1.unsqueeze(1)
             + vi * tangent2.unsqueeze(1)
             + zi * normal.unsqueeze(1)
         )  # (M, 27, 3)
-
-        voxel_coords = P / spacing_t
+        voxel_coords = idx_chunk.to(torch.float32).unsqueeze(1) + torch.matmul(
+            phys_delta, v_mat_t.t()
+        )
         grid_w = 2.0 * voxel_coords[:, :, 2] / (shape_w - 1) - 1.0
         grid_h = 2.0 * voxel_coords[:, :, 1] / (shape_h - 1) - 1.0
         grid_d = 2.0 * voxel_coords[:, :, 0] / (shape_d - 1) - 1.0
@@ -489,7 +585,7 @@ def weingarten_image_curvature(
         d = torch.sum(dNdv * tangent2, dim=1)
         if opt_mode == "mean":
             H = 0.5 * (a + d)
-            H = torch.where(torch.isfinite(H), H, torch.zeros_like(H))
+            H = torch.where(torch.isfinite(H) & (~stat_mask), H, torch.zeros_like(H))
             assert out_h_sub is not None
             out_h_sub[d_idx, h_idx, w_idx] = H
         else:
@@ -498,12 +594,12 @@ def weingarten_image_curvature(
             m = 0.5 * (b + c)
             K = a * d - m * m
             if opt_mode == "gaussian":
-                K = torch.where(torch.isfinite(K), K, torch.zeros_like(K))
+                K = torch.where(torch.isfinite(K) & (~stat_mask), K, torch.zeros_like(K))
                 assert out_k_sub is not None
                 out_k_sub[d_idx, h_idx, w_idx] = K
             else:
                 H = 0.5 * (a + d)
-                valid_hk = torch.isfinite(H) & torch.isfinite(K)
+                valid_hk = torch.isfinite(H) & torch.isfinite(K) & (~stat_mask)
                 H = torch.where(valid_hk, H, torch.zeros_like(H))
                 K = torch.where(valid_hk, K, torch.zeros_like(K))
                 if out_h_sub is not None:

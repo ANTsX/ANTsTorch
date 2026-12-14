@@ -403,3 +403,61 @@ def test_weingarten_torch_tensor_mask_support(test_sphere_image):
         test_sphere_image, sigma=1.5, opt="mean", mask=(test_sphere_image.numpy() > 0.1), device="cpu"
     )
     np.testing.assert_allclose(curv_t.numpy(), curv_np.numpy(), atol=1e-6)
+
+
+def test_aot_weingarten_parity_thread_determinism_and_sheared_direction(monkeypatch, test_sphere_anisotropic):
+    """Verify AOT Weingarten H, K, characterize parity (r > 0.99999), 0.0 thread variance, and sheared direction."""
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "1")
+    h_ref, k_ref, c_ref = [
+        im.numpy()
+        for im in weingarten_image_curvature(test_sphere_anisotropic, sigma=1.4, opt="all", device="cpu")
+    ]
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    prev_t = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        h_1, k_1, c_1 = [
+            im.numpy()
+            for im in weingarten_image_curvature(test_sphere_anisotropic, sigma=1.4, opt="all", device="cpu")
+        ]
+        torch.set_num_threads(4)
+        h_4, k_4, c_4 = [
+            im.numpy()
+            for im in weingarten_image_curvature(test_sphere_anisotropic, sigma=1.4, opt="all", device="cpu")
+        ]
+    finally:
+        torch.set_num_threads(prev_t)
+
+    assert float(np.max(np.abs(h_1 - h_4))) == 0.0
+    assert float(np.max(np.abs(k_1 - k_4))) == 0.0
+    assert float(np.max(np.abs(c_1 - c_4))) == 0.0
+
+    fg = (h_ref != 0.0) & (test_sphere_anisotropic.numpy() > 0.01)
+    assert float(np.corrcoef(h_4[fg], h_ref[fg])[0, 1]) > 0.99999
+    assert float(np.corrcoef(k_4[fg], k_ref[fg])[0, 1]) > 0.99999
+    assert int(np.sum(c_4[fg] != c_ref[fg])) == 0
+
+    # Sheared non-orthonormal physical direction: physical sphere x(i) = D @ diag(sp) @ (i - c) has constant H = 1/R!
+    d_shear = np.array([[1.0, 0.25, 0.0], [0.0, 1.0, 0.15], [0.0, 0.0, 1.0]], dtype=np.float64)
+    sp = np.array([0.9, 1.1, 1.0], dtype=np.float64)
+    idx_grid = np.stack(np.meshgrid(np.arange(35), np.arange(35), np.arange(35), indexing="ij"), axis=-1) - 17.0
+    phys_pts = idx_grid @ (d_shear @ np.diag(sp)).T
+    r_phys = np.linalg.norm(phys_pts - np.array([0.13, -0.19, 0.21]), axis=-1)
+    vol_shear = np.where(r_phys < 11.0, 1.0 - (r_phys / 11.0) ** 2, 0.0).astype(np.float32)
+    img_shear = ants.from_numpy(vol_shear, spacing=tuple(sp), direction=d_shear)
+
+    h_sh, k_sh = weingarten_image_curvature(img_shear, sigma=1.2, opt="both", device="cpu")
+    shell = (r_phys > 5.5) & (r_phys < 7.5)
+    # On a true physical sphere of radius r ~ 6.5 mm, mean curvature magnitude |H| ~ 1/r ~ 0.154 with tight CV (<6%)
+    h_vals = np.abs(h_sh.numpy()[shell])
+    expected_h = 1.0 / r_phys[shell]
+    assert float(np.mean(np.abs(h_vals - expected_h))) < 0.012
+    assert np.all((h_sh.numpy()[shell] ** 2 - k_sh.numpy()[shell]) >= -1e-5)
+
+    # Near-singular direction matrix (|det| <= 1e-6) must raise ValueError cleanly
+    d_sing = np.array([[1.0, 1.0 - 1e-8, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    img_sing = ants.from_numpy(vol_shear, spacing=tuple(sp), direction=d_sing)
+    with pytest.raises(ValueError, match="non-singular"):
+        weingarten_image_curvature(img_sing, sigma=1.0, opt="mean", device="cpu")
+

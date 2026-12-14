@@ -512,6 +512,12 @@ def get_physical_to_normalized_affine(shape_t, spacing_t, origin_t, direction_t)
 def physical_to_normalized_fast(phys_coords, M, b):
     """``phys_coords @ M + b`` over the last axis for ``(M, b)`` from :func:`get_physical_to_normalized_affine`."""
     dim = phys_coords.shape[-1]
+    if dim == 3:
+        from ._dd_kernels import fused_vec3_affine_3d
+
+        fast = fused_vec3_affine_3d(phys_coords, M, bias=b)
+        if fast is not None:
+            return fast
     return (phys_coords.reshape(-1, dim) @ M + b).view(phys_coords.shape)
 
 
@@ -554,6 +560,11 @@ def resize_field(field: torch.Tensor, size, mode: str = None) -> torch.Tensor:
 
 
 def physical_disp_to_normalized_fast(x_phys_base, disp, M, b, subtract: bool = False):
-    """``(x_phys_base +/- disp) @ M + b`` (port of ``syntx.spatial.physical_disp_to_normalized_fast``; syntx's fused
-    Metal / CUDA path is not ported, this is its PyTorch fallback)."""
+    """``(x_phys_base +/- disp) @ M + b`` (port of ``syntx.spatial.physical_disp_to_normalized_fast``)."""
+    if disp.shape[-1] == 3:
+        from ._dd_kernels import fused_vec3_affine_3d
+
+        fast = fused_vec3_affine_3d(disp, M, bias=b, add_base=x_phys_base, subtract_x=subtract)
+        if fast is not None:
+            return fast
     return physical_to_normalized_fast((x_phys_base - disp) if subtract else (x_phys_base + disp), M, b)

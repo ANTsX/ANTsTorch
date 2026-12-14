@@ -8,6 +8,8 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
+from .._aot import get_aot_op
+
 _MSL_CACHE: dict[str, object] = {}
 _CUDA_CACHE: dict[Tuple[int, str], object] = {}
 _BLOCK_SIZE = 256
@@ -701,12 +703,33 @@ def custom_kernels_enabled() -> bool:
 
 
 def has_mps_shader_backend(device: torch.device) -> bool:
-    """Check whether Metal shader compilation is available for ``device``."""
+    """Check whether Metal shader or AOT MPS kernel execution is available for ``device``."""
     return bool(
         custom_kernels_enabled()
         and device.type == "mps"
-        and hasattr(torch.mps, "compile_shader")
+        and (
+            get_aot_op(device, "sanlm_denoise_core_3d") is not None
+            or hasattr(torch.mps, "compile_shader")
+        )
     )
+
+
+def cephes_i0e(x: Tensor) -> Tensor:
+    """Evaluate float32 Chebyshev-approximated ``i0e(x)`` via AOT ``antstorch._C`` or ``torch.special.i0e``."""
+    if x.dtype == torch.float32 and not (torch.is_grad_enabled() and x.requires_grad):
+        op = get_aot_op(x.device, "cephes_i0e")
+        if op is not None:
+            return op(x)
+    return torch.special.i0e(x.cpu() if x.device.type == "mps" else x).to(x.device)
+
+
+def cephes_i1e(x: Tensor) -> Tensor:
+    """Evaluate float32 Chebyshev-approximated ``i1e(x)`` via AOT ``antstorch._C`` or ``torch.special.i1e``."""
+    if x.dtype == torch.float32 and not (torch.is_grad_enabled() and x.requires_grad):
+        op = get_aot_op(x.device, "cephes_i1e")
+        if op is not None:
+            return op(x)
+    return torch.special.i1e(x.cpu() if x.device.type == "mps" else x).to(x.device)
 
 
 def has_cuda_nvrtc_backend(device: torch.device) -> bool:
@@ -782,11 +805,6 @@ def sanlm_denoise_core_3d(
         return None
 
     dev = tensor.device
-    use_mps = has_mps_shader_backend(dev)
-    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
-    if not (use_mps or use_cuda):
-        return None
-
     b_sz, _, nz, ny, nx = (int(d) for d in tensor.shape)
     pz, py, px = (int(v) for v in p_rad)
     rz, ry, rx = (int(v) for v in r_rad)
@@ -795,6 +813,59 @@ def sanlm_denoise_core_3d(
         return None
     if min(pz, py, px, rz, ry, rx) < 0:
         return None
+
+    use_mps = has_mps_shader_backend(dev)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
+
+    if dev.type == "cpu" and not use_mps and not use_cuda:
+        aot_cpu = get_aot_op(dev, "sanlm_denoise_core_3d")
+        if aot_cpu is not None:
+            return aot_cpu(
+                tensor,
+                mean_t,
+                var_t,
+                res,
+                local_noise_var,
+                val_img,
+                c_valid.to(torch.uint8),
+                max_val,
+                pz,
+                py,
+                px,
+                rz,
+                ry,
+                rx,
+                float(epsilon),
+                float(mean_thresh),
+                float(var_thresh),
+            )
+        return None
+
+    if not (use_mps or use_cuda):
+        return None
+
+    if dev.type in ("mps", "cuda") and max(pz, py, px) <= 1 and max(rz, ry, rx) <= 2:
+        aot_gpu = get_aot_op(dev, "sanlm_denoise_core_3d")
+        if aot_gpu is not None:
+            return aot_gpu(
+                tensor,
+                mean_t,
+                var_t,
+                res,
+                local_noise_var,
+                val_img,
+                c_valid.to(torch.uint8),
+                max_val,
+                pz,
+                py,
+                px,
+                rz,
+                ry,
+                rx,
+                float(epsilon),
+                float(mean_thresh),
+                float(var_thresh),
+            )
 
     if use_mps:
         lib = _get_msl_library()

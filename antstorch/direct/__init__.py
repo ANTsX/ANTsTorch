@@ -6,7 +6,13 @@ core can be used independently of the higher-level segmentation workflows in
 here as the ITK-compatible port is added.
 """
 
-from .bridge import kelly_kapowski
-from .core import DiReCTResult, direct_cortical_thickness
+from .bridge import kelly_kapowski, kelly_kapowski_batch
+from .core import DiReCTResult, direct_cortical_thickness, direct_cortical_thickness_batch
 
-__all__ = ["DiReCTResult", "direct_cortical_thickness", "kelly_kapowski"]
+__all__ = [
+    "DiReCTResult",
+    "direct_cortical_thickness",
+    "direct_cortical_thickness_batch",
+    "kelly_kapowski",
+    "kelly_kapowski_batch",
+]

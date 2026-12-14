@@ -539,6 +539,7 @@ def _install_cpu_cuda_shim_dispatch(monkeypatch, cuda_lib):
         return launch
 
     monkeypatch.setattr(_kernels, "_can_use_3d_f32_kernel", fake_can_use)
+    monkeypatch.setattr(_kernels, "_get_cpu_extension", lambda: None)
     monkeypatch.setattr(_kernels, "_get_cuda_kernel", lambda dev, name: make_launcher(name))
 
 
@@ -1106,6 +1107,260 @@ def test_greedy_forwards_seed_and_cudnn_determinism(monkeypatch):
     if hasattr(torch.backends, "cudnn"):
         assert torch.backends.cudnn.benchmark is False
         assert torch.backends.cudnn.deterministic is True
+
+
+@pytest.mark.parametrize("oblique", [False, True])
+@pytest.mark.parametrize("crop_foreground", [True, False])
+def test_native_cpu_cpp_extension_oblique_anisotropic_kelly_kapowski_parity(
+    monkeypatch, oblique, crop_foreground
+):
+    """Verify native multithreaded ATen C++ CPU kernels match unfused PyTorch reference on 3-D DiReCT."""
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    cpu_ext = _kernels._get_cpu_extension()
+    assert cpu_ext is not None, "Expected native CPU C++ DiReCT extension to compile and load"
+
+    probe = torch.zeros((1, 1, 8, 9, 10), dtype=torch.float32, device="cpu")
+    assert _kernels._can_use_3d_f32_kernel(probe) is True
+
+    # 1. Separable 3-D Gaussian channel-first & channel-last parity (< 1e-6)
+    g = torch.Generator().manual_seed(4242 + int(oblique))
+    cf = torch.randn((1, 3, 13, 15, 17), generator=g, dtype=torch.float32)
+    cl = cf.movedim(1, -1).contiguous()
+    spacing = (0.75, 1.05, 1.35)
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "1")
+    ref_cl = separable_gaussian_filter(cl, sigma=1.15, spacing=spacing, sigma_mode="physical", maximum_error=0.005)
+    ref_cf = ref_cl.movedim(-1, 1).contiguous()
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    got_cf = _kernels.fused_separable_gaussian_cf_3d(
+        cf, sigma=1.15, spacing=spacing, sigma_mode="physical", maximum_error=0.005
+    )
+    got_cl = _kernels.fused_separable_gaussian_cl_3d(
+        cl, sigma=1.15, spacing=spacing, sigma_mode="physical", maximum_error=0.005
+    )
+    assert got_cf is not None and got_cl is not None
+    assert float((got_cf - ref_cf).abs().max().item()) < 1e-6
+    assert float((got_cl - ref_cl).abs().max().item()) < 1e-6
+
+    # 2. Multi-iteration C++ fixed-point inversion parity & lazy base_grid check
+    domain = _make_domain(oblique=oblique, size=(32, 34, 36))
+    nz, ny, nx = domain.torch_size
+    field = (gaussian_scalar_fast(torch.randn((1, 3, nz, ny, nx), generator=g), sigma=1.3) * 0.45).contiguous()
+    v_init = (gaussian_scalar_fast(torch.randn((1, 3, nz, ny, nx), generator=g), sigma=1.3) * 0.25).contiguous()
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "1")
+    ctx_ref = _DirectGridContext(domain, torch.float32, torch.device("cpu"))
+    v_ref = _invert_with_ctx(field, v_init, ctx_ref, iterations=12)
+    assert ctx_ref._base_grid is not None
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    ctx_cpu = _DirectGridContext(domain, torch.float32, torch.device("cpu"))
+    v_cpu = _invert_with_ctx(field, v_init, ctx_cpu, iterations=12)
+    assert ctx_cpu._base_grid is None, "Native CPU fused path must skip base_grid allocation"
+    assert float((v_cpu - v_ref).abs().max().item()) < 1e-5
+
+    # 3. End-to-end oblique anisotropic 3-D kelly_kapowski parity (r > 0.99999, MAE < 1e-4)
+    zz, yy, xx = np.meshgrid(
+        np.arange(nz, dtype=np.float32) - (nz - 1) * 0.5,
+        np.arange(ny, dtype=np.float32) - (ny - 1) * 0.5,
+        np.arange(nx, dtype=np.float32) - (nx - 1) * 0.5,
+        indexing="ij",
+    )
+    rad = np.sqrt((xx * 0.85) ** 2 + (yy * 1.05) ** 2 + (zz * 1.15) ** 2)
+    wm_zyx = rad < 3.2
+    gm_zyx = (rad >= 3.2) & (rad < 5.8)
+    seg_zyx = np.zeros((nz, ny, nx), dtype=np.float32)
+    seg_zyx[gm_zyx] = 2.0
+    seg_zyx[wm_zyx] = 3.0
+    gm_prob_zyx = gm_zyx.astype(np.float32) * 0.9
+    wm_prob_zyx = wm_zyx.astype(np.float32) * 0.9
+
+    def make_ants_img(arr_zyx: np.ndarray) -> ants.ANTsImage:
+        return ants.from_numpy(
+            np.ascontiguousarray(arr_zyx.transpose(2, 1, 0)),
+            origin=domain.origin,
+            spacing=domain.spacing,
+            direction=np.asarray(domain.direction, dtype=np.float64),
+        )
+
+    seg_img = make_ants_img(seg_zyx)
+    gm_img = make_ants_img(gm_prob_zyx)
+    wm_img = make_ants_img(wm_prob_zyx)
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "1")
+    kk_unfused = kelly_kapowski(
+        seg_img,
+        gm_img,
+        wm_img,
+        iterations=6,
+        integration_points=4,
+        thickness_prior=6.0,
+        crop_foreground=crop_foreground,
+        device="cpu",
+    ).numpy().ravel()
+    assert int(np.count_nonzero(kk_unfused)) > 0
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    kk_fused = kelly_kapowski(
+        seg_img,
+        gm_img,
+        wm_img,
+        iterations=6,
+        integration_points=4,
+        thickness_prior=6.0,
+        crop_foreground=crop_foreground,
+        device="cpu",
+    ).numpy().ravel()
+
+    corr = float(np.corrcoef(kk_unfused, kk_fused)[0, 1])
+    mean_abs_diff = float(np.mean(np.abs(kk_unfused - kk_fused)))
+    max_abs_diff = float(np.max(np.abs(kk_unfused - kk_fused)))
+    assert corr > 0.99999, f"Expected r > 0.99999, got {corr}"
+    assert mean_abs_diff < 1e-4, f"Expected mean_abs_diff < 1e-4, got {mean_abs_diff}"
+    assert max_abs_diff < 1e-4, f"Expected max_abs_diff < 1e-4, got {max_abs_diff}"
+
+
+def test_native_cpu_cpp_extension_thread_determinism_and_unavailable_fallback(monkeypatch):
+    """Verify bit-identical single- vs multi-thread CPU execution and clean fallback if unavailable."""
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    assert _kernels._get_cpu_extension() is not None
+
+    domain = _make_domain(oblique=True, size=(14, 15, 16))
+    nz, ny, nx = domain.torch_size
+    zz, yy, xx = torch.meshgrid(
+        torch.arange(nz, dtype=torch.float32) - (nz - 1) * 0.5,
+        torch.arange(ny, dtype=torch.float32) - (ny - 1) * 0.5,
+        torch.arange(nx, dtype=torch.float32) - (nx - 1) * 0.5,
+        indexing="ij",
+    )
+    rad = torch.sqrt(xx**2 + yy**2 + zz**2)
+    wm = rad < 2.6
+    gm = (rad >= 2.6) & (rad < 4.8)
+    seg = torch.zeros((1, 1, nz, ny, nx), dtype=torch.float32)
+    seg[0, 0][gm] = 2.0
+    seg[0, 0][wm] = 3.0
+    gm_p = (gm.float() * 0.9)[None, None].contiguous()
+    wm_p = (wm.float() * 0.9)[None, None].contiguous()
+
+    prev_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        res_1 = direct_cortical_thickness(
+            seg, gm_p, wm_p, domain, iterations=4, integration_points=3, inverse_iterations=6
+        ).thickness
+        torch.set_num_threads(max(2, prev_threads))
+        res_mt = direct_cortical_thickness(
+            seg, gm_p, wm_p, domain, iterations=4, integration_points=3, inverse_iterations=6
+        ).thickness
+    finally:
+        torch.set_num_threads(prev_threads)
+
+    assert float((res_1 - res_mt).abs().max().item()) == 0.0
+
+    # Clean fallback when C++ extension is unavailable on host
+    monkeypatch.setattr(_kernels, "_get_cpu_extension", lambda: None)
+    assert _kernels._can_use_3d_f32_kernel(seg) is False
+    res_fb = direct_cortical_thickness(
+        seg, gm_p, wm_p, domain, iterations=4, integration_points=3, inverse_iterations=6
+    ).thickness
+    fb_corr = float(np.corrcoef(res_mt.numpy().ravel(), res_fb.numpy().ravel())[0, 1])
+    assert fb_corr > 0.99999
+
+
+def test_aot_extension_instant_load_and_kelly_kapowski_batch_zero_crosstalk(monkeypatch):
+    """Verify antstorch._C loads in <10 ms and kelly_kapowski_batch has <1e-6 zero crosstalk across 1.5..5.0 mm."""
+    import time
+    import antstorch
+    from antstorch.direct import kelly_kapowski_batch
+
+    t0 = time.perf_counter()
+    import antstorch._C as aot_c
+
+    load_ms = (time.perf_counter() - t0) * 1e3
+    assert aot_c is not None
+    assert load_ms < 10.0, f"Expected pre-compiled antstorch._C import < 10 ms, got {load_ms:.3f} ms"
+    assert _kernels._get_cpu_extension() is aot_c
+
+    def _make_sheet_triple(
+        shape_xyz: tuple[int, int, int],
+        spacing: tuple[float, float, float],
+        gm_thickness_mm: float,
+        oblique: bool,
+        seed: int,
+    ):
+        rng = np.random.default_rng(seed)
+        nx_i, ny_i, nz_i = shape_xyz
+        xx = (np.arange(nx_i, dtype=np.float32) * float(spacing[0]))[:, None, None]
+        wm_hi = 6.0 * float(spacing[0])
+        gm_hi = wm_hi + float(gm_thickness_mm)
+
+        seg_arr = np.zeros(shape_xyz, dtype=np.float32)
+        in_y = slice(4, ny_i - 4)
+        in_z = slice(4, nz_i - 4)
+        wm_m = (xx >= 3.0 * float(spacing[0])) & (xx < wm_hi)
+        gm_m = (xx >= wm_hi) & (xx < gm_hi)
+        seg_sub = np.zeros_like(seg_arr)
+        seg_sub[np.broadcast_to(wm_m, shape_xyz)] = 3.0
+        seg_sub[np.broadcast_to(gm_m, shape_xyz)] = 2.0
+        seg_arr[:, in_y, in_z] = seg_sub[:, in_y, in_z]
+
+        jitter = rng.uniform(-0.02, 0.02, size=shape_xyz).astype(np.float32)
+        gm_arr = np.clip((seg_arr == 2.0).astype(np.float32) * 0.92 + jitter * (seg_arr > 0), 0.0, 1.0)
+        wm_arr = np.clip((seg_arr == 3.0).astype(np.float32) * 0.92 - jitter * (seg_arr > 0), 0.0, 1.0)
+
+        dom = _make_domain(oblique=oblique, size=shape_xyz)
+        dir_np = np.asarray(dom.direction, dtype=np.float64)
+        origin = (-15.0 + seed, 10.0 - seed, 4.0)
+        return (
+            ants.from_numpy(seg_arr, origin=origin, spacing=spacing, direction=dir_np),
+            ants.from_numpy(gm_arr, origin=origin, spacing=spacing, direction=dir_np),
+            ants.from_numpy(wm_arr, origin=origin, spacing=spacing, direction=dir_np),
+        )
+
+    # Item 0: thin 1.5 mm cortical sheet (tight crop inside padded 40x24x24 box, oblique)
+    item0 = _make_sheet_triple((40, 24, 24), (0.75, 0.85, 0.90), gm_thickness_mm=1.5, oblique=True, seed=1)
+    # Item 1: thick 4.5 mm sheet (different domain dimensions & isotropic 1.0 mm spacing)
+    item1 = _make_sheet_triple((26, 20, 22), (1.0, 1.0, 1.0), gm_thickness_mm=4.5, oblique=False, seed=2)
+    # Item 2: very thick 5.0 mm sheet (anisotropic spacing, oblique)
+    item2 = _make_sheet_triple((28, 22, 20), (1.05, 0.95, 1.15), gm_thickness_mm=5.0, oblique=True, seed=3)
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    kw = dict(
+        iterations=45,
+        gradient_step=0.05,
+        integration_points=10,
+        thickness_prior=8.0,
+        crop_foreground=True,
+        device="cpu",
+    )
+
+    solo = [kelly_kapowski(*it, **kw).numpy() for it in (item0, item1, item2)]
+
+    prev_t = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        batched_t1 = [im.numpy() for im in kelly_kapowski_batch([item0, item1, item2], **kw)]
+        torch.set_num_threads(4)
+        batched_t4 = [im.numpy() for im in kelly_kapowski_batch([item0, item1, item2], **kw)]
+    finally:
+        torch.set_num_threads(prev_t)
+
+    # Verify thin vs thick physiological separation AND strict < 1e-6 zero-crosstalk parity + 0.0 thread variance
+    mean_th0 = float(batched_t4[0][item0[0].numpy() == 2.0].mean())
+    mean_th2 = float(batched_t4[2][item2[0].numpy() == 2.0].mean())
+    assert mean_th2 > mean_th0 + 1.5
+
+    for idx in range(3):
+        assert float(np.max(np.abs(batched_t1[idx] - batched_t4[idx]))) == 0.0
+        max_diff = float(np.max(np.abs(batched_t4[idx] - solo[idx])))
+        corr = float(np.corrcoef(batched_t4[idx].ravel(), solo[idx].ravel())[0, 1])
+        assert max_diff < 1e-6, f"Item {idx} max_abs_diff={max_diff} >= 1e-6"
+        assert corr > 0.999999, f"Item {idx} r={corr} <= 0.999999"
+    _ = antstorch
+
+
+
 
 
 

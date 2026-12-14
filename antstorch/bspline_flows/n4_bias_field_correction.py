@@ -14,6 +14,7 @@ from typing import Optional, Union
 import torch
 from torch import Tensor, nn
 
+from .._aot import get_aot_op
 from .bspline_domain import ImageDomain, mesh_size_for_spline_distance
 from .bspline_synthesis import (
     _bspline_fit_context,
@@ -80,37 +81,58 @@ def _histogram_sharpen(
     minimum, maximum = _masked_extrema(log_image, included)
     histogram_range = maximum - minimum
     slope = (histogram_range / float(bins - 1)).clamp_min(eps)
-    continuous = ((log_image - minimum) / slope).clamp(0.0, float(bins - 1))
-    lower = torch.floor(continuous).to(torch.long)
-    fraction = continuous - lower.to(continuous.dtype)
-    upper = (lower + 1).clamp_max(bins - 1)
-    valid_weight = included.to(log_image.dtype)
-
     flat_shape = (log_image.shape[0] * log_image.shape[1], -1)
-    histogram = log_image.new_zeros((flat_shape[0], bins))
-    flat_lower = lower.reshape(flat_shape)
-    flat_upper = upper.reshape(flat_shape)
-    flat_fraction = fraction.reshape(flat_shape)
-    flat_valid = valid_weight.reshape(flat_shape)
-    if stable_accumulation:
-        # MPS scatter reductions use unordered atomics. A chunked categorical
-        # reduction costs more arithmetic but is repeatable and numerically
-        # much closer to the ordered CPU implementation.
-        bin_axis = torch.arange(bins, device=log_image.device)
-        sample_chunk = max(1, 8_000_000 // bins)
-        for begin in range(0, flat_lower.shape[1], sample_chunk):
-            end = min(begin + sample_chunk, flat_lower.shape[1])
-            lower_assignment = (flat_lower[:, begin:end, None] == bin_axis).to(log_image.dtype)
-            upper_assignment = (flat_upper[:, begin:end, None] == bin_axis).to(log_image.dtype)
-            fraction_chunk = flat_fraction[:, begin:end, None]
-            valid_chunk = flat_valid[:, begin:end, None]
-            histogram = histogram + (
-                ((1.0 - fraction_chunk) * lower_assignment + fraction_chunk * upper_assignment)
-                * valid_chunk
-            ).sum(dim=1)
+
+    grad_active = torch.is_grad_enabled() and log_image.requires_grad
+    aot_acc = (
+        get_aot_op(log_image.device, "n4_histogram_accumulate")
+        if (not grad_active and log_image.dtype == torch.float32 and bins <= 512)
+        else None
+    )
+    aot_lkp = get_aot_op(log_image.device, "n4_histogram_lookup") if aot_acc is not None else None
+    use_aot_hist = aot_acc is not None and aot_lkp is not None
+
+    if use_aot_hist:
+        bc_shape = (log_image.shape[0], log_image.shape[1]) + (1,) * (log_image.ndim - 2)
+        included_u8 = included.expand_as(log_image).to(torch.uint8).contiguous()
+        min_1d = minimum.expand(bc_shape).reshape(flat_shape[0]).contiguous()
+        slope_1d = slope.expand(bc_shape).reshape(flat_shape[0]).contiguous()
+        range_1d = histogram_range.expand(bc_shape).reshape(flat_shape[0]).contiguous()
+        histogram = aot_acc(log_image, included_u8, min_1d, slope_1d, int(bins))
+        lower = None
+        upper = None
+        fraction = None
     else:
-        histogram.scatter_add_(1, flat_lower, ((1.0 - flat_fraction) * flat_valid))
-        histogram.scatter_add_(1, flat_upper, (flat_fraction * flat_valid))
+        continuous = ((log_image - minimum) / slope).clamp(0.0, float(bins - 1))
+        lower = torch.floor(continuous).to(torch.long)
+        fraction = continuous - lower.to(continuous.dtype)
+        upper = (lower + 1).clamp_max(bins - 1)
+        valid_weight = included.to(log_image.dtype)
+
+        histogram = log_image.new_zeros((flat_shape[0], bins))
+        flat_lower = lower.reshape(flat_shape)
+        flat_upper = upper.reshape(flat_shape)
+        flat_fraction = fraction.reshape(flat_shape)
+        flat_valid = valid_weight.reshape(flat_shape)
+        if stable_accumulation:
+            # MPS scatter reductions use unordered atomics. A chunked categorical
+            # reduction costs more arithmetic but is repeatable and numerically
+            # much closer to the ordered CPU implementation.
+            bin_axis = torch.arange(bins, device=log_image.device)
+            sample_chunk = max(1, 8_000_000 // bins)
+            for begin in range(0, flat_lower.shape[1], sample_chunk):
+                end = min(begin + sample_chunk, flat_lower.shape[1])
+                lower_assignment = (flat_lower[:, begin:end, None] == bin_axis).to(log_image.dtype)
+                upper_assignment = (flat_upper[:, begin:end, None] == bin_axis).to(log_image.dtype)
+                fraction_chunk = flat_fraction[:, begin:end, None]
+                valid_chunk = flat_valid[:, begin:end, None]
+                histogram = histogram + (
+                    ((1.0 - fraction_chunk) * lower_assignment + fraction_chunk * upper_assignment)
+                    * valid_chunk
+                ).sum(dim=1)
+        else:
+            histogram.scatter_add_(1, flat_lower, ((1.0 - flat_fraction) * flat_valid))
+            histogram.scatter_add_(1, flat_upper, (flat_fraction * flat_valid))
 
     padded_size = 2 ** (ceil(log2(bins)) + 1)
     offset = (padded_size - bins) // 2
@@ -155,6 +177,19 @@ def _histogram_sharpen(
     mapping = torch.where(denominator.abs() > eps, numerator / denominator, torch.zeros_like(numerator))
     mapping = mapping[:, offset : offset + bins]
 
+    if use_aot_hist:
+        return aot_lkp(
+            log_image,
+            included_u8,
+            min_1d,
+            slope_1d,
+            range_1d,
+            mapping.contiguous(),
+            int(bins),
+            float(eps),
+        )
+
+    assert lower is not None and upper is not None and fraction is not None
     map_lower = mapping.gather(1, lower.reshape(flat_shape))
     map_upper = mapping.gather(1, upper.reshape(flat_shape))
     sharpened = map_lower + (map_upper - map_lower) * fraction.reshape(flat_shape)

@@ -25,8 +25,10 @@ from typing import Optional, Sequence, Tuple, Union
 import torch
 from torch import Tensor
 
+from .._aot import get_aot_op
 from .bspline_domain import ImageDomain
 from .bspline_synthesis import (
+    _build_1d_bspline_table,
     _bspline_fit_context,
     _bspline_fit_geometry,
     _bspline_fit_geometry_points,
@@ -227,24 +229,63 @@ def fit_bspline_object_to_scattered_data(
         (1, data_dimension) + tuple(reversed(lattice_itk)), dtype=dtype, device=device
     )
     current_lattice = lattice_itk
+
+    grad_active = torch.is_grad_enabled() and (
+        scattered_data.requires_grad or parametric_data.requires_grad or weight_points.requires_grad
+    )
+    aot_sc_fit = (
+        get_aot_op(device, "bspline_scattered_omega_delta_3d")
+        if (not grad_active and parametric_dimension == 3 and dtype == torch.float32)
+        else None
+    )
+    aot_sc_eval = (
+        get_aot_op(device, "bspline_eval_points_3d") if aot_sc_fit is not None else None
+    )
+
     for level in range(number_of_fitting_levels):
-        # The scattered points' parametric *locations* never change across
-        # levels, but their u-coordinates do: ``_parametric_to_u``'s mapping
-        # depends on ``spans = lattice_size - 3``, which grows every
-        # refined level, so u must be recomputed per level, not cached.
         parametric_u = tuple(
             _parametric_to_u(
                 parametric_data[:, d], origin[d], spacing[d], domain_size[d], current_lattice[d], closed_axes[d]
             )
             for d in range(parametric_dimension)
         )
-        geometry = _bspline_fit_geometry_points(parametric_u, current_lattice, closed_axes, eps)
-        reconstruction_flat = _evaluate_bspline_at_points(accumulated_coefficients, geometry).reshape(
-            data_dimension, point_count
-        )
-        residual_flat = values_flat - reconstruction_flat
-        fit_context = _bspline_fit_context(weight_flat, geometry, stable_accumulation)
-        update_flat = _bspline_fit_solve(residual_flat, weight_flat, fit_context, eps)
+        if aot_sc_fit is not None and aot_sc_eval is not None:
+            if level == 0:
+                residual_flat = values_flat
+            else:
+                reconstruction_flat = aot_sc_eval(
+                    accumulated_coefficients,
+                    parametric_u[0],
+                    parametric_u[1],
+                    parametric_u[2],
+                    bool(closed_axes[0]),
+                    bool(closed_axes[1]),
+                    bool(closed_axes[2]),
+                ).reshape(data_dimension, point_count)
+                residual_flat = values_flat - reconstruction_flat
+            omega, delta = aot_sc_fit(
+                residual_flat,
+                weight_flat,
+                parametric_u[0],
+                parametric_u[1],
+                parametric_u[2],
+                int(current_lattice[0]),
+                int(current_lattice[1]),
+                int(current_lattice[2]),
+                bool(closed_axes[0]),
+                bool(closed_axes[1]),
+                bool(closed_axes[2]),
+                float(eps),
+            )
+            update_flat = torch.where(omega > eps, delta / omega.clamp_min(eps), torch.zeros_like(delta))
+        else:
+            geometry = _bspline_fit_geometry_points(parametric_u, current_lattice, closed_axes, eps)
+            reconstruction_flat = _evaluate_bspline_at_points(accumulated_coefficients, geometry).reshape(
+                data_dimension, point_count
+            )
+            residual_flat = values_flat - reconstruction_flat
+            fit_context = _bspline_fit_context(weight_flat, geometry, stable_accumulation)
+            update_flat = _bspline_fit_solve(residual_flat, weight_flat, fit_context, eps)
         accumulated_coefficients = accumulated_coefficients + update_flat.reshape(
             (1, data_dimension) + tuple(reversed(current_lattice))
         )
@@ -310,6 +351,40 @@ def _bspline_fit_dense_grid_chunked(
     """
     dtype, device = values_flat.dtype, values_flat.device
     dimension = len(lattice_itk)
+    grad_active = torch.is_grad_enabled() and (
+        values_flat.requires_grad or weight_flat.requires_grad
+    )
+    if (
+        not grad_active
+        and dimension == 3
+        and dtype == torch.float32
+        and all(s >= 2 for s in domain.size)
+    ):
+        aot_dfit = get_aot_op(device, "bspline_dense_fit_3d")
+        if aot_dfit is not None:
+            dx, dy, dz = (int(s) for s in domain.size)
+            kx, ky, kz = (int(s) for s in lattice_itk)
+            idx_x, w_x = _build_1d_bspline_table(dx, kx, False, device)
+            idx_y, w_y = _build_1d_bspline_table(dy, ky, False, device)
+            idx_z, w_z = _build_1d_bspline_table(dz, kz, False, device)
+            return aot_dfit(
+                values_flat,
+                weight_flat,
+                dz,
+                dy,
+                dx,
+                kz,
+                ky,
+                kx,
+                idx_z,
+                w_z,
+                idx_y,
+                w_y,
+                idx_x,
+                w_x,
+                float(eps),
+            )
+
     batch_channels = values_flat.shape[0]
     point_count = 1
     for size in domain.size:

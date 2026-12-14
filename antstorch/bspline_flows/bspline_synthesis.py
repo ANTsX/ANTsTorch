@@ -6,7 +6,9 @@ from typing import Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
+from torch.autograd.function import once_differentiable
 
+from .._aot import get_aot_op
 from .bspline_domain import ImageDomain
 
 
@@ -23,6 +25,82 @@ def _as_bools(value: Union[bool, Sequence[bool]], dimension: int) -> Tuple[bool,
     if len(result) != dimension:
         raise ValueError(f"closed must have {dimension} values")
     return result
+
+
+def _build_1d_bspline_table(
+    dense_size: int,
+    lattice_size: int,
+    periodic: bool,
+    device: torch.device,
+) -> Tuple[Tensor, Tensor]:
+    """Build compact ``(dense_size, 4)`` int32 neighbor indices and float32 cubic B-spline weights."""
+    spans = lattice_size if periodic else lattice_size - 3
+    dense_index = torch.arange(dense_size, device=device, dtype=torch.float32)
+    coordinate = dense_index * (float(spans) / float(dense_size - 1))
+    if not periodic:
+        safe_max = torch.nextafter(
+            coordinate.new_full((), float(spans)), coordinate.new_full((), float("-inf"))
+        )
+        coordinate = coordinate.clamp_max(safe_max)
+    base = torch.floor(coordinate).to(torch.long)
+    local = torch.arange(4, device=device)
+    index = base[:, None] + local
+    idx_i32 = (index.remainder(lattice_size) if periodic else index).to(torch.int32).contiguous()
+    w_f32 = cubic_bspline_basis(coordinate[:, None] - index.to(torch.float32) + 1.0).contiguous()
+    return idx_i32, w_f32
+
+
+class _AOTBSplineSynthesize3D(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        coefficients: Tensor,
+        idx_z: Tensor,
+        w_z: Tensor,
+        idx_y: Tensor,
+        w_y: Tensor,
+        idx_x: Tensor,
+        w_x: Tensor,
+        stationary_boundary: bool,
+    ) -> Tensor:
+        fwd_op = get_aot_op(coefficients.device, "bspline_synthesize_3d")
+        ctx.kz = int(coefficients.shape[2])
+        ctx.ky = int(coefficients.shape[3])
+        ctx.kx = int(coefficients.shape[4])
+        ctx.stationary_boundary = bool(stationary_boundary)
+        ctx.save_for_backward(idx_z, w_z, idx_y, w_y, idx_x, w_x)
+        return fwd_op(
+            coefficients,
+            idx_z,
+            w_z,
+            idx_y,
+            w_y,
+            idx_x,
+            w_x,
+            bool(stationary_boundary),
+        )
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None, None, None
+        idx_z, w_z, idx_y, w_y, idx_x, w_x = ctx.saved_tensors
+        bwd_op = get_aot_op(grad_out.device, "bspline_synthesize_backward_3d")
+        g_coeff = bwd_op(
+            grad_out,
+            ctx.kz,
+            ctx.ky,
+            ctx.kx,
+            idx_z,
+            w_z,
+            idx_y,
+            w_y,
+            idx_x,
+            w_x,
+            ctx.stationary_boundary,
+        )
+        return g_coeff, None, None, None, None, None, None, None
 
 
 def synthesize_bspline_velocity(
@@ -66,6 +144,30 @@ def synthesize_bspline_velocity(
         chunk_size = point_count
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive or None")
+
+    if (
+        domain.dimension == 3
+        and coefficients.dtype == torch.float32
+        and point_count > 0
+        and all(s >= 2 for s in domain.size)
+        and get_aot_op(coefficients.device, "bspline_synthesize_3d") is not None
+        and (
+            not (torch.is_grad_enabled() and coefficients.requires_grad)
+            or get_aot_op(coefficients.device, "bspline_synthesize_backward_3d") is not None
+        )
+    ):
+        dev = coefficients.device
+        idx_x, w_x = _build_1d_bspline_table(domain.size[0], lattice_itk[0], closed_axes[0], dev)
+        idx_y, w_y = _build_1d_bspline_table(domain.size[1], lattice_itk[1], closed_axes[1], dev)
+        idx_z, w_z = _build_1d_bspline_table(domain.size[2], lattice_itk[2], closed_axes[2], dev)
+        if torch.is_grad_enabled() and coefficients.requires_grad:
+            return _AOTBSplineSynthesize3D.apply(
+                coefficients, idx_z, w_z, idx_y, w_y, idx_x, w_x, bool(stationary_boundary)
+            )
+        fwd_op = get_aot_op(dev, "bspline_synthesize_3d")
+        return fwd_op(
+            coefficients, idx_z, w_z, idx_y, w_y, idx_x, w_x, bool(stationary_boundary)
+        )
 
     flat_coefficients = coefficients.flatten(start_dim=2)
     output_chunks = []

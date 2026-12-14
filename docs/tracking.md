@@ -1,0 +1,21 @@
+# Tracking: `antstorch`
+
+- **Current Phase**: `v0.8.0` — Domain-Agnostic `antstorch.socrates` Partial-Volume EM-MRF + AOT Pre-Compiled Triple-Backend Native Extension (`antstorch._C`)
+- **Latest Release**: `v0.8.0`
+- **Blockers**: None
+- **Last Updated**: 2026-12-14
+
+## Session Log
+
+### 2026-12-14 — Release `v0.8.0` (`antstorch.socrates` & AOT Pre-Compiled Native Extension `antstorch._C`)
+1. **Domain-Agnostic `antstorch.socrates` (`antstorch/socrates/`, `tests/socrates/test_socrates.py`)**:
+   - Implemented exact 16-node Gauss–Legendre & Gauss–Jacobi $\operatorname{Beta}(a, b)$ partial-volume EM-MRF (`atropos_socrates`, `socrates_partial_volume_em`) with spatially varying tissue fields $\mu_k(\mathbf{x})$, optional `"full"` $C \times C$ pre-factored Cholesky covariance, Sato 3D valley-crease sulcal geometry modulation, and safe explicit `interior_clamp_labels=None` default.
+2. **AOT Pre-Compiled Triple-Backend Native Extension (`setup.py`, `csrc/{cpu,mps,cuda}/`, `antstorch/_aot.py`)**:
+   - Pre-compiled `antstorch._C` (`< 6 ms` load latency, 73 entry points, zero runtime `load_inline` compiler spawn) across CPU C++17 (`at::parallel_for` + SIMD), Apple Metal `MPSStream` (`SyncType::NONE`), and NVIDIA CUDA:
+     - `direct_3d` & `grid_sample_3d`: AOT CPU DiReCT (`30.0x` speedup, `3.30x` faster than C++ `ants.kelly_kapowski`) and tight-bucketed zero-crosstalk independent-batch `kelly_kapowski_batch` / `direct_cortical_thickness_batch` (`0.00e+00` crosstalk).
+     - `socrates_3d`: single-pass fused quadrature (`diag` & `chol`) + active-voxel 26-neighbor physical MRF (`< 130 MB/iter`, `3.58e-7` Metal MPS parity, `0.0` multi-thread drift).
+     - `weingarten_3d`: fused 27-point Weingarten curvature (`3.62x` CPU, general sheared `direction`) + analytical `3x3` Cardano Sato Hessian.
+     - `sanlm_3d` & `bessel_cephes.h`: Z-slab tiled 3D Gaussian/Rician SANLM (`< 75 MB` scratch, Chebyshev `i0e`/`i1e` `< 1e-7`, `3.34e-6` Metal MPS parity, `0.0` thread drift).
+     - `dd_bspline_n4`: deterministic Q64 scatter-add, dual-FD Jacobian, 23-bit single-limb threadgroup 200-bin N4 histogram sharpening (`r = 1.00000000` Metal MPS parity), and 64-tap cubic B-spline synthesis/adjoint/fit.
+3. **Verification**:
+   - `python3 -m antsxqc.lint antstorch tests/socrates tests/direct` -> `0 finding(s)` (zero `.antsxqc-allow`); CPU `pytest` -> **`445 passed, 0 failed`**.

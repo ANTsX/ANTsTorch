@@ -49,6 +49,7 @@ try:
 except ImportError:
     ants = None
 
+from .._aot import get_aot_op
 from .device_manager import get_default_device
 
 
@@ -140,6 +141,38 @@ def _discrete_gaussian_nd(
     denoising by ~1e-4. It also avoids conv3d's per-call overhead on MPS.
     """
     dim = len(spacing)
+    aot_conv = (
+        get_aot_op(tensor.device, "conv1d_3d_cf")
+        if (
+            dim == 3
+            and tensor.ndim == 5
+            and tensor.dtype == torch.float32
+            and not (torch.is_grad_enabled() and tensor.requires_grad)
+        )
+        else None
+    )
+    if aot_conv is not None:
+        cur = tensor.contiguous()
+        bc = int(cur.shape[0] * cur.shape[1])
+        nz, ny, nx = int(cur.shape[2]), int(cur.shape[3]), int(cur.shape[4])
+        dst_a = torch.empty_like(cur)
+        dst_b = torch.empty_like(cur)
+        pass_idx = 0
+        for i in range(3):
+            var_vox = float(variance) / float(spacing[i] ** 2)
+            if var_vox <= 1e-6:
+                continue
+            r = max(int(math.ceil(math.sqrt(var_vox) * 4.0)), 3)
+            n = np.arange(-r, r + 1)
+            k = scipy.special.ive(n, var_vox)
+            k = k / k.sum()
+            w_1d = torch.from_numpy(k).to(device=cur.device, dtype=torch.float32).contiguous()
+            nxt = dst_a if (pass_idx % 2 == 0) else dst_b
+            aot_conv(cur, w_1d, nxt, bc, nz, ny, nx, int(r), int(i))
+            cur = nxt
+            pass_idx += 1
+        return cur
+
     out = tensor
 
     for i in range(dim):
@@ -171,11 +204,13 @@ def _calculate_correction_factor(snr: torch.Tensor) -> torch.Tensor:
     Uses exponentially-scaled modified Bessel functions (i0e, i1e) to cancel the
     exp(-0.5 * snr^2) factor and eliminate numerical overflow across all SNR values.
     """
+    if snr.dtype == torch.float32 and not (torch.is_grad_enabled() and snr.requires_grad):
+        aot_cf = get_aot_op(snr.device, "sanlm_rician_cf")
+        if aot_cf is not None:
+            return aot_cf(snr)
+
     z = snr ** 2
     z_quarter = 0.25 * z
-    # MPS lacks these scaled Bessel kernels. Transfer their shared input once
-    # and evaluate only these operations on CPU; the remaining work stays on
-    # the requested device. This does not require global MPS fallback.
     bessel_input = z_quarter.cpu() if snr.device.type == "mps" else z_quarter
     i0e = torch.special.i0e(bessel_input).to(snr.device)
     i1e = torch.special.i1e(bessel_input).to(snr.device)
@@ -207,19 +242,79 @@ def _denoise_core(
     dim = len(tensor.shape) - 2
     shape = tensor.shape[2:]
 
-    # 1. Local mean and variance: separable box-sum for sum_val and sum_sq
-    box_elements = 3 ** dim
-    box_radius = tuple([1] * dim)
+    aot_prefilter = (
+        get_aot_op(device, "sanlm_prefilter_3d")
+        if (
+            dim == 3
+            and device.type == "cpu"
+            and tensor.dtype == torch.float32
+            and not (torch.is_grad_enabled() and tensor.requires_grad)
+        )
+        else None
+    )
 
-    p_t = _replicate_pad_spatial(tensor, box_radius)
-    sum_val = _box_filter_sum(p_t, box_radius)
-    sum_sq = _box_filter_sum(p_t ** 2, box_radius)
+    if aot_prefilter is not None:
+        mask_arg = (
+            mask_tensor
+            if mask_tensor is not None
+            else torch.empty(0, device=device, dtype=torch.float32)
+        )
+        mean_t, var_t, res, local_noise_var, c_valid, max_val = aot_prefilter(
+            tensor,
+            mask_arg,
+            int(p_rad[0]),
+            int(p_rad[1]),
+            int(p_rad[2]),
+            float(epsilon),
+        )
+        p_diff_sq_buf = None
+    else:
+        # 1. Local mean and variance: separable box-sum for sum_val and sum_sq
+        box_elements = 3 ** dim
+        box_radius = tuple([1] * dim)
 
-    mean_t = sum_val / float(box_elements)
-    var_t = (sum_sq - (sum_val ** 2) / float(box_elements)) / float(box_elements - 1)
+        p_t = _replicate_pad_spatial(tensor, box_radius)
+        sum_val = _box_filter_sum(p_t, box_radius)
+        sum_sq = _box_filter_sum(p_t ** 2, box_radius)
 
-    spatial_dims = tuple(range(2, tensor.ndim))
-    max_val = tensor.amax(dim=spatial_dims, keepdim=True)
+        mean_t = sum_val / float(box_elements)
+        var_t = (sum_sq - (sum_val ** 2) / float(box_elements)) / float(box_elements - 1)
+
+        spatial_dims = tuple(range(2, tensor.ndim))
+        max_val = tensor.amax(dim=spatial_dims, keepdim=True)
+
+        # Center voxel validity
+        c_valid = (tensor > 0) & (mean_t > epsilon) & (var_t > epsilon)
+        if mask_tensor is not None:
+            c_valid = c_valid & (mask_tensor > 0)
+
+        # Separable 1D patch counts for local_noise_var (avoids full 2D/3D convolution on ones)
+        counts_1d = []
+        for d in range(dim):
+            c_d = torch.arange(shape[d], device=device)
+            cnt_d = torch.clamp(c_d + p_rad[d], max=shape[d] - 1) - torch.clamp(c_d - p_rad[d], min=0) + 1
+            counts_1d.append(cnt_d.float())
+
+        if dim == 2:
+            patch_count_separable = (counts_1d[0][:, None] * counts_1d[1][None, :]).unsqueeze(0).unsqueeze(0)
+        else:
+            patch_count_separable = (counts_1d[0][:, None, None] * counts_1d[1][None, :, None] * counts_1d[2][None, None, :]).unsqueeze(0).unsqueeze(0)
+
+        # Preallocated zero-padding convolution buffer
+        pad_shape = [s + 2 * r for s, r in zip(shape, p_rad)]
+        p_diff_sq_buf = torch.zeros(tensor.shape[0], 1, *pad_shape, device=device, dtype=tensor.dtype)
+        p_c_full = (
+            slice(None), slice(None),
+            *[slice(p_rad[d], shape[d] + p_rad[d]) for d in range(dim)]
+        )
+
+        res = tensor - mean_t
+        p_diff_sq_buf[p_c_full] = res ** 2
+
+        patch_sum_res_sq = _box_filter_sum(p_diff_sq_buf, p_rad)
+
+        local_noise_var = patch_sum_res_sq / patch_count_separable
+
     mean_thresh_inv = 1.0 / mean_thresh
     var_thresh_inv = 1.0 / var_thresh
 
@@ -230,38 +325,6 @@ def _denoise_core(
     num_search = len(search_offsets)
     num_patch = len(patch_offsets)
     center_m = num_search // 2
-
-    # Center voxel validity
-    c_valid = (tensor > 0) & (mean_t > epsilon) & (var_t > epsilon)
-    if mask_tensor is not None:
-        c_valid = c_valid & (mask_tensor > 0)
-
-    # Separable 1D patch counts for local_noise_var (avoids full 2D/3D convolution on ones)
-    counts_1d = []
-    for d in range(dim):
-        c_d = torch.arange(shape[d], device=device)
-        cnt_d = torch.clamp(c_d + p_rad[d], max=shape[d] - 1) - torch.clamp(c_d - p_rad[d], min=0) + 1
-        counts_1d.append(cnt_d.float())
-
-    if dim == 2:
-        patch_count_separable = (counts_1d[0][:, None] * counts_1d[1][None, :]).unsqueeze(0).unsqueeze(0)
-    else:
-        patch_count_separable = (counts_1d[0][:, None, None] * counts_1d[1][None, :, None] * counts_1d[2][None, None, :]).unsqueeze(0).unsqueeze(0)
-
-    # Preallocated zero-padding convolution buffer
-    pad_shape = [s + 2 * r for s, r in zip(shape, p_rad)]
-    p_diff_sq_buf = torch.zeros(tensor.shape[0], 1, *pad_shape, device=device, dtype=tensor.dtype)
-    p_c_full = (
-        slice(None), slice(None),
-        *[slice(p_rad[d], shape[d] + p_rad[d]) for d in range(dim)]
-    )
-
-    res = tensor - mean_t
-    p_diff_sq_buf[p_c_full] = res ** 2
-
-    patch_sum_res_sq = _box_filter_sum(p_diff_sq_buf, p_rad)
-
-    local_noise_var = patch_sum_res_sq / patch_count_separable
 
     fused_out = None
     if dim == 3:
@@ -290,6 +353,13 @@ def _denoise_core(
         output, count, min_dist = fused_out
         del p_diff_sq_buf, var_t, res, local_noise_var, val_img_in
     else:
+        if c_valid.dtype != torch.bool:
+            c_valid = c_valid.bool()
+        if p_diff_sq_buf is None:
+            pad_shape = [s + 2 * r for s, r in zip(shape, p_rad)]
+            p_diff_sq_buf = torch.zeros(
+                tensor.shape[0], 1, *pad_shape, device=device, dtype=tensor.dtype
+            )
         # -------------------------------------------------------------
         # Precompute geometric plan & 1D separable mask count vectors
         # -------------------------------------------------------------

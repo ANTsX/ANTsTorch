@@ -9,6 +9,7 @@ Registration-specific APIs can also be imported from their subpackages.
 | `antstorch.create_unet_model_3d` | Channel count, output count, architecture options | A PyTorch module; inputs use NCDHW order |
 | `antstorch.brain_extraction` | ANTsImage and modality | Probability image for `t1`; other modalities can return different structures |
 | `antstorch.deep_atropos` | T1 image and preprocessing options | Dictionary containing segmentation and probability images |
+| `antstorch.atropos_socrates` | 2-D/3-D image(s), mask, spatial priors, and PV pairs | Dictionary containing PV-resolved segmentation, pure & PV probability images, MMSE fractions, and native parameters |
 | `antstorch.siam_labeling` | Scalar 3-D head image and optional device | Original SIAM v0.3 segmentation, 18 probability images, and label mapping; requires the `siam` extra |
 | `antstorch.syn.syn_registration` | Fixed and moving ANTsImages | Warped images and file-based transform lists |
 | `antstorch.bspline_flows.n4_bias_field_correction_tensor` | Image tensor, domain, optional mask | Corrected image tensor or bias field |
@@ -21,6 +22,7 @@ Registration-specific APIs can also be imported from their subpackages.
 | N4 bias correction | `antstorch.n4_bias_field_correction` | `antstorch.bspline_flows.n4_bias_field_correction_tensor` | {download}`Image <../examples/n4_bias_correction_antsimage.ipynb>` · {download}`Tensor <../examples/n4_bias_correction_tensor.ipynb>` |
 | Denoising | `antstorch.denoise_image(ANTsImage, ...)` | `antstorch.denoise_image(Tensor, ...)` | {download}`Image <../examples/denoising_antsimage.ipynb>` · {download}`Tensor <../examples/denoising_tensor.ipynb>` |
 | DiReCT thickness engine | `antstorch.direct.kelly_kapowski` | `antstorch.direct.direct_cortical_thickness` | {download}`Image <../examples/direct_cortical_thickness_antsimage.ipynb>` · {download}`Tensor <../examples/direct_cortical_thickness_tensor.ipynb>` |
+| Socrates PV EM-MRF | `antstorch.atropos_socrates` | `antstorch.socrates.socrates_partial_volume_em` | See `antstorch/socrates/README.md` |
 
 N4's image wrapper preserves physical image metadata; its tensor engine takes
 an `ImageDomain` in physical x-y-z order. Denoising is a single polymorphic API:

@@ -277,3 +277,53 @@ def test_denoise_4d_ants_image_zero_copy_oblique_parity(monkeypatch):
     assert np.allclose(fast_out.direction, img4.direction)
     max_diff = float(np.max(np.abs(fast_out.numpy() - ref_out.numpy())))
     assert max_diff < 1e-4
+
+
+def test_aot_cephes_bessel_rel_err_and_3d_sanlm_zero_thread_variance(monkeypatch):
+    """Verify float32 Cephes i0e/i1e rel_err < 1e-7 and AOT CPU 3D SANLM parity + 0.0 thread variance."""
+    import math
+
+    x_grid = torch.cat(
+        [
+            torch.linspace(0.0, 8.0, 2049, dtype=torch.float32),
+            torch.logspace(math.log10(8.0), 3.0, 2048, dtype=torch.float32),
+        ]
+    )
+    ref_i0_f64 = torch.special.i0e(x_grid.to(torch.float64))
+    ref_i1_f64 = torch.special.i1e(x_grid.to(torch.float64))
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+    got_i0 = SK.cephes_i0e(x_grid)
+    got_i1 = SK.cephes_i1e(x_grid)
+
+    rel_i0 = float(((got_i0.to(torch.float64) - ref_i0_f64).abs() / ref_i0_f64.clamp_min(1e-30)).max().item())
+    rel_i1 = float(
+        ((got_i1[1:].to(torch.float64) - ref_i1_f64[1:]).abs() / ref_i1_f64[1:].clamp_min(1e-30)).max().item()
+    )
+    assert float(got_i1[0].item()) == 0.0
+    assert rel_i0 < 1e-7, f"Expected cephes_i0e rel_err < 1e-7, got {rel_i0}"
+    assert rel_i1 < 1e-7, f"Expected cephes_i1e rel_err < 1e-7, got {rel_i1}"
+
+    rng = np.random.default_rng(909)
+    shape = (20, 22, 18)
+    base = np.linspace(25.0, 120.0, int(np.prod(shape)), dtype=np.float32).reshape(shape)
+    vol = np.clip(base + 7.5 * rng.normal(size=shape).astype(np.float32), 0.0, None)
+    img = ants.from_numpy(vol, spacing=(0.9, 1.1, 1.3))
+
+    for model in ("Gaussian", "Rician"):
+        monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "1")
+        ref = denoise_image(img, p=1, r=2, noise_model=model, device="cpu").numpy()
+
+        monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0")
+        prev_t = torch.get_num_threads()
+        try:
+            torch.set_num_threads(1)
+            out_t1 = denoise_image(img, p=1, r=2, noise_model=model, device="cpu").numpy()
+            torch.set_num_threads(4)
+            out_t4 = denoise_image(img, p=1, r=2, noise_model=model, device="cpu").numpy()
+        finally:
+            torch.set_num_threads(prev_t)
+
+        assert float(np.max(np.abs(out_t1 - out_t4))) == 0.0
+        assert float(np.max(np.abs(out_t4 - ref))) < 1e-4
+

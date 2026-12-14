@@ -1,16 +1,24 @@
-"""Dual-backend (Apple MPS Metal + NVIDIA CUDA NVRTC) fused float32 3-D kernels for DiReCT and Gaussian smoothing."""
+"""Triple-backend (Apple MPS Metal + NVIDIA CUDA NVRTC + multithreaded CPU C++) fused float32 3-D kernels for DiReCT and Gaussian smoothing."""
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import os
+import shutil
+import subprocess
+import sysconfig
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 from torch import Tensor
 
+from .._aot import get_aot_ext, get_aot_op
+
 _MSL_CACHE: dict[str, object] = {}
 _CUDA_CACHE: dict[Tuple[int, str], object] = {}
+_CPU_CACHE: dict[str, object] = {}
 
 _BLOCK_SIZE = 256
 
@@ -1916,17 +1924,1071 @@ extern "C" __global__ void direct_grad_force_3d(
 """
 
 
+_CPU_SOURCE = r"""
+#include <ATen/Parallel.h>
+#include <ATen/core/Tensor.h>
+#include <torch/csrc/utils/pybind.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+inline float sanitize_nan_inf_cpu(float x) {
+    if (std::isnan(x)) return 0.0f;
+    if (std::isinf(x)) return x > 0.0f ? 3.402823466e+38f : -3.402823466e+38f;
+    return x;
+}
+
+inline float abs_f32_cpu(float x) {
+    return x < 0.0f ? -x : x;
+}
+
+inline float clamp_coord_border_cpu(float g, int n) {
+    if (std::isnan(g)) return 0.0f;
+    float hi = static_cast<float>(n - 1);
+    return g < 0.0f ? 0.0f : (g > hi ? hi : g);
+}
+
+inline float sample_border_1ch_cpu(
+    const float* __restrict__ img,
+    float gx,
+    float gy,
+    float gz,
+    int nz,
+    int ny,
+    int nx
+) {
+    float cx = clamp_coord_border_cpu(gx, nx);
+    float cy = clamp_coord_border_cpu(gy, ny);
+    float cz = clamp_coord_border_cpu(gz, nz);
+    int ix0 = static_cast<int>(std::floor(cx));
+    int iy0 = static_cast<int>(std::floor(cy));
+    int iz0 = static_cast<int>(std::floor(cz));
+    float fx = cx - static_cast<float>(ix0);
+    float fy = cy - static_cast<float>(iy0);
+    float fz = cz - static_cast<float>(iz0);
+    int ix1 = ix0 + 1 < nx ? ix0 + 1 : nx - 1;
+    int iy1 = iy0 + 1 < ny ? iy0 + 1 : ny - 1;
+    int iz1 = iz0 + 1 < nz ? iz0 + 1 : nz - 1;
+    int64_t plane = static_cast<int64_t>(ny) * static_cast<int64_t>(nx);
+    int64_t z0 = static_cast<int64_t>(iz0) * plane;
+    int64_t z1 = static_cast<int64_t>(iz1) * plane;
+    int64_t y0 = static_cast<int64_t>(iy0) * static_cast<int64_t>(nx);
+    int64_t y1 = static_cast<int64_t>(iy1) * static_cast<int64_t>(nx);
+    float wx0 = 1.0f - fx;
+    float wy0 = 1.0f - fy;
+    float wz0 = 1.0f - fz;
+    float c00 = img[z0 + y0 + ix0] * wx0 + img[z0 + y0 + ix1] * fx;
+    float c01 = img[z0 + y1 + ix0] * wx0 + img[z0 + y1 + ix1] * fx;
+    float c10 = img[z1 + y0 + ix0] * wx0 + img[z1 + y0 + ix1] * fx;
+    float c11 = img[z1 + y1 + ix0] * wx0 + img[z1 + y1 + ix1] * fx;
+    return (c00 * wy0 + c01 * fy) * wz0 + (c10 * wy0 + c11 * fy) * fz;
+}
+
+inline void sample_border_3ch_cpu(
+    const float* __restrict__ fld,
+    float gx,
+    float gy,
+    float gz,
+    int nz,
+    int ny,
+    int nx,
+    float* ox,
+    float* oy,
+    float* oz
+) {
+    float cx = clamp_coord_border_cpu(gx, nx);
+    float cy = clamp_coord_border_cpu(gy, ny);
+    float cz = clamp_coord_border_cpu(gz, nz);
+    int ix0 = static_cast<int>(std::floor(cx));
+    int iy0 = static_cast<int>(std::floor(cy));
+    int iz0 = static_cast<int>(std::floor(cz));
+    float fx = cx - static_cast<float>(ix0);
+    float fy = cy - static_cast<float>(iy0);
+    float fz = cz - static_cast<float>(iz0);
+    int ix1 = ix0 + 1 < nx ? ix0 + 1 : nx - 1;
+    int iy1 = iy0 + 1 < ny ? iy0 + 1 : ny - 1;
+    int iz1 = iz0 + 1 < nz ? iz0 + 1 : nz - 1;
+    int64_t plane = static_cast<int64_t>(ny) * static_cast<int64_t>(nx);
+    int64_t vol = static_cast<int64_t>(nz) * plane;
+    int64_t z0 = static_cast<int64_t>(iz0) * plane;
+    int64_t z1 = static_cast<int64_t>(iz1) * plane;
+    int64_t y0 = static_cast<int64_t>(iy0) * static_cast<int64_t>(nx);
+    int64_t y1 = static_cast<int64_t>(iy1) * static_cast<int64_t>(nx);
+    int64_t i000 = z0 + y0 + ix0;
+    int64_t i001 = z0 + y0 + ix1;
+    int64_t i010 = z0 + y1 + ix0;
+    int64_t i011 = z0 + y1 + ix1;
+    int64_t i100 = z1 + y0 + ix0;
+    int64_t i101 = z1 + y0 + ix1;
+    int64_t i110 = z1 + y1 + ix0;
+    int64_t i111 = z1 + y1 + ix1;
+    float wx0 = 1.0f - fx;
+    float wy0 = 1.0f - fy;
+    float wz0 = 1.0f - fz;
+
+    const float* p0 = fld;
+    float c00 = p0[i000] * wx0 + p0[i001] * fx;
+    float c01 = p0[i010] * wx0 + p0[i011] * fx;
+    float c10 = p0[i100] * wx0 + p0[i101] * fx;
+    float c11 = p0[i110] * wx0 + p0[i111] * fx;
+    *ox = (c00 * wy0 + c01 * fy) * wz0 + (c10 * wy0 + c11 * fy) * fz;
+
+    const float* p1 = fld + vol;
+    c00 = p1[i000] * wx0 + p1[i001] * fx;
+    c01 = p1[i010] * wx0 + p1[i011] * fx;
+    c10 = p1[i100] * wx0 + p1[i101] * fx;
+    c11 = p1[i110] * wx0 + p1[i111] * fx;
+    *oy = (c00 * wy0 + c01 * fy) * wz0 + (c10 * wy0 + c11 * fy) * fz;
+
+    const float* p2 = fld + 2 * vol;
+    c00 = p2[i000] * wx0 + p2[i001] * fx;
+    c01 = p2[i010] * wx0 + p2[i011] * fx;
+    c10 = p2[i100] * wx0 + p2[i101] * fx;
+    c11 = p2[i110] * wx0 + p2[i111] * fx;
+    *oz = (c00 * wy0 + c01 * fy) * wz0 + (c10 * wy0 + c11 * fy) * fz;
+}
+
+inline void sample_zeros_2ch_cpu(
+    const float* __restrict__ ch0,
+    const float* __restrict__ ch1,
+    float gx,
+    float gy,
+    float gz,
+    int nz,
+    int ny,
+    int nx,
+    float* o0,
+    float* o1
+) {
+    if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz) ||
+        gx <= -1.0f || gx >= static_cast<float>(nx) ||
+        gy <= -1.0f || gy >= static_cast<float>(ny) ||
+        gz <= -1.0f || gz >= static_cast<float>(nz)) {
+        *o0 = 0.0f;
+        *o1 = 0.0f;
+        return;
+    }
+    int ix0 = static_cast<int>(std::floor(gx));
+    int iy0 = static_cast<int>(std::floor(gy));
+    int iz0 = static_cast<int>(std::floor(gz));
+    float fx = gx - static_cast<float>(ix0);
+    float fy = gy - static_cast<float>(iy0);
+    float fz = gz - static_cast<float>(iz0);
+    int64_t plane = static_cast<int64_t>(ny) * static_cast<int64_t>(nx);
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    for (int dz = 0; dz < 2; ++dz) {
+        int iz = iz0 + dz;
+        if (iz < 0 || iz >= nz) continue;
+        float wz = dz ? fz : (1.0f - fz);
+        int64_t zb = static_cast<int64_t>(iz) * plane;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = iy0 + dy;
+            if (iy < 0 || iy >= ny) continue;
+            float wyz = wz * (dy ? fy : (1.0f - fy));
+            int64_t yb = zb + static_cast<int64_t>(iy) * static_cast<int64_t>(nx);
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = ix0 + dx;
+                if (ix < 0 || ix >= nx) continue;
+                float w = wyz * (dx ? fx : (1.0f - fx));
+                int64_t idx = yb + ix;
+                s0 += ch0[idx] * w;
+                s1 += ch1[idx] * w;
+            }
+        }
+    }
+    *o0 = s0;
+    *o1 = s1;
+}
+
+void conv1d_3d_cf_cpu(
+    at::Tensor src_t,
+    at::Tensor weights_t,
+    at::Tensor dst_t,
+    int64_t bc,
+    int64_t nz,
+    int64_t ny,
+    int64_t nx,
+    int64_t radius,
+    int64_t axis
+) {
+    const float* __restrict__ src = src_t.data_ptr<float>();
+    const float* __restrict__ weights = weights_t.data_ptr<float>();
+    float* __restrict__ dst = dst_t.data_ptr<float>();
+    const int n_z = static_cast<int>(nz);
+    const int n_y = static_cast<int>(ny);
+    const int n_x = static_cast<int>(nx);
+    const int r = static_cast<int>(radius);
+    const int64_t plane = ny * nx;
+    const int64_t vol = nz * plane;
+    const int64_t n_rows = bc * nz * ny;
+    if (n_rows <= 0 || n_x <= 0) return;
+
+    py::gil_scoped_release no_gil;
+    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+
+    if (axis == 2) {
+        at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const float* __restrict__ s_row = src + row * nx;
+                float* __restrict__ d_row = dst + row * nx;
+                const int left_end = std::min(r, n_x);
+                for (int ix = 0; ix < left_end; ++ix) {
+                    float acc = 0.0f;
+                    for (int k = -r; k <= r; ++k) {
+                        int cx = ix + k;
+                        cx = cx < 0 ? 0 : (cx >= n_x ? n_x - 1 : cx);
+                        acc += weights[k + r] * s_row[cx];
+                    }
+                    d_row[ix] = acc;
+                }
+                const int mid_end = std::max(left_end, n_x - r);
+                for (int ix = left_end; ix < mid_end; ++ix) {
+                    float acc = 0.0f;
+                    for (int k = -r; k <= r; ++k) {
+                        acc += weights[k + r] * s_row[ix + k];
+                    }
+                    d_row[ix] = acc;
+                }
+                for (int ix = mid_end; ix < n_x; ++ix) {
+                    float acc = 0.0f;
+                    for (int k = -r; k <= r; ++k) {
+                        int cx = ix + k;
+                        cx = cx < 0 ? 0 : (cx >= n_x ? n_x - 1 : cx);
+                        acc += weights[k + r] * s_row[cx];
+                    }
+                    d_row[ix] = acc;
+                }
+            }
+        });
+    } else if (axis == 1) {
+        at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const int iy = static_cast<int>(row % ny);
+                const int64_t bz = row / ny;
+                const float* __restrict__ s_plane = src + bz * plane;
+                float* __restrict__ d_row = dst + row * nx;
+                for (int x0 = 0; x0 < n_x; x0 += 64) {
+                    const int xlen = (x0 + 64 <= n_x) ? 64 : (n_x - x0);
+                    float acc[64];
+                    for (int i = 0; i < xlen; ++i) acc[i] = 0.0f;
+                    for (int k = -r; k <= r; ++k) {
+                        int cy = iy + k;
+                        cy = cy < 0 ? 0 : (cy >= n_y ? n_y - 1 : cy);
+                        const float wk = weights[k + r];
+                        const float* __restrict__ sp = s_plane + static_cast<int64_t>(cy) * nx + x0;
+                        for (int i = 0; i < xlen; ++i) {
+                            acc[i] += wk * sp[i];
+                        }
+                    }
+                    for (int i = 0; i < xlen; ++i) d_row[x0 + i] = acc[i];
+                }
+            }
+        });
+    } else {
+        at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const int iy = static_cast<int>(row % ny);
+                const int64_t bz = row / ny;
+                const int iz = static_cast<int>(bz % nz);
+                const int64_t b = bz / nz;
+                const float* __restrict__ s_vol_y = src + b * vol + static_cast<int64_t>(iy) * nx;
+                float* __restrict__ d_row = dst + row * nx;
+                for (int x0 = 0; x0 < n_x; x0 += 64) {
+                    const int xlen = (x0 + 64 <= n_x) ? 64 : (n_x - x0);
+                    float acc[64];
+                    for (int i = 0; i < xlen; ++i) acc[i] = 0.0f;
+                    for (int k = -r; k <= r; ++k) {
+                        int cz = iz + k;
+                        cz = cz < 0 ? 0 : (cz >= n_z ? n_z - 1 : cz);
+                        const float wk = weights[k + r];
+                        const float* __restrict__ sp = s_vol_y + static_cast<int64_t>(cz) * plane + x0;
+                        for (int i = 0; i < xlen; ++i) {
+                            acc[i] += wk * sp[i];
+                        }
+                    }
+                    for (int i = 0; i < xlen; ++i) d_row[x0 + i] = acc[i];
+                }
+            }
+        });
+    }
+}
+
+void conv1d_3d_cl_cpu(
+    at::Tensor src_t,
+    at::Tensor weights_t,
+    at::Tensor dst_t,
+    int64_t batch,
+    int64_t nz,
+    int64_t ny,
+    int64_t nx,
+    int64_t channels,
+    int64_t radius,
+    int64_t axis
+) {
+    const float* __restrict__ src = src_t.data_ptr<float>();
+    const float* __restrict__ weights = weights_t.data_ptr<float>();
+    float* __restrict__ dst = dst_t.data_ptr<float>();
+    const int n_z = static_cast<int>(nz);
+    const int n_y = static_cast<int>(ny);
+    const int n_x = static_cast<int>(nx);
+    const int n_c = static_cast<int>(channels);
+    const int r = static_cast<int>(radius);
+    const int64_t row_s = nx * channels;
+    const int64_t plane_s = ny * row_s;
+    const int64_t vol_s = nz * plane_s;
+    const int64_t n_rows = batch * nz * ny;
+    if (n_rows <= 0 || row_s <= 0) return;
+
+    py::gil_scoped_release no_gil;
+    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, row_s));
+
+    if (axis == 2) {
+        at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const float* __restrict__ s_row = src + row * row_s;
+                float* __restrict__ d_row = dst + row * row_s;
+                for (int ix = 0; ix < n_x; ++ix) {
+                    for (int c0 = 0; c0 < n_c; c0 += 16) {
+                        const int clen = (c0 + 16 <= n_c) ? 16 : (n_c - c0);
+                        float acc[16];
+                        for (int c = 0; c < clen; ++c) acc[c] = 0.0f;
+                        for (int k = -r; k <= r; ++k) {
+                            int cx = ix + k;
+                            cx = cx < 0 ? 0 : (cx >= n_x ? n_x - 1 : cx);
+                            const float wk = weights[k + r];
+                            const float* __restrict__ sp = s_row + static_cast<int64_t>(cx) * channels + c0;
+                            for (int c = 0; c < clen; ++c) {
+                                acc[c] += wk * sp[c];
+                            }
+                        }
+                        float* __restrict__ dp = d_row + static_cast<int64_t>(ix) * channels + c0;
+                        for (int c = 0; c < clen; ++c) dp[c] = acc[c];
+                    }
+                }
+            }
+        });
+    } else if (axis == 1) {
+        at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const int iy = static_cast<int>(row % ny);
+                const int64_t bz = row / ny;
+                const float* __restrict__ s_plane = src + bz * plane_s;
+                float* __restrict__ d_row = dst + row * row_s;
+                const int row_len = static_cast<int>(row_s);
+                for (int x0 = 0; x0 < row_len; x0 += 64) {
+                    const int xlen = (x0 + 64 <= row_len) ? 64 : (row_len - x0);
+                    float acc[64];
+                    for (int i = 0; i < xlen; ++i) acc[i] = 0.0f;
+                    for (int k = -r; k <= r; ++k) {
+                        int cy = iy + k;
+                        cy = cy < 0 ? 0 : (cy >= n_y ? n_y - 1 : cy);
+                        const float wk = weights[k + r];
+                        const float* __restrict__ sp = s_plane + static_cast<int64_t>(cy) * row_s + x0;
+                        for (int i = 0; i < xlen; ++i) {
+                            acc[i] += wk * sp[i];
+                        }
+                    }
+                    for (int i = 0; i < xlen; ++i) d_row[x0 + i] = acc[i];
+                }
+            }
+        });
+    } else {
+        at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+            for (int64_t row = rb; row < re; ++row) {
+                const int iy = static_cast<int>(row % ny);
+                const int64_t bz = row / ny;
+                const int iz = static_cast<int>(bz % nz);
+                const int64_t b = bz / nz;
+                const float* __restrict__ s_vol_y = src + b * vol_s + static_cast<int64_t>(iy) * row_s;
+                float* __restrict__ d_row = dst + row * row_s;
+                const int row_len = static_cast<int>(row_s);
+                for (int x0 = 0; x0 < row_len; x0 += 64) {
+                    const int xlen = (x0 + 64 <= row_len) ? 64 : (row_len - x0);
+                    float acc[64];
+                    for (int i = 0; i < xlen; ++i) acc[i] = 0.0f;
+                    for (int k = -r; k <= r; ++k) {
+                        int cz = iz + k;
+                        cz = cz < 0 ? 0 : (cz >= n_z ? n_z - 1 : cz);
+                        const float wk = weights[k + r];
+                        const float* __restrict__ sp = s_vol_y + static_cast<int64_t>(cz) * plane_s + x0;
+                        for (int i = 0; i < xlen; ++i) {
+                            acc[i] += wk * sp[i];
+                        }
+                    }
+                    for (int i = 0; i < xlen; ++i) d_row[x0 + i] = acc[i];
+                }
+            }
+        });
+    }
+}
+
+void direct_invert_loop_3d_cpu(
+    at::Tensor field_t,
+    at::Tensor v_t,
+    at::Tensor m_vox_t,
+    at::Tensor err_t,
+    at::Tensor snorm_t,
+    int64_t nz,
+    int64_t ny,
+    int64_t nx,
+    int64_t iterations,
+    double max_thresh_d,
+    double mean_thresh_d,
+    double mean_denom_d
+) {
+    const float* __restrict__ field = field_t.data_ptr<float>();
+    float* __restrict__ v = v_t.data_ptr<float>();
+    const float* __restrict__ m_vox = m_vox_t.data_ptr<float>();
+    float* __restrict__ err_out = err_t.data_ptr<float>();
+    float* __restrict__ snorm_out = snorm_t.data_ptr<float>();
+
+    const int n_z = static_cast<int>(nz);
+    const int n_y = static_cast<int>(ny);
+    const int n_x = static_cast<int>(nx);
+    const int64_t n_rows = nz * ny;
+    const int64_t n_vox = n_rows * nx;
+    if (n_vox <= 0 || iterations <= 0) return;
+
+    static thread_local std::vector<float> tl_row_max;
+    static thread_local std::vector<double> tl_row_sum;
+    static thread_local std::vector<int> tl_row_xlo;
+    static thread_local std::vector<int> tl_row_xhi;
+    static thread_local std::vector<int64_t> tl_active_rows;
+    if (tl_row_max.size() < static_cast<size_t>(n_rows)) {
+        tl_row_max.resize(static_cast<size_t>(n_rows));
+        tl_row_sum.resize(static_cast<size_t>(n_rows));
+        tl_row_xlo.resize(static_cast<size_t>(n_rows));
+        tl_row_xhi.resize(static_cast<size_t>(n_rows));
+        tl_active_rows.resize(static_cast<size_t>(n_rows));
+    }
+    float* __restrict__ row_max = tl_row_max.data();
+    double* __restrict__ row_sum = tl_row_sum.data();
+    int* __restrict__ row_xlo = tl_row_xlo.data();
+    int* __restrict__ row_xhi = tl_row_xhi.data();
+    int64_t* __restrict__ active_rows = tl_active_rows.data();
+
+    const float max_thresh = static_cast<float>(max_thresh_d);
+    const float mean_thresh = static_cast<float>(mean_thresh_d);
+    const double mean_denom = mean_denom_d;
+    const float m0 = m_vox[0], m1 = m_vox[1], m2 = m_vox[2];
+    const float m3 = m_vox[3], m4 = m_vox[4], m5 = m_vox[5];
+    const float m6 = m_vox[6], m7 = m_vox[7], m8 = m_vox[8];
+    const float isx = m_vox[9], isy = m_vox[10], isz = m_vox[11];
+
+    py::gil_scoped_release no_gil;
+    const int64_t grain0 = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+
+    // Iteration 0: full scan + exact discovery of active [xlo, xhi] span per row for iterations >= 1
+    at::parallel_for(0, n_rows, grain0, [&](int64_t rb, int64_t re) {
+        for (int64_t row = rb; row < re; ++row) {
+            const int iy = static_cast<int>(row % ny);
+            const int iz = static_cast<int>(row / ny);
+            const bool interior_yz = (iz > 0 && iz < n_z - 1 && iy > 0 && iy < n_y - 1);
+            const float fiy = static_cast<float>(iy);
+            const float fiz = static_cast<float>(iz);
+            const int64_t row_base = row * nx;
+
+            float r_max = 0.0f;
+            double r_sum = 0.0;
+            int xlo = n_x;
+            int xhi = -1;
+
+            for (int ix = 0; ix < n_x; ++ix) {
+                const int64_t tid = row_base + ix;
+                const float vx = v[tid];
+                const float vy = v[n_vox + tid];
+                const float vz = v[2 * n_vox + tid];
+                const float fx_c = field[tid];
+                const float fy_c = field[n_vox + tid];
+                const float fz_c = field[2 * n_vox + tid];
+                const bool field_zero = (fx_c == 0.0f && fy_c == 0.0f && fz_c == 0.0f);
+
+                if (vx == 0.0f && vy == 0.0f && vz == 0.0f && field_zero) {
+                    snorm_out[tid] = 0.0f;
+                    continue;
+                }
+
+                const bool is_interior = interior_yz && (ix > 0 && ix < n_x - 1);
+                if (is_interior || !field_zero) {
+                    if (ix < xlo) xlo = ix;
+                    if (ix > xhi) xhi = ix;
+                }
+
+                const float gx = static_cast<float>(ix) + m0 * vx + m1 * vy + m2 * vz;
+                const float gy = fiy + m3 * vx + m4 * vy + m5 * vz;
+                const float gz = fiz + m6 * vx + m7 * vy + m8 * vz;
+
+                float fx_v, fy_v, fz_v;
+                sample_border_3ch_cpu(field, gx, gy, gz, n_z, n_y, n_x, &fx_v, &fy_v, &fz_v);
+
+                const float ex = vx + fx_v;
+                const float ey = vy + fy_v;
+                const float ez = vz + fz_v;
+
+                err_out[tid] = ex;
+                err_out[n_vox + tid] = ey;
+                err_out[2 * n_vox + tid] = ez;
+
+                const float dx = ex * isx;
+                const float dy = ey * isy;
+                const float dz = ez * isz;
+                const float sn = std::sqrt(dx * dx + dy * dy + dz * dz);
+                snorm_out[tid] = sn;
+                r_max = (std::isnan(sn) || sn > r_max) ? sn : r_max;
+                r_sum += static_cast<double>(sn);
+            }
+
+            row_max[row] = r_max;
+            row_sum[row] = r_sum;
+            row_xlo[row] = xlo;
+            row_xhi[row] = xhi;
+        }
+    });
+
+    float g_max0 = 0.0f;
+    double g_sum0 = 0.0;
+    int64_t n_active = 0;
+    int64_t active_span_sum = 0;
+    for (int64_t row = 0; row < n_rows; ++row) {
+        const float rm = row_max[row];
+        g_max0 = (std::isnan(rm) || rm > g_max0) ? rm : g_max0;
+        g_sum0 += row_sum[row];
+        const int xlo = row_xlo[row];
+        const int xhi = row_xhi[row];
+        if (xlo <= xhi) {
+            active_rows[n_active++] = row;
+            active_span_sum += static_cast<int64_t>(xhi - xlo + 1);
+        }
+    }
+
+    float max_err = g_max0;
+    float mean_err = static_cast<float>(g_sum0 / mean_denom);
+    const float eps0 = 0.75f;
+    const float clip0 = eps0 * max_err;
+
+    at::parallel_for(0, n_rows, grain0, [&](int64_t rb, int64_t re) {
+        for (int64_t row = rb; row < re; ++row) {
+            const int iy = static_cast<int>(row % ny);
+            const int iz = static_cast<int>(row / ny);
+            const int64_t row_base = row * nx;
+
+            if (iz == 0 || iz == n_z - 1 || iy == 0 || iy == n_y - 1 || n_x <= 2) {
+                for (int ix = 0; ix < n_x; ++ix) {
+                    const int64_t tid = row_base + ix;
+                    v[tid] = 0.0f;
+                    v[n_vox + tid] = 0.0f;
+                    v[2 * n_vox + tid] = 0.0f;
+                }
+                continue;
+            }
+
+            v[row_base] = 0.0f;
+            v[n_vox + row_base] = 0.0f;
+            v[2 * n_vox + row_base] = 0.0f;
+            const int64_t last_tid = row_base + (n_x - 1);
+            v[last_tid] = 0.0f;
+            v[n_vox + last_tid] = 0.0f;
+            v[2 * n_vox + last_tid] = 0.0f;
+
+            const int ix_start = std::max(1, row_xlo[row]);
+            const int ix_end = std::min(n_x - 2, row_xhi[row]);
+            for (int ix = ix_start; ix <= ix_end; ++ix) {
+                const int64_t tid = row_base + ix;
+                const float sn = snorm_out[tid];
+                if (sn == 0.0f) continue;
+                const float denom = sn < 1e-10f ? 1e-10f : sn;
+                const float clip_scale = (sn > clip0) ? (clip0 / denom) : 1.0f;
+                const float factor = eps0 * clip_scale;
+                v[tid] -= factor * err_out[tid];
+                v[n_vox + tid] -= factor * err_out[n_vox + tid];
+                v[2 * n_vox + tid] -= factor * err_out[2 * n_vox + tid];
+            }
+        }
+    });
+
+    if (iterations <= 1 || n_active == 0) {
+        return;
+    }
+
+    const int64_t grain_act = std::max<int64_t>(
+        1, (4096 * n_active) / std::max<int64_t>(1, active_span_sum)
+    );
+
+    for (int64_t iteration = 1; iteration < iterations; ++iteration) {
+        if (max_err <= max_thresh || mean_err <= mean_thresh) {
+            break;
+        }
+
+        at::parallel_for(0, n_active, grain_act, [&](int64_t ab, int64_t ae) {
+            for (int64_t ai = ab; ai < ae; ++ai) {
+                const int64_t row = active_rows[ai];
+                const int iy = static_cast<int>(row % ny);
+                const int iz = static_cast<int>(row / ny);
+                const float fiy = static_cast<float>(iy);
+                const float fiz = static_cast<float>(iz);
+                const int64_t row_base = row * nx;
+                const int xlo = row_xlo[row];
+                const int xhi = row_xhi[row];
+
+                float r_max = 0.0f;
+                double r_sum = 0.0;
+
+                for (int ix = xlo; ix <= xhi; ++ix) {
+                    const int64_t tid = row_base + ix;
+                    const float vx = v[tid];
+                    const float vy = v[n_vox + tid];
+                    const float vz = v[2 * n_vox + tid];
+
+                    if (vx == 0.0f && vy == 0.0f && vz == 0.0f &&
+                        field[tid] == 0.0f && field[n_vox + tid] == 0.0f && field[2 * n_vox + tid] == 0.0f) {
+                        snorm_out[tid] = 0.0f;
+                        continue;
+                    }
+
+                    const float gx = static_cast<float>(ix) + m0 * vx + m1 * vy + m2 * vz;
+                    const float gy = fiy + m3 * vx + m4 * vy + m5 * vz;
+                    const float gz = fiz + m6 * vx + m7 * vy + m8 * vz;
+
+                    float fx_v, fy_v, fz_v;
+                    sample_border_3ch_cpu(field, gx, gy, gz, n_z, n_y, n_x, &fx_v, &fy_v, &fz_v);
+
+                    const float ex = vx + fx_v;
+                    const float ey = vy + fy_v;
+                    const float ez = vz + fz_v;
+
+                    err_out[tid] = ex;
+                    err_out[n_vox + tid] = ey;
+                    err_out[2 * n_vox + tid] = ez;
+
+                    const float dx = ex * isx;
+                    const float dy = ey * isy;
+                    const float dz = ez * isz;
+                    const float sn = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    snorm_out[tid] = sn;
+                    r_max = (std::isnan(sn) || sn > r_max) ? sn : r_max;
+                    r_sum += static_cast<double>(sn);
+                }
+
+                row_max[ai] = r_max;
+                row_sum[ai] = r_sum;
+            }
+        });
+
+        float g_max = 0.0f;
+        double g_sum = 0.0;
+        for (int64_t ai = 0; ai < n_active; ++ai) {
+            const float rm = row_max[ai];
+            g_max = (std::isnan(rm) || rm > g_max) ? rm : g_max;
+            g_sum += row_sum[ai];
+        }
+        max_err = g_max;
+        mean_err = static_cast<float>(g_sum / mean_denom);
+
+        const float eps = 0.5f;
+        const float clip_threshold = eps * max_err;
+
+        at::parallel_for(0, n_active, grain_act, [&](int64_t ab, int64_t ae) {
+            for (int64_t ai = ab; ai < ae; ++ai) {
+                const int64_t row = active_rows[ai];
+                const int iy = static_cast<int>(row % ny);
+                const int iz = static_cast<int>(row / ny);
+                if (iz == 0 || iz == n_z - 1 || iy == 0 || iy == n_y - 1 || n_x <= 2) {
+                    continue;
+                }
+                const int64_t row_base = row * nx;
+                const int ix_start = std::max(1, row_xlo[row]);
+                const int ix_end = std::min(n_x - 2, row_xhi[row]);
+                for (int ix = ix_start; ix <= ix_end; ++ix) {
+                    const int64_t tid = row_base + ix;
+                    const float sn = snorm_out[tid];
+                    if (sn == 0.0f) continue;
+                    const float denom = sn < 1e-10f ? 1e-10f : sn;
+                    const float clip_scale = (sn > clip_threshold) ? (clip_threshold / denom) : 1.0f;
+                    const float factor = eps * clip_scale;
+                    v[tid] -= factor * err_out[tid];
+                    v[n_vox + tid] -= factor * err_out[n_vox + tid];
+                    v[2 * n_vox + tid] -= factor * err_out[2 * n_vox + tid];
+                }
+            }
+        });
+    }
+}
+
+void direct_advect_3d_cpu(
+    at::Tensor inv_field_t,
+    at::Tensor inv_inc_t,
+    at::Tensor white_prob_t,
+    at::Tensor white_contour_t,
+    at::Tensor gray_mask_t,
+    at::Tensor active_t,
+    at::Tensor m_vox_t,
+    at::Tensor integrated_t,
+    at::Tensor velocity_t,
+    at::Tensor thickness_t,
+    at::Tensor hit_t,
+    at::Tensor total_t,
+    at::Tensor warped_white_out_t,
+    int64_t nz,
+    int64_t ny,
+    int64_t nx,
+    int64_t point
+) {
+    float* __restrict__ inv_field = inv_field_t.data_ptr<float>();
+    const float* __restrict__ inv_inc = inv_inc_t.data_ptr<float>();
+    const float* __restrict__ white_prob = white_prob_t.data_ptr<float>();
+    const float* __restrict__ white_contour = white_contour_t.data_ptr<float>();
+    const float* __restrict__ gray_mask = gray_mask_t.data_ptr<float>();
+    const float* __restrict__ active = active_t.data_ptr<float>();
+    const float* __restrict__ m_vox = m_vox_t.data_ptr<float>();
+    float* __restrict__ integrated = integrated_t.data_ptr<float>();
+    float* __restrict__ velocity = velocity_t.data_ptr<float>();
+    float* __restrict__ thickness = thickness_t.data_ptr<float>();
+    float* __restrict__ hit = hit_t.data_ptr<float>();
+    float* __restrict__ total = total_t.data_ptr<float>();
+    float* __restrict__ warped_white_out = warped_white_out_t.data_ptr<float>();
+
+    const int n_z = static_cast<int>(nz);
+    const int n_y = static_cast<int>(ny);
+    const int n_x = static_cast<int>(nx);
+    const int pt = static_cast<int>(point);
+    const int64_t n_rows = nz * ny;
+    const int64_t n_vox = n_rows * nx;
+    if (n_vox <= 0) return;
+
+    const float m0 = m_vox[0], m1 = m_vox[1], m2 = m_vox[2];
+    const float m3 = m_vox[3], m4 = m_vox[4], m5 = m_vox[5];
+    const float m6 = m_vox[6], m7 = m_vox[7], m8 = m_vox[8];
+
+    py::gil_scoped_release no_gil;
+    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+
+    at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+        for (int64_t row = rb; row < re; ++row) {
+            const int iy = static_cast<int>(row % ny);
+            const int iz = static_cast<int>(row / ny);
+            const float fiy = static_cast<float>(iy);
+            const float fiz = static_cast<float>(iz);
+            const int64_t row_base = row * nx;
+
+            for (int ix = 0; ix < n_x; ++ix) {
+                const int64_t tid = row_base + ix;
+                const float act = active[tid];
+                const float ivx = inv_field[tid];
+                const float ivy = inv_field[n_vox + tid];
+                const float ivz = inv_field[2 * n_vox + tid];
+
+                const bool zero_adv =
+                    (act == 0.0f) && (ivx == 0.0f) && (ivy == 0.0f) && (ivz == 0.0f) &&
+                    (inv_inc[tid] == 0.0f) && (inv_inc[n_vox + tid] == 0.0f) && (inv_inc[2 * n_vox + tid] == 0.0f);
+                if (zero_adv) {
+                    warped_white_out[tid] = white_prob[tid];
+                    if (pt == 0) {
+                        hit[tid] = 0.0f;
+                        thickness[tid] = 0.0f;
+                        total[tid] = 0.0f;
+                        integrated[tid] = 0.0f;
+                        integrated[n_vox + tid] = 0.0f;
+                        integrated[2 * n_vox + tid] = 0.0f;
+                        velocity[tid] = 0.0f;
+                        velocity[n_vox + tid] = 0.0f;
+                        velocity[2 * n_vox + tid] = 0.0f;
+                    }
+                    continue;
+                }
+
+                const float fix = static_cast<float>(ix);
+                const float cgx = fix + m0 * ivx + m1 * ivy + m2 * ivz;
+                const float cgy = fiy + m3 * ivx + m4 * ivy + m5 * ivz;
+                const float cgz = fiz + m6 * ivx + m7 * ivy + m8 * ivz;
+
+                float sdx, sdy, sdz;
+                sample_border_3ch_cpu(inv_inc, cgx, cgy, cgz, n_z, n_y, n_x, &sdx, &sdy, &sdz);
+
+                const float nvx = ivx + sdx;
+                const float nvy = ivy + sdy;
+                const float nvz = ivz + sdz;
+
+                const float igx = fix + m0 * nvx + m1 * nvy + m2 * nvz;
+                const float igy = fiy + m3 * nvx + m4 * nvy + m5 * nvz;
+                const float igz = fiz + m6 * nvx + m7 * nvy + m8 * nvz;
+
+                warped_white_out[tid] = sample_border_1ch_cpu(white_prob, igx, igy, igz, n_z, n_y, n_x);
+
+                if (pt == 0) {
+                    const float ux = integrated[tid];
+                    const float uy = integrated[n_vox + tid];
+                    const float uz = integrated[2 * n_vox + tid];
+                    const float norm = std::sqrt(ux * ux + uy * uy + uz * uz);
+                    const float wc = white_contour[tid];
+                    const float th = norm * wc;
+                    hit[tid] = wc;
+                    thickness[tid] = th;
+                    total[tid] = th;
+                    integrated[tid] = 0.0f;
+                    integrated[n_vox + tid] = 0.0f;
+                    integrated[2 * n_vox + tid] = 0.0f;
+                    velocity[tid] *= act;
+                    velocity[n_vox + tid] *= act;
+                    velocity[2 * n_vox + tid] *= act;
+                } else {
+                    const float gm = gray_mask[tid];
+                    if (gm != 0.0f) {
+                        float wc_s, th_s;
+                        sample_zeros_2ch_cpu(white_contour, thickness, igx, igy, igz, n_z, n_y, n_x, &wc_s, &th_s);
+                        hit[tid] += wc_s * gm;
+                        total[tid] += th_s * gm;
+                    }
+                    integrated[tid] *= act;
+                    integrated[n_vox + tid] *= act;
+                    integrated[2 * n_vox + tid] *= act;
+                }
+
+                inv_field[tid] = nvx * act;
+                inv_field[n_vox + tid] = nvy * act;
+                inv_field[2 * n_vox + tid] = nvz * act;
+            }
+        }
+    });
+}
+
+void direct_grad_force_3d_cpu(
+    at::Tensor smoothed_white_t,
+    at::Tensor warped_white_t,
+    at::Tensor gray_prob_t,
+    at::Tensor gray_mask_t,
+    at::Tensor m_vox_t,
+    at::Tensor fwd_inc_t,
+    at::Tensor energy_t,
+    int64_t nz,
+    int64_t ny,
+    int64_t nx,
+    double grad_step_d
+) {
+    const float* __restrict__ smoothed_white = smoothed_white_t.data_ptr<float>();
+    const float* __restrict__ warped_white = warped_white_t.data_ptr<float>();
+    const float* __restrict__ gray_prob = gray_prob_t.data_ptr<float>();
+    const float* __restrict__ gray_mask = gray_mask_t.data_ptr<float>();
+    const float* __restrict__ m_vox = m_vox_t.data_ptr<float>();
+    float* __restrict__ fwd_inc = fwd_inc_t.data_ptr<float>();
+    float* __restrict__ energy_ptr = energy_t.data_ptr<float>();
+
+    const int n_z = static_cast<int>(nz);
+    const int n_y = static_cast<int>(ny);
+    const int n_x = static_cast<int>(nx);
+    const int64_t plane = ny * nx;
+    const int64_t n_rows = nz * ny;
+    const int64_t n_vox = n_rows * nx;
+    if (n_vox <= 0) return;
+
+    static thread_local std::vector<double> tl_row_energy;
+    if (tl_row_energy.size() < static_cast<size_t>(n_rows)) {
+        tl_row_energy.resize(static_cast<size_t>(n_rows));
+    }
+    double* __restrict__ row_energy = tl_row_energy.data();
+
+    const float inv_sx = m_vox[9];
+    const float inv_sy = m_vox[10];
+    const float inv_sz = m_vox[11];
+    const float grad_step = static_cast<float>(grad_step_d);
+
+    py::gil_scoped_release no_gil;
+    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+
+    at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
+        for (int64_t row = rb; row < re; ++row) {
+            const int iy = static_cast<int>(row % ny);
+            const int iz = static_cast<int>(row / ny);
+            const int64_t row_base = row * nx;
+            double r_e = 0.0;
+
+            for (int ix = 0; ix < n_x; ++ix) {
+                const int64_t tid = row_base + ix;
+                const float gm = gray_mask[tid];
+                const float ww = warped_white[tid];
+                const float gp = gray_prob[tid];
+                const float delta = ww - gp;
+
+                if (gm != 0.0f) {
+                    r_e += static_cast<double>(abs_f32_cpu(delta) * gm);
+
+                    float gx = 0.0f;
+                    if (n_x > 1) {
+                        if (ix == 0) gx = (smoothed_white[tid + 1] - smoothed_white[tid]) * inv_sx;
+                        else if (ix == n_x - 1) gx = (smoothed_white[tid] - smoothed_white[tid - 1]) * inv_sx;
+                        else gx = (smoothed_white[tid + 1] - smoothed_white[tid - 1]) * (0.5f * inv_sx);
+                    }
+
+                    float gy = 0.0f;
+                    if (n_y > 1) {
+                        if (iy == 0) gy = (smoothed_white[tid + nx] - smoothed_white[tid]) * inv_sy;
+                        else if (iy == n_y - 1) gy = (smoothed_white[tid] - smoothed_white[tid - nx]) * inv_sy;
+                        else gy = (smoothed_white[tid + nx] - smoothed_white[tid - nx]) * (0.5f * inv_sy);
+                    }
+
+                    float gz = 0.0f;
+                    if (n_z > 1) {
+                        if (iz == 0) gz = (smoothed_white[tid + plane] - smoothed_white[tid]) * inv_sz;
+                        else if (iz == n_z - 1) gz = (smoothed_white[tid] - smoothed_white[tid - plane]) * inv_sz;
+                        else gz = (smoothed_white[tid + plane] - smoothed_white[tid - plane]) * (0.5f * inv_sz);
+                    }
+
+                    const float norm = std::sqrt(gx * gx + gy * gy + gz * gz);
+                    if (norm > 1e-3f) {
+                        const float inv_n = 1.0f / norm;
+                        gx *= inv_n;
+                        gy *= inv_n;
+                        gz *= inv_n;
+                    } else {
+                        gx = 0.0f;
+                        gy = 0.0f;
+                        gz = 0.0f;
+                    }
+
+                    const float speed = -delta * gp * gm * grad_step;
+                    fwd_inc[tid] += sanitize_nan_inf_cpu(gx * speed);
+                    fwd_inc[n_vox + tid] += sanitize_nan_inf_cpu(gy * speed);
+                    fwd_inc[2 * n_vox + tid] += sanitize_nan_inf_cpu(gz * speed);
+                } else if (!std::isfinite(delta)) {
+                    r_e += static_cast<double>(abs_f32_cpu(delta) * gm);
+                }
+            }
+
+            row_energy[row] = r_e;
+        }
+    });
+
+    double total_e = 0.0;
+    for (int64_t row = 0; row < n_rows; ++row) {
+        total_e += row_energy[row];
+    }
+    *energy_ptr += static_cast<float>(total_e);
+}
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("conv1d_3d_cf", &conv1d_3d_cf_cpu);
+    m.def("conv1d_3d_cl", &conv1d_3d_cl_cpu);
+    m.def("direct_invert_loop_3d", &direct_invert_loop_3d_cpu);
+    m.def("direct_advect_3d", &direct_advect_3d_cpu);
+    m.def("direct_grad_force_3d", &direct_grad_force_3d_cpu);
+}
+"""
+
+
 def custom_kernels_enabled() -> bool:
-    """Return False when ANTSTORCH_DISABLE_CUSTOM_KERNELS disables custom Metal/CUDA kernels."""
+    """Return False when ANTSTORCH_DISABLE_CUSTOM_KERNELS disables custom Metal/CUDA/CPU kernels."""
     val = os.environ.get("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "0").strip().lower()
     return val not in ("1", "true", "yes", "on")
+
+
+def _compile_cpu_extension_without_ninja(cpp_ext, ext_name: str, cpp_source: str, extra_cflags: list[str]):
+    build_dir = cpp_ext._get_build_directory(ext_name, False)
+    os.makedirs(build_dir, exist_ok=True)
+    so_path = os.path.join(build_dir, f"{ext_name}{cpp_ext.LIB_EXT}")
+    baton = cpp_ext.FileBaton(os.path.join(build_dir, "lock"))
+    if baton.try_acquire():
+        try:
+            if not os.path.exists(so_path):
+                cpp_path = os.path.join(build_dir, "main.cpp")
+                with open(cpp_path, "w", encoding="utf-8") as fh:
+                    fh.write(cpp_source)
+                incs = list(cpp_ext.include_paths("cpu"))
+                py_inc = sysconfig.get_path(
+                    "include", scheme="nt" if cpp_ext.IS_WINDOWS else "posix_prefix"
+                )
+                if py_inc:
+                    incs.append(py_inc)
+                compiler = cpp_ext.get_cxx_compiler()
+                tmp_so = f"{so_path}.tmp.{os.getpid()}"
+                if cpp_ext.IS_WINDOWS:
+                    cmd = [
+                        compiler,
+                        "/LD",
+                        "/std:c++20",
+                        "/O2",
+                        "/EHsc",
+                        f"/DTORCH_EXTENSION_NAME={ext_name}",
+                        *[f"/I{inc}" for inc in incs],
+                        cpp_path,
+                        f"/Fe{tmp_so}",
+                        "/link",
+                        *cpp_ext._prepare_ldflags([], False, False, False, False),
+                    ]
+                else:
+                    cmd = [
+                        compiler,
+                        "-fPIC",
+                        "-std=c++20",
+                        *extra_cflags,
+                        f"-DTORCH_EXTENSION_NAME={ext_name}",
+                    ]
+                    for inc in incs:
+                        cmd.extend(["-isystem", inc])
+                    cmd.append(cpp_path)
+                    cmd.append(cpp_ext.SHARED_FLAG)
+                    if cpp_ext.IS_MACOS:
+                        cmd.extend(["-undefined", "dynamic_lookup"])
+                    cmd.extend(cpp_ext._prepare_ldflags([], False, False, False, False))
+                    cmd.extend(["-o", tmp_so])
+                try:
+                    subprocess.run(cmd, check=True, capture_output=True)
+                    os.replace(tmp_so, so_path)
+                finally:
+                    if os.path.exists(tmp_so):
+                        os.remove(tmp_so)
+        finally:
+            baton.release()
+    else:
+        baton.wait()
+    return cpp_ext._import_module_from_library(ext_name, build_dir, True)
+
+
+def _get_cpu_extension():
+    aot_ext = get_aot_ext()
+    if aot_ext is not None:
+        return aot_ext
+    if "direct_3d" in _CPU_CACHE:
+        return _CPU_CACHE["direct_3d"]
+    digest = hashlib.sha256(_CPU_SOURCE.encode("utf-8")).hexdigest()[:12]
+    ext_name = f"antstorch_direct_cpu_{digest}"
+    extra_cflags = ["-O3"]
+    try:
+        from torch.utils import cpp_extension as cpp_ext
+
+        sig_params = inspect.signature(cpp_ext.load_inline).parameters
+        has_ninja = shutil.which("ninja") is not None and cpp_ext.is_ninja_available()
+        if has_ninja or "use_ninja" in sig_params:
+            kwargs: dict[str, object] = {
+                "name": ext_name,
+                "cpp_sources": [_CPU_SOURCE],
+                "functions": None,
+                "extra_cflags": extra_cflags,
+                "with_cuda": False,
+                "verbose": False,
+            }
+            if "no_implicit_headers" in sig_params:
+                kwargs["no_implicit_headers"] = True
+            if not has_ninja and "use_ninja" in sig_params:
+                kwargs["use_ninja"] = False
+            ext = cpp_ext.load_inline(**kwargs)
+        else:
+            ext = _compile_cpu_extension_without_ninja(cpp_ext, ext_name, _CPU_SOURCE, extra_cflags)
+    except (RuntimeError, OSError, ImportError, subprocess.SubprocessError):
+        ext = None
+    _CPU_CACHE["direct_3d"] = ext
+    return ext
 
 
 def _can_use_3d_f32_kernel(*tensors: Tensor) -> bool:
     if not custom_kernels_enabled() or not tensors:
         return False
     dev = tensors[0].device
-    if dev.type not in ("mps", "cuda"):
+    if dev.type not in ("mps", "cuda", "cpu"):
         return False
     grad_on = torch.is_grad_enabled()
     for t in tensors:
@@ -1936,6 +2998,8 @@ def _can_use_3d_f32_kernel(*tensors: Tensor) -> bool:
             return False
         if t.numel() <= 0 or t.numel() >= 2**31:
             return False
+    if dev.type == "cpu" and _get_cpu_extension() is None:
+        return False
     return True
 
 
@@ -2007,13 +3071,19 @@ def fused_separable_gaussian_cf_3d(
         return x
 
     dev = x.device
+    cpu_ext = _get_cpu_extension() if dev.type == "cpu" else None
+    aot_gpu_conv = get_aot_op(dev, "conv1d_3d_cf") if dev.type in ("mps", "cuda") else None
+    lib = None
+    kern = None
     kern_tx = None
     kern_tyz = None
-    if dev.type == "mps":
+    if aot_gpu_conv is not None:
+        pass
+    elif dev.type == "mps":
         lib = _get_msl_library()
         if lib is None:
             return None
-    else:
+    elif cpu_ext is None:
         kern = _get_cuda_kernel(dev, "conv1d_3d_cf")
         if kern is None:
             return None
@@ -2053,7 +3123,11 @@ def fused_separable_gaussian_cf_3d(
         w_1d = get_cached_gaussian_kernel_1d(sig, dev, torch.float32, maximum_error=maximum_error).contiguous()
         radius = int(w_1d.numel() // 2)
         ax_i = int(ax)
-        if radius <= 24 and total > 0:
+        if cpu_ext is not None:
+            cpu_ext.conv1d_3d_cf(cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i)
+        elif aot_gpu_conv is not None:
+            aot_gpu_conv(cur_in, w_1d, cur_out, bc, nz, ny, nx, radius, ax_i)
+        elif radius <= 24 and total > 0:
             if ax_i == 2:
                 n_grp = bc * nz * ny * ((nx + 255) // 256)
                 if dev.type == "mps":
@@ -2135,11 +3209,14 @@ def fused_separable_gaussian_cl_3d(
         return grid
 
     dev = grid.device
+    cpu_ext = _get_cpu_extension() if dev.type == "cpu" else None
+    lib = None
+    kern = None
     if dev.type == "mps":
         lib = _get_msl_library()
         if lib is None:
             return None
-    else:
+    elif cpu_ext is None:
         kern = _get_cuda_kernel(dev, "conv1d_3d_cl")
         if kern is None:
             return None
@@ -2171,7 +3248,9 @@ def fused_separable_gaussian_cl_3d(
         cur_out = dst_final if (remaining % 2 == 0) else tmp
         w_1d = get_cached_gaussian_kernel_1d(sig, dev, torch.float32, maximum_error=maximum_error).contiguous()
         radius = int(w_1d.numel() // 2)
-        if dev.type == "mps":
+        if cpu_ext is not None:
+            cpu_ext.conv1d_3d_cl(cur_in, w_1d, cur_out, B, nz, ny, nx, C, radius, int(ax))
+        elif dev.type == "mps":
             lib.conv1d_3d_cl(
                 cur_in, w_1d, cur_out, B, nz, ny, nx, C, radius, int(ax),
                 threads=[n_blocks * _BLOCK_SIZE], group_size=[_BLOCK_SIZE],
@@ -2210,6 +3289,26 @@ def fused_direct_invert_3d(
         return None
 
     dev = field.device
+    cpu_ext = _get_cpu_extension() if dev.type == "cpu" else None
+    if cpu_ext is not None:
+        ctx._ensure_fused_workspace()
+        _, _, nz, ny, nx = (int(s) for s in field.shape)
+        cpu_ext.direct_invert_loop_3d(
+            field,
+            v,
+            ctx._m_vox_inv_sp_buf,
+            ctx._error_buf,
+            ctx._scalar_buf,
+            nz,
+            ny,
+            nx,
+            int(iterations),
+            float(max_error_threshold),
+            float(mean_error_threshold),
+            float(mean_denom),
+        )
+        return v
+
     if dev.type == "mps":
         lib = _get_msl_library()
         if lib is None:
@@ -2305,6 +3404,31 @@ def fused_direct_advect_3d(
         return False
 
     dev = inverse_field.device
+    cpu_ext = _get_cpu_extension() if dev.type == "cpu" else None
+    if cpu_ext is not None:
+        ctx._ensure_fused_workspace()
+        _, _, nz, ny, nx = (int(s) for s in inverse_field.shape)
+        cpu_ext.direct_advect_3d(
+            inverse_field,
+            inverse_increment,
+            white_probability,
+            white_contour,
+            gray_mask,
+            active,
+            ctx._m_vox_inv_sp_buf,
+            integrated,
+            velocity,
+            thickness,
+            hit,
+            total,
+            warped_white_out,
+            nz,
+            ny,
+            nx,
+            int(point),
+        )
+        return True
+
     if dev.type == "mps":
         lib = _get_msl_library()
         if lib is None:
@@ -2361,12 +3485,14 @@ def fused_direct_grad_force_3d(
         return False
 
     dev = warped_white.device
+    cpu_ext = _get_cpu_extension() if dev.type == "cpu" else None
+    gf_fn = None
     if dev.type == "mps":
         lib = _get_msl_library()
         if lib is None:
             return False
         gf_fn = lib.direct_grad_force_3d
-    else:
+    elif cpu_ext is None:
         gf_fn = _get_cuda_kernel(dev, "direct_grad_force_3d")
         if gf_fn is None:
             return False
@@ -2384,6 +3510,22 @@ def fused_direct_grad_force_3d(
         return False
 
     _, _, nz, ny, nx = (int(s) for s in warped_white.shape)
+    if cpu_ext is not None:
+        cpu_ext.direct_grad_force_3d(
+            smoothed,
+            warped_white,
+            gray_probability,
+            gray_mask,
+            ctx._m_vox_inv_sp_buf,
+            forward_increment,
+            energy,
+            nz,
+            ny,
+            nx,
+            float(gradient_step),
+        )
+        return True
+
     n_vox = nz * ny * nx
     n_blocks = (n_vox + _BLOCK_SIZE - 1) // _BLOCK_SIZE
     ebuf = ctx._energy_blocks_buf
