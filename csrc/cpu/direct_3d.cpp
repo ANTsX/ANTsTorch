@@ -186,7 +186,7 @@ void conv1d_3d_cf_impl_cpu(
     if (n_rows <= 0 || n_x <= 0) return;
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, nx));
 
     if (axis == 2) {
         at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
@@ -351,7 +351,7 @@ void conv1d_3d_cl_cpu(
     if (n_rows <= 0 || row_s <= 0) return;
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, row_s));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, row_s));
 
     if (axis == 2) {
         at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
@@ -460,11 +460,19 @@ void direct_invert_loop_3d_cpu(
     const int64_t n_vox = n_rows * nx;
     if (n_vox <= 0 || iterations <= 0) return;
 
-    std::vector<float> row_max_vec(static_cast<size_t>(n_rows));
-    std::vector<double> row_sum_vec(static_cast<size_t>(n_rows));
-    std::vector<int> row_xlo_vec(static_cast<size_t>(n_rows));
-    std::vector<int> row_xhi_vec(static_cast<size_t>(n_rows));
-    std::vector<int64_t> active_rows_vec(static_cast<size_t>(n_rows));
+    thread_local std::vector<float> row_max_vec;
+    thread_local std::vector<double> row_sum_vec;
+    thread_local std::vector<int> row_xlo_vec;
+    thread_local std::vector<int> row_xhi_vec;
+    thread_local std::vector<int64_t> active_rows_vec;
+    const size_t n_rows_sz = static_cast<size_t>(n_rows);
+    if (row_max_vec.size() < n_rows_sz) {
+        row_max_vec.resize(n_rows_sz);
+        row_sum_vec.resize(n_rows_sz);
+        row_xlo_vec.resize(n_rows_sz);
+        row_xhi_vec.resize(n_rows_sz);
+        active_rows_vec.resize(n_rows_sz);
+    }
 
     float* __restrict__ row_max = row_max_vec.data();
     double* __restrict__ row_sum = row_sum_vec.data();
@@ -481,7 +489,7 @@ void direct_invert_loop_3d_cpu(
     const float isx = m_vox[9], isy = m_vox[10], isz = m_vox[11];
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain0 = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+    const int64_t grain0 = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, nx));
 
     at::parallel_for(0, n_rows, grain0, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -616,7 +624,7 @@ void direct_invert_loop_3d_cpu(
     }
 
     const int64_t grain_act = std::max<int64_t>(
-        1, (4096 * n_active) / std::max<int64_t>(1, active_span_sum));
+        1, (512 * n_active) / std::max<int64_t>(1, active_span_sum));
 
     for (int64_t iteration = 1; iteration < iterations; ++iteration) {
         if (max_err <= max_thresh || mean_err <= mean_thresh) {
@@ -765,7 +773,7 @@ void direct_advect_3d_cpu(
     const float m6 = m_vox[6], m7 = m_vox[7], m8 = m_vox[8];
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, nx));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -887,7 +895,10 @@ void direct_grad_force_3d_cpu(
     const int64_t n_vox = n_rows * nx;
     if (n_vox <= 0) return;
 
-    std::vector<double> row_energy_vec(static_cast<size_t>(n_rows), 0.0);
+    thread_local std::vector<double> row_energy_vec;
+    if (row_energy_vec.size() < static_cast<size_t>(n_rows)) {
+        row_energy_vec.resize(static_cast<size_t>(n_rows));
+    }
     double* __restrict__ row_energy = row_energy_vec.data();
 
     const float inv_sx = m_vox[9];
@@ -896,7 +907,7 @@ void direct_grad_force_3d_cpu(
     const float grad_step = static_cast<float>(grad_step_d);
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, nx));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, nx));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -998,7 +1009,7 @@ void conv1d_batch_3d_cf_cpu(
     if (n_rows <= 0 || x_max <= 0) return;
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, x_max));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, x_max));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -1116,7 +1127,7 @@ void direct_binary_contour_batch_3d_cpu(
     if (n_rows <= 0 || x_max <= 0) return;
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, x_max));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, x_max));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -1199,16 +1210,49 @@ void direct_invert_batch_3d_cpu(
     const float max_thresh = static_cast<float>(max_thresh_d);
     const float mean_thresh = static_cast<float>(mean_thresh_d);
 
-    std::vector<float> row_max(static_cast<size_t>(n_rows), 0.0f);
-    std::vector<double> row_sum(static_cast<size_t>(n_rows), 0.0);
-    std::vector<int> row_xlo(static_cast<size_t>(n_rows), static_cast<int>(x_max));
-    std::vector<int> row_xhi(static_cast<size_t>(n_rows), -1);
-    std::vector<int64_t> active_rows(static_cast<size_t>(n_rows), 0);
-    std::vector<uint8_t> item_active(static_cast<size_t>(batch), 1);
-    std::vector<float> item_clip(static_cast<size_t>(batch), 0.0f);
+    thread_local std::vector<float> row_max_vec;
+    thread_local std::vector<double> row_sum_vec;
+    thread_local std::vector<int> row_xlo_vec;
+    thread_local std::vector<int> row_xhi_vec;
+    thread_local std::vector<int64_t> active_rows_vec;
+    thread_local std::vector<uint8_t> item_active_vec;
+    thread_local std::vector<uint8_t> next_active_vec;
+    thread_local std::vector<float> item_clip_vec;
+    thread_local std::vector<float> item_max_vec;
+    thread_local std::vector<double> item_sum_vec;
+
+    const size_t n_rows_sz = static_cast<size_t>(n_rows);
+    const size_t batch_sz = static_cast<size_t>(batch);
+    if (row_max_vec.size() < n_rows_sz) {
+        row_max_vec.resize(n_rows_sz);
+        row_sum_vec.resize(n_rows_sz);
+        row_xlo_vec.resize(n_rows_sz);
+        row_xhi_vec.resize(n_rows_sz);
+        active_rows_vec.resize(n_rows_sz);
+    }
+    if (item_active_vec.size() < batch_sz) {
+        item_active_vec.resize(batch_sz);
+        next_active_vec.resize(batch_sz);
+        item_clip_vec.resize(batch_sz);
+        item_max_vec.resize(batch_sz);
+        item_sum_vec.resize(batch_sz);
+    }
+    float* __restrict__ row_max = row_max_vec.data();
+    double* __restrict__ row_sum = row_sum_vec.data();
+    int* __restrict__ row_xlo = row_xlo_vec.data();
+    int* __restrict__ row_xhi = row_xhi_vec.data();
+    int64_t* __restrict__ active_rows = active_rows_vec.data();
+    uint8_t* __restrict__ item_active = item_active_vec.data();
+    uint8_t* __restrict__ next_active = next_active_vec.data();
+    float* __restrict__ item_clip = item_clip_vec.data();
+    float* __restrict__ item_max = item_max_vec.data();
+    double* __restrict__ item_sum = item_sum_vec.data();
+
+    std::fill_n(item_active, batch_sz, static_cast<uint8_t>(1));
+    std::fill_n(item_clip, batch_sz, 0.0f);
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain0 = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, x_max));
+    const int64_t grain0 = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, x_max));
 
     // Iteration 0: full scan + discover active rows & [xlo, xhi] spans per row
     at::parallel_for(0, n_rows, grain0, [&](int64_t rb, int64_t re) {
@@ -1380,9 +1424,7 @@ void direct_invert_batch_3d_cpu(
     }
 
     const int64_t grain_act = std::max<int64_t>(
-        1, (4096 * n_active_rows) / std::max<int64_t>(1, active_span_sum));
-    std::vector<float> item_max(static_cast<size_t>(batch), 0.0f);
-    std::vector<double> item_sum(static_cast<size_t>(batch), 0.0);
+        1, (512 * n_active_rows) / std::max<int64_t>(1, active_span_sum));
 
     for (int64_t iteration = 1; iteration < iterations; ++iteration) {
         constexpr float eps = 0.5f;
@@ -1455,8 +1497,8 @@ void direct_invert_batch_3d_cpu(
             }
         });
 
-        std::fill(item_max.begin(), item_max.end(), 0.0f);
-        std::fill(item_sum.begin(), item_sum.end(), 0.0);
+        std::fill_n(item_max, batch_sz, 0.0f);
+        std::fill_n(item_sum, batch_sz, 0.0);
         for (int64_t ai = 0; ai < n_active_rows; ++ai) {
             const int64_t row = active_rows[static_cast<size_t>(ai)];
             const size_t b = static_cast<size_t>(row / rows_per_b);
@@ -1466,7 +1508,7 @@ void direct_invert_batch_3d_cpu(
             item_sum[b] += row_sum[static_cast<size_t>(ai)];
         }
 
-        std::vector<uint8_t> next_active = item_active;
+        std::copy_n(item_active, batch_sz, next_active);
         for (int64_t b = 0; b < batch; ++b) {
             const size_t bz = static_cast<size_t>(b);
             if (!item_active[bz]) continue;
@@ -1514,7 +1556,7 @@ void direct_invert_batch_3d_cpu(
             }
         });
 
-        item_active.swap(next_active);
+        std::swap(item_active, next_active);
         bool any_next = false;
         for (int64_t b = 0; b < batch; ++b) {
             if (item_active[static_cast<size_t>(b)]) {
@@ -1571,7 +1613,7 @@ void direct_advect_batch_3d_cpu(
     if (n_rows <= 0 || x_max <= 0) return;
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, x_max));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, x_max));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -1717,10 +1759,14 @@ void direct_grad_force_batch_3d_cpu(
     const float grad_step = static_cast<float>(grad_step_d);
     if (n_rows <= 0 || x_max <= 0) return;
 
-    std::vector<double> row_energy(static_cast<size_t>(n_rows), 0.0);
+    thread_local std::vector<double> row_energy_vec;
+    if (row_energy_vec.size() < static_cast<size_t>(n_rows)) {
+        row_energy_vec.resize(static_cast<size_t>(n_rows));
+    }
+    double* __restrict__ row_energy = row_energy_vec.data();
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, x_max));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, x_max));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -1845,7 +1891,7 @@ void direct_post_update_batch_3d_cpu(
     if (n_rows <= 0 || x_max <= 0) return;
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, x_max));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, x_max));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {
@@ -1927,7 +1973,7 @@ void direct_zero_boundary_batch_3d_cpu(at::Tensor field_t, at::Tensor dims_t) {
     if (n_rows <= 0 || x_max <= 0) return;
 
     pybind11::gil_scoped_release no_gil;
-    const int64_t grain = std::max<int64_t>(1, 4096 / std::max<int64_t>(1, x_max));
+    const int64_t grain = std::max<int64_t>(1, 1024 / std::max<int64_t>(1, x_max));
 
     at::parallel_for(0, n_rows, grain, [&](int64_t rb, int64_t re) {
         for (int64_t row = rb; row < re; ++row) {

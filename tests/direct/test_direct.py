@@ -387,3 +387,389 @@ def test_kelly_kapowski_tight_gm_wm_crop_excludes_non_cortical_labels():
     assert fb_bbox is not None and len(fb_bbox) == 3
 
 
+def test_direct_cortical_thickness_defaults_preserved():
+    """All cortical thickness defaults must remain 100% unchanged and convergence disabled by default."""
+    import inspect
+    from antstorch.direct import (
+        direct_cortical_thickness,
+        direct_cortical_thickness_batch,
+        kelly_kapowski,
+        kelly_kapowski_batch,
+    )
+
+    shared_defaults = {
+        "iterations": 45,
+        "gradient_step": 0.025,
+        "smoothing_sigma": 1.0,
+        "velocity_smoothing_variance": 1.5,
+        "integration_points": 10,
+        "thickness_prior": 10.0,
+        "convergence_threshold": None,
+        "convergence_window": 5,
+        "min_iterations": 10,
+    }
+    for fn in (
+        kelly_kapowski,
+        kelly_kapowski_batch,
+        direct_cortical_thickness,
+        direct_cortical_thickness_batch,
+    ):
+        params = inspect.signature(fn).parameters
+        for key, exp_val in shared_defaults.items():
+            assert key in params, f"{fn.__name__} missing parameter {key}"
+            assert params[key].default == exp_val, (
+                f"{fn.__name__}.{key} default changed: got {params[key].default!r}, expected {exp_val!r}"
+            )
+    for core_fn in (direct_cortical_thickness, direct_cortical_thickness_batch):
+        params = inspect.signature(core_fn).parameters
+        assert params["inverse_iterations"].default == 20
+
+
+def test_direct_outer_convergence_thin_vs_thick_and_zero_crosstalk_batch_parity():
+    """Verify automatic outer convergence stops thin sheets earlier than thick sheets with 0.0 batch crosstalk."""
+    ants = pytest.importorskip("ants")
+    from antstorch.direct import (
+        direct_cortical_thickness,
+        direct_cortical_thickness_batch,
+        kelly_kapowski,
+        kelly_kapowski_batch,
+    )
+
+    def make_slab(shape_xyz, spacing, gm_mm, seed):
+        rng = np.random.default_rng(seed)
+        nx_i, ny_i, nz_i = shape_xyz
+        xx = (np.arange(nx_i, dtype=np.float32) * float(spacing[0]))[:, None, None]
+        wm_lo = 4.0 * float(spacing[0])
+        wm_hi = 8.0 * float(spacing[0])
+        gm_hi = wm_hi + float(gm_mm)
+
+        seg_arr = np.zeros(shape_xyz, dtype=np.float32)
+        wm_m = np.broadcast_to((xx >= wm_lo) & (xx < wm_hi), shape_xyz)
+        gm_m = np.broadcast_to((xx >= wm_hi) & (xx < gm_hi), shape_xyz)
+        sub = np.zeros_like(seg_arr)
+        sub[wm_m] = 3.0
+        sub[gm_m] = 2.0
+        seg_arr[:, 3 : ny_i - 3, 3 : nz_i - 3] = sub[:, 3 : ny_i - 3, 3 : nz_i - 3]
+
+        jit = rng.uniform(-0.015, 0.015, size=shape_xyz).astype(np.float32)
+        gm_arr = np.clip((seg_arr == 2.0).astype(np.float32) * 0.94 + jit * (seg_arr > 0), 0.0, 1.0)
+        wm_arr = np.clip((seg_arr == 3.0).astype(np.float32) * 0.94 - jit * (seg_arr > 0), 0.0, 1.0)
+        origin = (-12.0 + seed, 8.0 - seed, 2.0)
+        return (
+            ants.from_numpy(seg_arr, origin=origin, spacing=spacing),
+            ants.from_numpy(gm_arr, origin=origin, spacing=spacing),
+            ants.from_numpy(wm_arr, origin=origin, spacing=spacing),
+        )
+
+    # Identical grid shape (28, 18, 18) at 0.5 mm so thin (1.5 mm) and thick (4.5 mm) share ONE batch bucket!
+    sp = (0.5, 0.5, 0.5)
+    thin_imgs = make_slab((28, 18, 18), sp, gm_mm=1.5, seed=11)
+    thick_imgs = make_slab((28, 18, 18), sp, gm_mm=4.5, seed=22)
+
+    def to_zyx_tensors(triple):
+        return tuple(
+            torch.from_numpy(np.ascontiguousarray(im.numpy().transpose(2, 1, 0), dtype=np.float32))[None, None]
+            for im in triple
+        )
+
+    dom = ImageDomain((28, 18, 18), spacing=sp)
+    thin_t = to_zyx_tensors(thin_imgs)
+    thick_t = to_zyx_tensors(thick_imgs)
+
+    core_kw = dict(
+        iterations=45,
+        gradient_step=0.025,
+        integration_points=10,
+        thickness_prior=6.0,
+        convergence_threshold=0.002,
+        convergence_window=5,
+        min_iterations=10,
+    )
+    res_thin_conv = direct_cortical_thickness(*thin_t, dom, **core_kw)
+    res_thick_conv = direct_cortical_thickness(*thick_t, dom, **core_kw)
+    res_thin_45 = direct_cortical_thickness(
+        *thin_t, dom, **{**core_kw, "convergence_threshold": None}
+    )
+    res_thick_45 = direct_cortical_thickness(
+        *thick_t, dom, **{**core_kw, "convergence_threshold": None}
+    )
+
+    n_thin = len(res_thin_conv.energy_history)
+    n_thick = len(res_thick_conv.energy_history)
+    assert len(res_thin_45.energy_history) == 45
+    assert 10 <= n_thin < n_thick < 45, f"Expected 10 <= n_thin ({n_thin}) < n_thick ({n_thick}) < 45"
+
+    gm_thin = thin_t[0] == 2.0
+    gm_thick = thick_t[0] == 2.0
+    mae_thin = float((res_thin_conv.thickness[gm_thin] - res_thin_45.thickness[gm_thin]).abs().mean().item())
+    mae_thick = float((res_thick_conv.thickness[gm_thick] - res_thick_45.thickness[gm_thick]).abs().mean().item())
+    assert mae_thin < 0.03, f"Thin sheet converged MAE={mae_thin:.4f} mm >= 0.03 mm"
+    assert mae_thick < 0.04, f"Thick sheet converged MAE={mae_thick:.4f} mm >= 0.04 mm"
+
+    # Batch core call in a single bucket must preserve exact per-item energy_history length & 0.0 thickness diff
+    batch_core = direct_cortical_thickness_batch(
+        torch.cat([thin_t[0], thick_t[0]], dim=0),
+        torch.cat([thin_t[1], thick_t[1]], dim=0),
+        torch.cat([thin_t[2], thick_t[2]], dim=0),
+        [dom, dom],
+        **core_kw,
+    )
+    assert len(batch_core[0].energy_history) == n_thin
+    assert len(batch_core[1].energy_history) == n_thick
+    assert float((batch_core[0].thickness - res_thin_conv.thickness).abs().max().item()) == 0.0
+    assert float((batch_core[1].thickness - res_thick_conv.thickness).abs().max().item()) == 0.0
+
+    # End-to-end kelly_kapowski vs kelly_kapowski_batch zero-crosstalk test (crop_foreground=True & False)
+    for crop_fg in (False, True):
+        kk_kw = dict(
+            iterations=45,
+            gradient_step=0.025,
+            integration_points=10,
+            thickness_prior=6.0,
+            crop_foreground=crop_fg,
+            convergence_threshold=0.002,
+            convergence_window=5,
+            min_iterations=10,
+            device="cpu",
+        )
+        solo_thin = kelly_kapowski(*thin_imgs, **kk_kw).numpy()
+        solo_thick = kelly_kapowski(*thick_imgs, **kk_kw).numpy()
+        batched = kelly_kapowski_batch([thin_imgs, thick_imgs], **kk_kw)
+        diff_thin = float(np.max(np.abs(batched[0].numpy() - solo_thin)))
+        diff_thick = float(np.max(np.abs(batched[1].numpy() - solo_thick)))
+        assert diff_thin == 0.0, f"crop_foreground={crop_fg}: thin batch vs solo max_abs_diff={diff_thin}"
+        assert diff_thick == 0.0, f"crop_foreground={crop_fg}: thick batch vs solo max_abs_diff={diff_thick}"
+
+
+def test_mps_batch_indirect_msl_host_compile_and_exact_cpu_parity(tmp_path):
+    """Compile kDirectBatchMSL on CPU via clang++ and verify indirect-dispatch early-stop matches CPU C++."""
+    import ctypes
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import antstorch._C as aot_c
+
+    if shutil.which("clang++") is None:
+        pytest.skip("clang++ unavailable")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    mm_src = (repo_root / "csrc" / "mps" / "direct_3d.mm").read_text(encoding="utf-8")
+    m = re.search(r'kDirectBatchMSL\s*=\s*R"MSL\((.*?)\)MSL"', mm_src, flags=re.S)
+    assert m is not None, "Could not locate kDirectBatchMSL in csrc/mps/direct_3d.mm"
+    msl_body = m.group(1)
+    msl_clean = msl_body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
+    msl_clean = re.sub(r"\[\[[^\]]+\]\]", "", msl_clean)
+
+    cpp_shim = (
+        r"""
+#include <algorithm>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+using uint = unsigned int;
+using std::abs;
+using std::clamp;
+using std::floor;
+using std::isfinite;
+using std::isinf;
+using std::isnan;
+using std::max;
+using std::min;
+using std::sqrt;
+
+enum class mem_flags { mem_threadgroup };
+
+namespace msl_ind_shim {
+class Pool256 {
+public:
+    static Pool256& inst() { static Pool256 p; return p; }
+    void barrier() {
+        std::unique_lock<std::mutex> lk(bmu_);
+        int g = gen_;
+        if (++cnt_ == 256) { cnt_ = 0; ++gen_; bcv_.notify_all(); }
+        else { bcv_.wait(lk, [&] { return gen_ != g; }); }
+    }
+    void run(int nb, const std::function<void(uint, uint)>& fn) {
+        if (nb <= 0) return;
+        { std::lock_guard<std::mutex> lk(wmu_); nb_ = nb; fn_ = &fn; done_ = 0; ++jid_; }
+        wcv_.notify_all();
+        std::unique_lock<std::mutex> lk(wmu_);
+        dcv_.wait(lk, [&] { return done_ == 256; });
+    }
+    ~Pool256() {
+        { std::lock_guard<std::mutex> lk(wmu_); stop_ = true; ++jid_; }
+        wcv_.notify_all();
+        for (auto& t : th_) if (t.joinable()) t.join();
+    }
+private:
+    Pool256() {
+        for (uint i = 0; i < 256; ++i) th_.emplace_back([this, i] {
+            int seen = 0;
+            while (true) {
+                const std::function<void(uint, uint)>* f = nullptr; int nb = 0;
+                { std::unique_lock<std::mutex> lk(wmu_); wcv_.wait(lk, [&]{ return jid_ != seen; }); seen = jid_; if (stop_) return; f = fn_; nb = nb_; }
+                for (int b = 0; b < nb; ++b) { (*f)(uint(b), i); barrier(); }
+                { std::lock_guard<std::mutex> lk(wmu_); if (++done_ == 256) dcv_.notify_one(); }
+            }
+        });
+    }
+    std::vector<std::thread> th_;
+    std::mutex bmu_, wmu_;
+    std::condition_variable bcv_, wcv_, dcv_;
+    int cnt_ = 0, gen_ = 0, jid_ = 0, nb_ = 0, done_ = 0;
+    bool stop_ = false;
+    const std::function<void(uint, uint)>* fn_ = nullptr;
+};
+}
+inline void threadgroup_barrier(mem_flags) { msl_ind_shim::Pool256::inst().barrier(); }
+#define kernel
+#define device
+#define constant const
+#define thread
+#define threadgroup static
+"""
+        + msl_clean
+        + r"""
+extern "C" void run_msl_indirect_invert(
+    const float* field, float* v, const float* m_vox_batch, const int* dims,
+    const float* mean_denoms, float* err, float* snorm,
+    int batch, int z_max, int y_max, int x_max, int iterations,
+    float max_thresh, float mean_thresh, uint* out_final_indirect
+) {
+    int vol = z_max * y_max * x_max;
+    int nb = (vol + 255) / 256;
+    std::vector<float> block_stats(batch * nb * 2, 0.0f);
+    std::vector<float> state_batch(batch * 3, 0.0f);
+    std::vector<int> upd_items(batch, 0);
+    std::vector<int> act_items(batch, 0);
+    int counts[2] = {0, 0};
+    uint indirect_args[9] = {0};
+
+    for (int it = 0; it < iterations; ++it) {
+        BatchGridParams pr{batch, 3, z_max, y_max, x_max, 0, 0, 0, max_thresh, mean_thresh, it, nb};
+        if (it == 0) {
+            msl_ind_shim::Pool256::inst().run(batch * nb, [&](uint gid, uint lid) {
+                direct_invert_res_batch_kern(field, v, m_vox_batch, dims, state_batch.data(), err, snorm, block_stats.data(), pr, gid, lid);
+            });
+            msl_ind_shim::Pool256::inst().run(batch, [&](uint gid, uint lid) {
+                direct_invert_reduce_batch_kern(block_stats.data(), mean_denoms, state_batch.data(), dims, pr, gid, lid);
+            });
+        } else {
+            msl_ind_shim::Pool256::inst().run(int(indirect_args[3]), [&](uint gid, uint lid) {
+                direct_invert_res_indirect_kern(field, v, m_vox_batch, dims, act_items.data(), err, snorm, block_stats.data(), pr, gid, lid);
+            });
+            msl_ind_shim::Pool256::inst().run(int(indirect_args[6]), [&](uint gid, uint lid) {
+                direct_invert_reduce_indirect_kern(block_stats.data(), mean_denoms, state_batch.data(), act_items.data(), pr, gid, lid);
+            });
+        }
+        for (uint lid = 0; lid < 32; ++lid) {
+            direct_invert_pack_active_kern(state_batch.data(), upd_items.data(), act_items.data(), counts, indirect_args, pr, lid);
+        }
+        BatchGridParams pu = pr;
+        pu.param0 = (it == 0) ? 0.75f : 0.5f;
+        int n_upd_groups = int(indirect_args[0]);
+        for (int g = 0; g < n_upd_groups; ++g) {
+            for (uint lid = 0; lid < 256; ++lid) {
+                direct_invert_upd_indirect_kern(v, err, snorm, dims, state_batch.data(), upd_items.data(), pu, uint(g), lid);
+            }
+        }
+    }
+    for (int i = 0; i < 9; ++i) out_final_indirect[i] = indirect_args[i];
+}
+"""
+    )
+    cpp_path = tmp_path / "msl_indirect_host.cpp"
+    so_path = tmp_path / "msl_indirect_host.so"
+    cpp_path.write_text(cpp_shim, encoding="utf-8")
+    subprocess.run(
+        ["clang++", "-O2", "-std=c++17", "-Wall", "-Werror", "-shared", "-fPIC", str(cpp_path), "-o", str(so_path)],
+        check=True,
+    )
+
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib.run_msl_indirect_invert
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+    ]
+
+    # Build 3-item batch: item 0 tiny displacement (fast stop), item 1 smooth displacement, item 2 frozen (dims=0)
+    batch, nz, ny, nx = 3, 10, 11, 12
+    g = torch.Generator().manual_seed(99)
+    zz, yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, nz),
+        torch.linspace(-1.0, 1.0, ny),
+        torch.linspace(-1.0, 1.0, nx),
+        indexing="ij",
+    )
+    env = torch.exp(-3.0 * (xx**2 + yy**2 + zz**2))[None]
+    field = torch.zeros((batch, 3, nz, ny, nx), dtype=torch.float32)
+    field[0] = 0.02 * env
+    field[1] = 0.45 * env + 0.05 * torch.randn((3, nz, ny, nx), generator=g) * env
+    field[2] = 0.80 * env
+
+    v_init = torch.zeros_like(field)
+    v_init[2] = 7.25  # frozen item must remain untouched at 7.25!
+    m_vox = torch.zeros((batch, 12), dtype=torch.float32)
+    for b_i in range(batch):
+        m_vox[b_i, 0] = 1.0
+        m_vox[b_i, 4] = 1.0
+        m_vox[b_i, 8] = 1.0
+        m_vox[b_i, 9:12] = 1.0
+
+    dims = torch.tensor([[nz, ny, nx], [nz, ny, nx], [0, 0, 0]], dtype=torch.int32)
+    mean_denoms = torch.tensor([float(nz * ny * nx), float(nz * ny * nx), 1.0], dtype=torch.float32)
+
+    v_cpu = v_init.clone()
+    err_cpu = torch.zeros_like(field)
+    sn_cpu = torch.zeros((batch, 1, nz, ny, nx), dtype=torch.float32)
+    aot_c.direct_invert_batch_3d_cpu(field, v_cpu, m_vox, dims, mean_denoms, err_cpu, sn_cpu, 20, 0.1, 0.001)
+
+    v_msl = v_init.clone()
+    err_msl = torch.zeros_like(field)
+    sn_msl = torch.zeros((batch, 1, nz, ny, nx), dtype=torch.float32)
+    final_ind = np.zeros(9, dtype=np.uint32)
+    fn(
+        field.data_ptr(),
+        v_msl.data_ptr(),
+        m_vox.data_ptr(),
+        dims.data_ptr(),
+        mean_denoms.data_ptr(),
+        err_msl.data_ptr(),
+        sn_msl.data_ptr(),
+        batch,
+        nz,
+        ny,
+        nx,
+        20,
+        0.1,
+        0.001,
+        final_ind.ctypes.data,
+    )
+
+    assert float((v_msl[2] - 7.25).abs().max().item()) == 0.0, "Frozen item dims=(0,0,0) must not be modified"
+    assert float((v_msl[:2] - v_cpu[:2]).abs().max().item()) < 1e-6
+    assert tuple(int(final_ind[i]) for i in (0, 3, 6)) == (0, 0, 0), f"Expected 0 indirect groups at end, got {final_ind}"
+
+
+
+

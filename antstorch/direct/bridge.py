@@ -80,6 +80,9 @@ def kelly_kapowski(
     optimizer: str = "direct",
     regularizer: str = "gaussian",
     crop_foreground: bool = True,
+    convergence_threshold: float | None = None,
+    convergence_window: int = 5,
+    min_iterations: int = 10,
     device=None,
     verbose: bool = False,
 ):
@@ -153,6 +156,9 @@ def kelly_kapowski(
             regularizer=regularizer,
             verbose=verbose,
             full_num_voxels=int(seg_arr.size),
+            convergence_threshold=convergence_threshold,
+            convergence_window=convergence_window,
+            min_iterations=min_iterations,
         )
         crop_thick_xyz = np.transpose(
             result.thickness[0, 0].detach().cpu().numpy(),
@@ -187,6 +193,9 @@ def kelly_kapowski(
         optimizer=optimizer,
         regularizer=regularizer,
         verbose=verbose,
+        convergence_threshold=convergence_threshold,
+        convergence_window=convergence_window,
+        min_iterations=min_iterations,
     )
     return tensor_to_ants_image(result.thickness, segmentation)
 
@@ -203,6 +212,9 @@ def kelly_kapowski_batch(
     optimizer: str = "direct",
     regularizer: str = "gaussian",
     crop_foreground: bool = True,
+    convergence_threshold: float | None = None,
+    convergence_window: int = 5,
+    min_iterations: int = 10,
     device=None,
     verbose: bool = False,
 ) -> list[ants.ANTsImage]:
@@ -265,6 +277,9 @@ def kelly_kapowski_batch(
                 optimizer=optimizer,
                 regularizer=regularizer,
                 crop_foreground=crop_foreground,
+                convergence_threshold=convergence_threshold,
+                convergence_window=convergence_window,
+                min_iterations=min_iterations,
                 device=resolved_device,
                 verbose=verbose,
             )
@@ -333,9 +348,9 @@ def kelly_kapowski_batch(
         b_act = len(active_indices)
         vox_counts = [int(t.numel()) for t in active_segs]
         order = sorted(range(b_act), key=lambda k: (vox_counts[k], k))
+        pad_ceiling = 1.75 if resolved_device.type in ("mps", "cuda") else 1.35
         buckets: list[list[int]] = []
         for k in order:
-            nz_k, ny_k, nx_k = int(active_segs[k].shape[2]), int(active_segs[k].shape[3]), int(active_segs[k].shape[4])
             if not buckets:
                 buckets.append([k])
                 continue
@@ -344,7 +359,7 @@ def kelly_kapowski_batch(
             y_m = max(int(active_segs[j].shape[3]) for j in cand)
             x_m = max(int(active_segs[j].shape[4]) for j in cand)
             sum_v = sum(vox_counts[j] for j in cand)
-            if len(cand) * z_m * y_m * x_m <= int(1.35 * sum_v):
+            if len(cand) * z_m * y_m * x_m <= int(pad_ceiling * sum_v):
                 buckets[-1].append(k)
             else:
                 buckets.append([k])
@@ -367,6 +382,9 @@ def kelly_kapowski_batch(
                     regularizer=regularizer,
                     verbose=verbose,
                     full_num_voxels=active_full_voxels[b0],
+                    convergence_threshold=convergence_threshold,
+                    convergence_window=convergence_window,
+                    min_iterations=min_iterations,
                 )
                 bucket_results = [single_res]
             else:
@@ -397,6 +415,9 @@ def kelly_kapowski_batch(
                     regularizer=regularizer,
                     verbose=verbose,
                     full_num_voxels=[active_full_voxels[j] for j in bucket],
+                    convergence_threshold=convergence_threshold,
+                    convergence_window=convergence_window,
+                    min_iterations=min_iterations,
                 )
 
             for s_i, b_idx in enumerate(bucket):

@@ -308,11 +308,20 @@ __global__ void direct_invert_res_batch_cu_kern(
 
 __global__ void direct_invert_reduce_batch_cu_kern(
     const float* __restrict__ block_stats, const float* __restrict__ mean_denoms,
+    const int32_t* __restrict__ dims,
     float* __restrict__ state_batch, int batch, int n_blocks_per_b,
     float max_thresh, float mean_thresh, int iteration) {
     int b = blockIdx.x;
     if (b >= batch) return;
     int lid = threadIdx.x;
+    if (dims[3 * b] <= 0 || dims[3 * b + 1] <= 0 || dims[3 * b + 2] <= 0) {
+        if (lid == 0) {
+            state_batch[3 * b] = 0.0f;
+            state_batch[3 * b + 1] = 0.0f;
+            state_batch[3 * b + 2] = 0.0f;
+        }
+        return;
+    }
     if (iteration > 0 && state_batch[3 * b + 2] < 0.5f) {
         if (lid == 0) { state_batch[3 * b + 1] = 0.0f; state_batch[3 * b + 2] = 0.0f; }
         return;
@@ -630,6 +639,10 @@ void direct_invert_batch_3d_cuda(
     auto block_stats = at::empty({batch, n_blocks_per_b, 2}, field.options());
     auto state_batch = at::zeros({batch, 3}, field.options());
     auto stream = at::cuda::getCurrentCUDAStream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream.stream(), &cap_status);
+    const bool can_host_poll = (cap_status == cudaStreamCaptureStatusNone);
+
     for (int it = 0; it < static_cast<int>(iterations); ++it) {
         direct_invert_res_batch_cu_kern<<<static_cast<unsigned>(batch * n_blocks_per_b), 256, 0, stream>>>(
             field.data_ptr<float>(), v.data_ptr<float>(), m_vox_batch.data_ptr<float>(),
@@ -638,13 +651,19 @@ void direct_invert_batch_3d_cuda(
             static_cast<int>(batch), static_cast<int>(z_max), static_cast<int>(y_max), static_cast<int>(x_max),
             n_blocks_per_b, it);
         direct_invert_reduce_batch_cu_kern<<<static_cast<unsigned>(batch), 256, 0, stream>>>(
-            block_stats.data_ptr<float>(), mean_denoms.data_ptr<float>(), state_batch.data_ptr<float>(),
+            block_stats.data_ptr<float>(), mean_denoms.data_ptr<float>(), dims.data_ptr<int32_t>(),
+            state_batch.data_ptr<float>(),
             static_cast<int>(batch), n_blocks_per_b, static_cast<float>(max_thresh), static_cast<float>(mean_thresh), it);
         direct_invert_upd_batch_cu_kern<<<static_cast<unsigned>((batch * vol + 255) / 256), 256, 0, stream>>>(
             v.data_ptr<float>(), err.data_ptr<float>(), snorm.data_ptr<float>(),
             dims.data_ptr<int32_t>(), state_batch.data_ptr<float>(),
             static_cast<int>(batch), static_cast<int>(z_max), static_cast<int>(y_max), static_cast<int>(x_max),
             it == 0 ? 0.75f : 0.5f);
+        if (can_host_poll && ((it + 1) % 4 == 0) && (it + 1 < static_cast<int>(iterations))) {
+            if (state_batch.select(1, 2).sum().item<float>() < 0.5f) {
+                break;
+            }
+        }
     }
 }
 

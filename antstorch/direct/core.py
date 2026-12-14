@@ -37,6 +37,46 @@ class DiReCTResult:
     energy_history: List[float]
 
 
+def _validate_convergence_params(
+    convergence_threshold: float | None,
+    convergence_window: int,
+    min_iterations: int,
+) -> None:
+    if convergence_threshold is None:
+        return
+    if float(convergence_threshold) < 0.0 or not math.isfinite(float(convergence_threshold)):
+        raise ValueError("convergence_threshold must be a finite non-negative float")
+    if int(convergence_window) < 2:
+        raise ValueError("convergence_window must be >= 2")
+    if int(min_iterations) < 1:
+        raise ValueError("min_iterations must be >= 1")
+
+
+def _has_direct_window_converged(
+    e_win: Sequence[float],
+    t_win: Sequence[float],
+    threshold: float,
+) -> bool:
+    """Return True when both windowed OLS energy slope and GM thickness slope/step have stabilized."""
+    w = len(e_win)
+    if w < 2:
+        return False
+    x_mean = 0.5 * float(w - 1)
+    denom_x = sum((float(i) - x_mean) ** 2 for i in range(w))
+    if denom_x <= 0.0:
+        return False
+    e0 = max(abs(float(e_win[0])), 1e-8)
+    e_slope = abs(sum((float(i) - x_mean) * (float(e_win[i]) / e0) for i in range(w)) / denom_x)
+    if e_slope > threshold:
+        return False
+    t_mean = max(sum(float(v) for v in t_win) / float(w), 0.25)
+    t_slope = abs(sum((float(i) - x_mean) * (float(t_win[i]) / t_mean) for i in range(w)) / denom_x)
+    if t_slope > threshold:
+        return False
+    t_step_max = max(abs(float(t_win[i]) - float(t_win[i - 1])) / t_mean for i in range(1, w))
+    return t_step_max <= 3.0 * threshold
+
+
 class _DirectGridContext:
     """Precomputed normalized sampling grid and physical-to-normalized displacement transform on ``domain``."""
 
@@ -264,6 +304,9 @@ def direct_cortical_thickness(
     adam_eps: float = 1e-8,
     verbose: bool = False,
     full_num_voxels: int | None = None,
+    convergence_threshold: float | None = None,
+    convergence_window: int = 5,
+    min_iterations: int = 10,
 ) -> DiReCTResult:
     """Estimate cortical thickness from a hard segmentation and GM/WM probabilities."""
     expected_image_shape = (1, 1) + domain.torch_size
@@ -275,6 +318,7 @@ def direct_cortical_thickness(
         raise ValueError("optimizer must be 'direct' or 'reg_adam'")
     if iterations < 1 or integration_points < 1:
         raise ValueError("iterations and integration_points must be positive")
+    _validate_convergence_params(convergence_threshold, convergence_window, min_iterations)
 
     dtype, device = gray_probability.dtype, gray_probability.device
     gray_probability = gray_probability.contiguous()
@@ -287,7 +331,8 @@ def direct_cortical_thickness(
     matter_contour = binary_contour(matter_mask)
     white_contour = binary_contour(white_mask).contiguous()
     active = ((segmentation != 0) & ((white_contour > 0) | (matter_contour > 0) | (gray_mask > 0))).to(dtype).contiguous()
-    gm_denom = gray_mask.sum().clamp_min(1) * float(integration_points)
+    gm_vox_denom = gray_mask.sum().clamp_min(1)
+    gm_denom = gm_vox_denom * float(integration_points)
     ones_img = torch.ones_like(gray_probability)
     zeros_img = torch.zeros_like(gray_probability)
 
@@ -304,6 +349,14 @@ def direct_cortical_thickness(
     warped_white_buf: Optional[Tensor] = None
     ct_buf: Optional[Tensor] = None
     energy_steps = torch.empty((iterations,), dtype=dtype, device=device)
+    thk_steps = (
+        torch.empty((iterations,), dtype=dtype, device=device)
+        if convergence_threshold is not None
+        else None
+    )
+    conv_win = int(convergence_window)
+    conv_check_start = max(int(min_iterations), conv_win)
+    completed_iters = iterations
     adam_state = None
     fused_checked = False
     use_fused = False
@@ -335,6 +388,7 @@ def direct_cortical_thickness(
             fused_checked = True
             if use_fused:
                 # Complete point == 0 of outer == 0 using the already-executed advection step
+                # (inverse_field and integrated are identically zero at outer == 0, point == 0).
                 fused_direct_grad_force_3d(
                     warped_white_buf,
                     gray_probability,
@@ -345,8 +399,6 @@ def direct_cortical_thickness(
                     smoothing_sigma=smoothing_sigma,
                     gradient_step=gradient_step,
                 )
-                integrated = _invert_with_ctx(inverse_field, integrated, ctx, inverse_iterations, inplace=True)
-                inverse_field = _invert_with_ctx(integrated, inverse_field, ctx, inverse_iterations, inplace=True)
                 start_point = 1
             else:
                 warped_white_buf = None
@@ -393,8 +445,9 @@ def direct_cortical_thickness(
                     smoothing_sigma=smoothing_sigma,
                     gradient_step=gradient_step,
                 )
-                integrated = _invert_with_ctx(inverse_field, integrated, ctx, inverse_iterations, inplace=True)
-                inverse_field = _invert_with_ctx(integrated, inverse_field, ctx, inverse_iterations, inplace=True)
+                if outer > 0 and point > 0:
+                    integrated = _invert_with_ctx(inverse_field, integrated, ctx, inverse_iterations, inplace=True)
+                    inverse_field = _invert_with_ctx(integrated, inverse_field, ctx, inverse_iterations, inplace=True)
         else:
             for point in range(start_point, integration_points):
                 comp_grid = ctx.sampling_grid(inverse_field, out=ctx._grid_buf)
@@ -442,8 +495,9 @@ def direct_cortical_thickness(
                 velocity.mul_(active)
                 integrated.mul_(active)
                 torch.mul(velocity, active, out=inverse_increment)
-                integrated = _invert_with_ctx(inverse_field, integrated, ctx, inverse_iterations, inplace=True)
-                inverse_field = _invert_with_ctx(integrated, inverse_field, ctx, inverse_iterations, inplace=True)
+                if outer > 0 and point > 0:
+                    integrated = _invert_with_ctx(inverse_field, integrated, ctx, inverse_iterations, inplace=True)
+                    inverse_field = _invert_with_ctx(integrated, inverse_field, ctx, inverse_iterations, inplace=True)
 
         # ANTs uses this parameter as variance here, but sigma for the gradient.
         # See direct/README.md for the distinct smoothing conventions.
@@ -489,8 +543,17 @@ def direct_cortical_thickness(
         energy_steps[outer] = step_energy
         if verbose:
             print(f"DiReCT iteration {outer + 1}/{iterations}: energy={float(step_energy.item()):.8g}")
+        if convergence_threshold is not None and thk_steps is not None:
+            thk_steps[outer] = thickness[0, 0].sum() / gm_vox_denom
+            if outer + 1 >= conv_check_start:
+                w0 = outer + 1 - conv_win
+                e_win = energy_steps[w0 : outer + 1].detach().cpu().tolist()
+                t_win = thk_steps[w0 : outer + 1].detach().cpu().tolist()
+                if _has_direct_window_converged(e_win, t_win, float(convergence_threshold)):
+                    completed_iters = outer + 1
+                    break
 
-    energy_history = [float(v) for v in energy_steps.tolist()]
+    energy_history = [float(v) for v in energy_steps[:completed_iters].tolist()]
     return DiReCTResult(thickness=thickness, velocity=velocity, energy_history=energy_history)
 
 
@@ -585,6 +648,9 @@ def direct_cortical_thickness_batch(
     adam_eps: float = 1e-8,
     verbose: bool = False,
     full_num_voxels: Optional[Sequence[Optional[int]]] = None,
+    convergence_threshold: float | None = None,
+    convergence_window: int = 5,
+    min_iterations: int = 10,
 ) -> List[DiReCTResult]:
     """Independent-batch 3-D DiReCT solver over ``(B, 1, Z_max, Y_max, X_max)`` with zero cross-item coupling."""
     b_count = len(domains)
@@ -596,6 +662,7 @@ def direct_cortical_thickness_batch(
         raise ValueError("regularizer must be 'gaussian', 'sobolev', 'dsti', or 'none'")
     if iterations < 1 or integration_points < 1:
         raise ValueError("iterations and integration_points must be positive")
+    _validate_convergence_params(convergence_threshold, convergence_window, min_iterations)
     if segmentation.ndim != 5 or segmentation.shape[0] != b_count or segmentation.shape[1] != 1:
         raise ValueError("segmentation must have shape (B, 1, Z_max, Y_max, X_max)")
     if gray_probability.shape != segmentation.shape or white_probability.shape != segmentation.shape:
@@ -635,6 +702,9 @@ def direct_cortical_thickness_batch(
                     adam_eps=adam_eps,
                     verbose=verbose,
                     full_num_voxels=fnv_b,
+                    convergence_threshold=convergence_threshold,
+                    convergence_window=convergence_window,
+                    min_iterations=min_iterations,
                 )
             )
         return out_list
@@ -734,7 +804,15 @@ def direct_cortical_thickness_batch(
         if nx_b < x_max:
             active[b_idx, :, :, :, nx_b:] = 0.0
 
-    gm_denom = gray_mask.reshape(b_count, -1).sum(dim=1).clamp_min(1.0) * float(integration_points)
+    gm_vox_denom = torch.stack(
+        [
+            gray_mask[b_idx, 0, : int(dims_np[b_idx, 0]), : int(dims_np[b_idx, 1]), : int(dims_np[b_idx, 2])]
+            .sum()
+            .clamp_min(1.0)
+            for b_idx in range(b_count)
+        ]
+    )
+    gm_denom = gm_vox_denom * float(integration_points)
 
     field_shape = (b_count, 3, z_max, y_max, x_max)
     velocity = torch.zeros(field_shape, dtype=dtype, device=device)
@@ -759,6 +837,16 @@ def direct_cortical_thickness_batch(
 
     energy_batch = torch.zeros((b_count,), dtype=dtype, device=device)
     energy_steps = torch.empty((b_count, iterations), dtype=dtype, device=device)
+    thk_steps = (
+        torch.empty((b_count, iterations), dtype=dtype, device=device)
+        if convergence_threshold is not None
+        else None
+    )
+    frozen_results: List[Optional[DiReCTResult]] = [None] * b_count
+    active_dims_np = dims_np.copy()
+    conv_win = int(convergence_window)
+    conv_check_start = max(int(min_iterations), conv_win)
+    completed_iters = iterations
     adam_states: list = [None for _ in range(b_count)]
 
     for outer in range(iterations):
@@ -799,30 +887,31 @@ def direct_cortical_thickness_batch(
                 energy_batch,
                 float(gradient_step),
             )
-            invert_batch_fn(
-                inverse_field,
-                integrated,
-                m_vox_batch,
-                dims_batch,
-                mean_denoms,
-                err_buf,
-                snorm_buf,
-                int(inverse_iterations),
-                0.1,
-                0.001,
-            )
-            invert_batch_fn(
-                integrated,
-                inverse_field,
-                m_vox_batch,
-                dims_batch,
-                mean_denoms,
-                err_buf,
-                snorm_buf,
-                int(inverse_iterations),
-                0.1,
-                0.001,
-            )
+            if outer > 0 and point > 0:
+                invert_batch_fn(
+                    inverse_field,
+                    integrated,
+                    m_vox_batch,
+                    dims_batch,
+                    mean_denoms,
+                    err_buf,
+                    snorm_buf,
+                    int(inverse_iterations),
+                    0.1,
+                    0.001,
+                )
+                invert_batch_fn(
+                    integrated,
+                    inverse_field,
+                    m_vox_batch,
+                    dims_batch,
+                    mean_denoms,
+                    err_buf,
+                    snorm_buf,
+                    int(inverse_iterations),
+                    0.1,
+                    0.001,
+                )
 
         hit_total[:, 0:1].copy_(hit)
         hit_total[:, 1:2].copy_(total)
@@ -835,6 +924,8 @@ def direct_cortical_thickness_batch(
             update_src = err_buf
             update_src.zero_()
             for b_idx in range(b_count):
+                if frozen_results[b_idx] is not None:
+                    continue
                 nz_b, ny_b, nx_b = int(dims_np[b_idx, 0]), int(dims_np[b_idx, 1]), int(dims_np[b_idx, 2])
                 sub_upd = forward_increment[b_idx : b_idx + 1, :, :nz_b, :ny_b, :nx_b]
                 adam_states[b_idx], upd_last = reg_adam_direction(
@@ -866,6 +957,8 @@ def direct_cortical_thickness_batch(
             velocity, vel_smooth_buf = vel_smooth_buf, velocity
         else:
             for b_idx, dom in enumerate(domains):
+                if frozen_results[b_idx] is not None:
+                    continue
                 nz_b, ny_b, nx_b = int(dims_np[b_idx, 0]), int(dims_np[b_idx, 1]), int(dims_np[b_idx, 2])
                 sub_v = velocity[b_idx : b_idx + 1, :, :nz_b, :ny_b, :nx_b].contiguous()
                 reg_v = regularize_velocity(
@@ -879,9 +972,55 @@ def direct_cortical_thickness_batch(
             mean_e = float(step_e.mean().item())
             print(f"Batched DiReCT iteration {outer + 1}/{iterations} (B={b_count}): mean_energy={mean_e:.8g}")
 
-    energy_cpu = energy_steps.detach().cpu().tolist()
+        if convergence_threshold is not None and thk_steps is not None:
+            for b_idx in range(b_count):
+                if frozen_results[b_idx] is not None:
+                    continue
+                nz_b, ny_b, nx_b = int(dims_np[b_idx, 0]), int(dims_np[b_idx, 1]), int(dims_np[b_idx, 2])
+                thk_steps[b_idx, outer] = (
+                    thickness[b_idx, 0, :nz_b, :ny_b, :nx_b].sum() / gm_vox_denom[b_idx]
+                )
+            if outer + 1 >= conv_check_start:
+                w0 = outer + 1 - conv_win
+                e_win_all = energy_steps[:, w0 : outer + 1].detach().cpu().tolist()
+                t_win_all = thk_steps[:, w0 : outer + 1].detach().cpu().tolist()
+                newly_frozen = False
+                for b_idx in range(b_count):
+                    if frozen_results[b_idx] is not None:
+                        continue
+                    if _has_direct_window_converged(
+                        e_win_all[b_idx], t_win_all[b_idx], float(convergence_threshold)
+                    ):
+                        nz_b, ny_b, nx_b = (
+                            int(dims_np[b_idx, 0]),
+                            int(dims_np[b_idx, 1]),
+                            int(dims_np[b_idx, 2]),
+                        )
+                        e_hist_b = [
+                            float(v)
+                            for v in energy_steps[b_idx, : outer + 1].detach().cpu().tolist()
+                        ]
+                        frozen_results[b_idx] = DiReCTResult(
+                            thickness=thickness[b_idx : b_idx + 1, :, :nz_b, :ny_b, :nx_b].clone(),
+                            velocity=velocity[b_idx : b_idx + 1, :, :nz_b, :ny_b, :nx_b].clone(),
+                            energy_history=e_hist_b,
+                        )
+                        active_dims_np[b_idx, :] = 0
+                        newly_frozen = True
+                if newly_frozen:
+                    if all(res is not None for res in frozen_results):
+                        completed_iters = outer + 1
+                        break
+                    dims_batch = (
+                        torch.from_numpy(active_dims_np).to(device=device, dtype=torch.int32).contiguous()
+                    )
+
+    energy_cpu = energy_steps[:, :completed_iters].detach().cpu().tolist()
     results: List[DiReCTResult] = []
     for b_idx in range(b_count):
+        if frozen_results[b_idx] is not None:
+            results.append(frozen_results[b_idx])
+            continue
         nz_b, ny_b, nx_b = int(dims_np[b_idx, 0]), int(dims_np[b_idx, 1]), int(dims_np[b_idx, 2])
         results.append(
             DiReCTResult(

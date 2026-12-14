@@ -1,9 +1,11 @@
 """Setuptools AOT native extension builder for antstorch._C (CPU + macOS Metal MPS + Linux/Windows CUDA)."""
+# antsx-smoke-exempt: setuptools extension builder
 
 from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 
 from setuptools import setup
@@ -27,7 +29,42 @@ def _build_ext_modules():
         def build_extensions(self) -> None:
             if hasattr(self.compiler, "src_extensions") and ".mm" not in self.compiler.src_extensions:
                 self.compiler.src_extensions.append(".mm")
+            if sys.platform == "darwin" and hasattr(self.compiler, "_compile"):
+                orig_compile = self.compiler._compile
+
+                def _compile_filtered(obj, src, ext, cc_args, extra_postargs, pp_opts):
+                    if str(src).endswith(".mm") and extra_postargs:
+                        filtered: list[str] = []
+                        skip_next = False
+                        for idx, arg in enumerate(extra_postargs):
+                            if skip_next:
+                                skip_next = False
+                                continue
+                            if arg == "-Xpreprocessor" and idx + 1 < len(extra_postargs) and extra_postargs[idx + 1] == "-fopenmp":
+                                skip_next = True
+                                continue
+                            if arg == "-fopenmp":
+                                continue
+                            filtered.append(arg)
+                        extra_postargs = filtered
+                    return orig_compile(obj, src, ext, cc_args, extra_postargs, pp_opts)
+
+                self.compiler._compile = _compile_filtered
             super().build_extensions()
+            if sys.platform == "darwin" and shutil.which("install_name_tool"):
+                for ext in self.extensions:
+                    ext_path = self.get_ext_fullpath(ext.name)
+                    if os.path.isfile(ext_path):
+                        subprocess.run(
+                            [
+                                "install_name_tool",
+                                "-change",
+                                "/opt/llvm-openmp/lib/libomp.dylib",
+                                "@rpath/libomp.dylib",
+                                ext_path,
+                            ],
+                            check=False,
+                        )
 
     sources = [
         "csrc/bindings.cpp",
@@ -43,9 +80,28 @@ def _build_ext_modules():
     extra_link_args: list[str] = []
 
     if sys.platform == "win32":
-        cxx_flags.extend(["/O2", "/std:c++17", "/EHsc"])
-    else:
+        cxx_flags.extend(["/O2", "/std:c++17", "/EHsc", "/openmp"])
+    elif sys.platform == "darwin":
         cxx_flags.extend(["-O3", "-std=c++17", "-Wno-deprecated-declarations", "-Wno-c++20-extensions"])
+        torch_root = os.path.dirname(os.path.abspath(torch.__file__))
+        omp_inc_candidates = [
+            os.path.join(torch_root, "include"),
+            os.path.join(sys.prefix, "include"),
+        ]
+        omp_lib_candidates = [
+            os.path.join(torch_root, "lib"),
+            os.path.join(sys.prefix, "lib"),
+        ]
+        omp_inc = next((d for d in omp_inc_candidates if os.path.isfile(os.path.join(d, "omp.h"))), None)
+        omp_lib = next((d for d in omp_lib_candidates if os.path.isfile(os.path.join(d, "libomp.dylib"))), None)
+        if omp_inc is not None and omp_lib is not None:
+            if omp_inc not in include_dirs:
+                include_dirs.append(omp_inc)
+            cxx_flags.extend(["-Xpreprocessor", "-fopenmp"])
+            extra_link_args.extend([f"-L{omp_lib}", "-lomp", f"-Wl,-rpath,{omp_lib}"])
+    else:
+        cxx_flags.extend(["-O3", "-std=c++17", "-Wno-deprecated-declarations", "-Wno-c++20-extensions", "-fopenmp"])
+        extra_link_args.append("-fopenmp")
 
     use_cuda = False
     if sys.platform == "darwin":

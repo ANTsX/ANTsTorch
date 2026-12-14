@@ -1,11 +1,21 @@
 # Tracking: `antstorch`
 
-- **Current Phase**: `v0.8.0` — Domain-Agnostic `antstorch.socrates` Partial-Volume EM-MRF + AOT Pre-Compiled Triple-Backend Native Extension (`antstorch._C`)
-- **Latest Release**: `v0.8.0`
+- **Current Phase**: `v0.8.1` — Opt-In Per-Item DiReCT Convergence Freezing, Active-BBox Batched Cropping, Inner-Inversion Early Exit & macOS OpenMP (`antstorch._C`)
+- **Latest Release**: `v0.8.1`
 - **Blockers**: None
 - **Last Updated**: 2026-12-14
 
 ## Session Log
+
+### 2026-12-14 — Release `v0.8.1` (Per-Item Batched DiReCT Convergence, Active-BBox Cropping, Inner-Inversion Early Exit & macOS OpenMP)
+1. **Opt-In Automatic DiReCT Convergence & Zero-Crosstalk Per-Item Freezing (`antstorch/direct/{core,bridge}.py`, `tests/direct/test_direct.py`)**:
+   - Added opt-in `convergence_threshold: float | None = None`, `convergence_window: int = 5`, and `min_iterations: int = 10` to `kelly_kapowski`, `kelly_kapowski_batch`, `direct_cortical_thickness`, and `direct_cortical_thickness_batch`, leaving all cortical thickness defaults (`iterations=45, convergence_threshold=None`) 100% untouched (`0.000e+00` bitwise cortical parity).
+   - Added tight active-foreground bounding-box cropping inside `kelly_kapowski_batch`, reducing batched subcortical DiReCT voxel volume by `~2.35x` with `0.000e+00` mathematical drift, and independent per-item convergence freezing (`0.000e+00` batch-vs-single crosstalk).
+2. **Native C++/OpenMP, Metal MPS, and CUDA Kernel Speedups (`setup.py`, `csrc/{cpu,mps,cuda}/direct_3d.*`)**:
+   - Linked macOS `libomp.dylib` (`-Xpreprocessor -fopenmp -lomp`, filtered off Objective-C++ `.mm` compilation units) and lowered `at::parallel_for` grain size with `thread_local` row workspaces in `csrc/cpu/direct_3d.cpp`.
+   - Added inner fixed-point `invert_displacement_field` early-exit and indirect active-slot Metal MPS dispatch in `csrc/mps/direct_3d.mm`.
+3. **Verification**:
+   - `python3 -m antsxqc.lint antstorch tests/socrates tests/direct` -> `0 finding(s)` (zero `.antsxqc-allow`); CPU `pytest tests/direct/` -> **`46 passed, 0 failed`**.
 
 ### 2026-12-14 — Release `v0.8.0` (`antstorch.socrates` & AOT Pre-Compiled Native Extension `antstorch._C`)
 1. **Domain-Agnostic `antstorch.socrates` (`antstorch/socrates/`, `tests/socrates/test_socrates.py`)**:

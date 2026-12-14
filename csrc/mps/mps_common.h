@@ -70,6 +70,18 @@ inline void dispatch_groups_1d(
             threadsPerThreadgroup:MTLSizeMake(group_size, 1, 1)];
 }
 
+inline void dispatch_groups_indirect_1d(
+    id<MTLComputeCommandEncoder> encoder,
+    id<MTLComputePipelineState> pso,
+    const at::Tensor& indirect_buf,
+    NSUInteger byte_offset = 0,
+    NSUInteger group_size = 256) {
+    [encoder setComputePipelineState:pso];
+    [encoder dispatchThreadgroupsWithIndirectBuffer:get_mtl_buffer(indirect_buf)
+                               indirectBufferOffset:get_mtl_offset(indirect_buf) + byte_offset
+                              threadsPerThreadgroup:MTLSizeMake(group_size, 1, 1)];
+}
+
 }  // namespace antstorch::mps
 
 #endif  // ANTSTORCH_WITH_MPS

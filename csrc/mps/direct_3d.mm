@@ -453,11 +453,20 @@ kernel void direct_invert_reduce_batch_kern(
     const device float* block_stats [[buffer(0)]],
     const device float* mean_denoms [[buffer(1)]],
     device float* state_batch [[buffer(2)]],
-    constant BatchGridParams& p [[buffer(3)]],
+    const device int* dims [[buffer(3)]],
+    constant BatchGridParams& p [[buffer(4)]],
     uint b [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]]
 ) {
     if (int(b) >= p.batch) return;
+    if (dims[3 * b] <= 0 || dims[3 * b + 1] <= 0 || dims[3 * b + 2] <= 0) {
+        if (lid == 0u) {
+            state_batch[3 * b + 0] = 0.0f;
+            state_batch[3 * b + 1] = 0.0f;
+            state_batch[3 * b + 2] = 0.0f;
+        }
+        return;
+    }
     if (p.iteration > 0 && state_batch[3 * b + 2] < 0.5f) {
         if (lid == 0u) {
             state_batch[3 * b + 1] = 0.0f;
@@ -495,23 +504,231 @@ kernel void direct_invert_reduce_batch_kern(
     }
 }
 
-kernel void direct_invert_upd_batch_kern(
+[[max_total_threads_per_threadgroup(32)]]
+kernel void direct_invert_pack_active_kern(
+    const device float* state_batch [[buffer(0)]],
+    device int* upd_items [[buffer(1)]],
+    device int* act_items [[buffer(2)]],
+    device int* counts [[buffer(3)]],
+    device uint* indirect_args [[buffer(4)]],
+    constant BatchGridParams& p [[buffer(5)]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    if (lid != 0u) return;
+    uint nb = uint(p.n_blocks_per_b);
+    if (p.iteration == 0) {
+        int n_upd = 0;
+        int n_act = 0;
+        for (int b = 0; b < p.batch; ++b) {
+            if (state_batch[3 * b + 1] > 0.5f) {
+                upd_items[n_upd++] = b;
+            }
+            if (state_batch[3 * b + 2] > 0.5f) {
+                act_items[n_act++] = b;
+            }
+        }
+        counts[0] = n_upd;
+        counts[1] = n_act;
+        indirect_args[0] = uint(n_upd) * nb;
+        indirect_args[1] = 1u;
+        indirect_args[2] = 1u;
+        indirect_args[3] = uint(n_act) * nb;
+        indirect_args[4] = 1u;
+        indirect_args[5] = 1u;
+        indirect_args[6] = uint(n_act);
+        indirect_args[7] = 1u;
+        indirect_args[8] = 1u;
+        return;
+    }
+
+    int n_cur = counts[1];
+    if (n_cur <= 0) {
+        counts[0] = 0;
+        counts[1] = 0;
+        indirect_args[0] = 0u;
+        indirect_args[1] = 1u;
+        indirect_args[2] = 1u;
+        indirect_args[3] = 0u;
+        indirect_args[4] = 1u;
+        indirect_args[5] = 1u;
+        indirect_args[6] = 0u;
+        indirect_args[7] = 1u;
+        indirect_args[8] = 1u;
+        return;
+    }
+
+    int n_next = 0;
+    for (int k = 0; k < n_cur; ++k) {
+        int b = act_items[k];
+        upd_items[k] = b;
+        if (state_batch[3 * b + 2] > 0.5f) {
+            act_items[n_next++] = b;
+        }
+    }
+    counts[0] = n_cur;
+    counts[1] = n_next;
+    indirect_args[0] = uint(n_cur) * nb;
+    indirect_args[1] = 1u;
+    indirect_args[2] = 1u;
+    indirect_args[3] = uint(n_next) * nb;
+    indirect_args[4] = 1u;
+    indirect_args[5] = 1u;
+    indirect_args[6] = uint(n_next);
+    indirect_args[7] = 1u;
+    indirect_args[8] = 1u;
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void direct_invert_res_indirect_kern(
+    const device float* field [[buffer(0)]],
+    const device float* v [[buffer(1)]],
+    const device float* m_vox_batch [[buffer(2)]],
+    const device int* dims [[buffer(3)]],
+    const device int* act_items [[buffer(4)]],
+    device float* err_out [[buffer(5)]],
+    device float* snorm_out [[buffer(6)]],
+    device float* block_stats [[buffer(7)]],
+    constant BatchGridParams& p [[buffer(8)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    long slot = long(gid) / long(p.n_blocks_per_b);
+    long local_blk = long(gid) % long(p.n_blocks_per_b);
+    long b = long(act_items[slot]);
+
+    threadgroup float s_max[256];
+    threadgroup float s_sum[256];
+
+    long plane = long(p.y_max) * long(p.x_max);
+    long vol = long(p.z_max) * plane;
+    long vox_idx = local_blk * 256 + long(lid);
+    int nz_b = dims[3 * b];
+    int ny_b = dims[3 * b + 1];
+    int nx_b = dims[3 * b + 2];
+
+    float local_max = 0.0f;
+    float local_sum = 0.0f;
+    if (vox_idx < vol) {
+        int ix = int(vox_idx % p.x_max);
+        long t1 = vox_idx / p.x_max;
+        int iy = int(t1 % p.y_max);
+        int iz = int(t1 / p.y_max);
+        if (iz < nz_b && iy < ny_b && ix < nx_b) {
+            long b3 = b * 3 * vol;
+            long b1 = b * vol;
+            const device float* fld_b = field + b3;
+            const device float* v_b = v + b3;
+            device float* err_b = err_out + b3;
+            device float* sn_b = snorm_out + b1;
+            const device float* mv = m_vox_batch + 12 * b;
+
+            float vx = v_b[vox_idx];
+            float vy = v_b[vol + vox_idx];
+            float vz = v_b[2 * vol + vox_idx];
+            if (vx == 0.0f && vy == 0.0f && vz == 0.0f &&
+                fld_b[vox_idx] == 0.0f && fld_b[vol + vox_idx] == 0.0f && fld_b[2 * vol + vox_idx] == 0.0f) {
+                sn_b[vox_idx] = 0.0f;
+            } else {
+                float gx = float(ix) + mv[0] * vx + mv[1] * vy + mv[2] * vz;
+                float gy = float(iy) + mv[3] * vx + mv[4] * vy + mv[5] * vz;
+                float gz = float(iz) + mv[6] * vx + mv[7] * vy + mv[8] * vz;
+                float fx_v = 0.0f, fy_v = 0.0f, fz_v = 0.0f;
+                sample_border_3ch_strided_msl(
+                    fld_b, gx, gy, gz, nz_b, ny_b, nx_b, vol, plane, p.x_max, fx_v, fy_v, fz_v);
+                float ex = vx + fx_v;
+                float ey = vy + fy_v;
+                float ez = vz + fz_v;
+                err_b[vox_idx] = ex;
+                err_b[vol + vox_idx] = ey;
+                err_b[2 * vol + vox_idx] = ez;
+                float dx = ex * mv[9], dy = ey * mv[10], dz = ez * mv[11];
+                float sn = sqrt(dx * dx + dy * dy + dz * dz);
+                sn_b[vox_idx] = sn;
+                local_max = sn;
+                local_sum = sn;
+            }
+        }
+    }
+
+    s_max[lid] = local_max;
+    s_sum[lid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            float a = s_max[lid], bb = s_max[lid + s];
+            s_max[lid] = (isnan(bb) || bb > a) ? bb : a;
+            s_sum[lid] += s_sum[lid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) {
+        long out_off = (b * long(p.n_blocks_per_b) + local_blk) * 2;
+        block_stats[out_off] = s_max[0];
+        block_stats[out_off + 1] = s_sum[0];
+    }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void direct_invert_reduce_indirect_kern(
+    const device float* block_stats [[buffer(0)]],
+    const device float* mean_denoms [[buffer(1)]],
+    device float* state_batch [[buffer(2)]],
+    const device int* act_items [[buffer(3)]],
+    constant BatchGridParams& p [[buffer(4)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    long b = long(act_items[slot]);
+    threadgroup float s_max[256];
+    threadgroup float s_sum[256];
+    float lmax = 0.0f, lsum = 0.0f;
+    long base = b * long(p.n_blocks_per_b) * 2;
+    for (int k = int(lid); k < p.n_blocks_per_b; k += 256) {
+        float bm = block_stats[base + 2 * k];
+        float bs = block_stats[base + 2 * k + 1];
+        lmax = (isnan(bm) || bm > lmax) ? bm : lmax;
+        lsum += bs;
+    }
+    s_max[lid] = lmax;
+    s_sum[lid] = lsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            float a = s_max[lid], bb = s_max[lid + s];
+            s_max[lid] = (isnan(bb) || bb > a) ? bb : a;
+            s_sum[lid] += s_sum[lid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) {
+        float max_err = s_max[0];
+        float mean_err = s_sum[0] / mean_denoms[b];
+        state_batch[3 * b + 0] = max_err;
+        state_batch[3 * b + 1] = 1.0f;
+        state_batch[3 * b + 2] = (max_err <= p.param0 || mean_err <= p.param1) ? 0.0f : 1.0f;
+    }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void direct_invert_upd_indirect_kern(
     device float* v [[buffer(0)]],
     const device float* err [[buffer(1)]],
     const device float* snorm [[buffer(2)]],
     const device int* dims [[buffer(3)]],
     const device float* state_batch [[buffer(4)]],
-    constant BatchGridParams& p [[buffer(5)]],
-    uint tid [[thread_position_in_grid]]
+    const device int* upd_items [[buffer(5)]],
+    constant BatchGridParams& p [[buffer(6)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
 ) {
     long plane = long(p.y_max) * long(p.x_max);
     long vol = long(p.z_max) * plane;
-    long total = long(p.batch) * vol;
-    if (long(tid) >= total) return;
+    long slot = long(gid) / long(p.n_blocks_per_b);
+    long local_blk = long(gid) % long(p.n_blocks_per_b);
+    long idx = local_blk * 256 + long(lid);
+    if (idx >= vol) return;
 
-    long b = long(tid) / vol;
-    if (state_batch[3 * b + 1] < 0.5f) return;
-    long idx = long(tid) % vol;
+    long b = long(upd_items[slot]);
     int ix = int(idx % p.x_max);
     long t1 = idx / p.x_max;
     int iy = int(t1 % p.y_max);
@@ -882,6 +1099,49 @@ void launch_conv1d_mps(
     });
 }
 
+struct MpsDirectScratch {
+    at::Tensor block_stats;
+    at::Tensor state_batch;
+    at::Tensor upd_items;
+    at::Tensor act_items;
+    at::Tensor counts;
+    at::Tensor indirect_args;
+    at::Tensor energy_blocks;
+
+    void ensure_invert(const at::Tensor& ref, int64_t batch, int64_t n_blocks_per_b) {
+        const auto f_opts = ref.options();
+        const auto i_opts = ref.options().dtype(at::kInt);
+        const int64_t need_bs = batch * n_blocks_per_b * 2;
+        if (!block_stats.defined() || block_stats.numel() < need_bs) {
+            block_stats = at::empty({need_bs}, f_opts);
+        }
+        const int64_t need_st = batch * 3;
+        if (!state_batch.defined() || state_batch.numel() < need_st) {
+            state_batch = at::empty({need_st}, f_opts);
+        }
+        if (!upd_items.defined() || upd_items.numel() < batch) {
+            upd_items = at::empty({batch}, i_opts);
+            act_items = at::empty({batch}, i_opts);
+        }
+        if (!counts.defined()) {
+            counts = at::empty({2}, i_opts);
+            indirect_args = at::empty({9}, i_opts);
+        }
+    }
+
+    void ensure_energy(const at::Tensor& ref, int64_t batch, int64_t n_blocks_per_b) {
+        const int64_t need_eb = batch * n_blocks_per_b;
+        if (!energy_blocks.defined() || energy_blocks.numel() < need_eb) {
+            energy_blocks = at::empty({need_eb}, ref.options());
+        }
+    }
+};
+
+MpsDirectScratch& get_mps_direct_scratch() {
+    thread_local MpsDirectScratch scratch;
+    return scratch;
+}
+
 }  // namespace
 
 void conv1d_3d_cf_mps(
@@ -951,12 +1211,15 @@ void direct_invert_batch_3d_mps(
     if (batch <= 0 || vol <= 0 || iterations <= 0) return;
     const int64_t n_blocks_per_b = (vol + 255) / 256;
 
-    auto block_stats = at::empty({batch, n_blocks_per_b, 2}, field.options());
-    auto state_batch = at::zeros({batch, 3}, field.options());
+    MpsDirectScratch& ws = get_mps_direct_scratch();
+    ws.ensure_invert(field, batch, n_blocks_per_b);
 
-    id<MTLComputePipelineState> pso_res = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_res_batch_kern");
-    id<MTLComputePipelineState> pso_red = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_reduce_batch_kern");
-    id<MTLComputePipelineState> pso_upd = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_upd_batch_kern");
+    id<MTLComputePipelineState> pso_res0 = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_res_batch_kern");
+    id<MTLComputePipelineState> pso_red0 = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_reduce_batch_kern");
+    id<MTLComputePipelineState> pso_pack = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_pack_active_kern");
+    id<MTLComputePipelineState> pso_res_ind = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_res_indirect_kern");
+    id<MTLComputePipelineState> pso_red_ind = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_reduce_indirect_kern");
+    id<MTLComputePipelineState> pso_upd_ind = mps::get_pso("direct_batch_3d", kDirectBatchMSL, "direct_invert_upd_indirect_kern");
     at::mps::MPSStream* stream = at::mps::getCurrentMPSStream();
 
     at::mps::dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -968,22 +1231,51 @@ void direct_invert_batch_3d_mps(
                     static_cast<int>(z_max), static_cast<int>(y_max), static_cast<int>(x_max),
                     0, 0, 0, static_cast<float>(max_thresh), static_cast<float>(mean_thresh),
                     static_cast<int>(it), static_cast<int>(n_blocks_per_b)};
-                mps::set_tensor(enc, field, 0);
-                mps::set_tensor(enc, v, 1);
-                mps::set_tensor(enc, m_vox_batch, 2);
-                mps::set_tensor(enc, dims, 3);
-                mps::set_tensor(enc, state_batch, 4);
-                mps::set_tensor(enc, err, 5);
-                mps::set_tensor(enc, snorm, 6);
-                mps::set_tensor(enc, block_stats, 7);
-                mps::set_scalar(enc, pr, 8);
-                mps::dispatch_groups_1d(enc, pso_res, static_cast<NSUInteger>(batch * n_blocks_per_b), 256);
+                if (it == 0) {
+                    mps::set_tensor(enc, field, 0);
+                    mps::set_tensor(enc, v, 1);
+                    mps::set_tensor(enc, m_vox_batch, 2);
+                    mps::set_tensor(enc, dims, 3);
+                    mps::set_tensor(enc, ws.state_batch, 4);
+                    mps::set_tensor(enc, err, 5);
+                    mps::set_tensor(enc, snorm, 6);
+                    mps::set_tensor(enc, ws.block_stats, 7);
+                    mps::set_scalar(enc, pr, 8);
+                    mps::dispatch_groups_1d(enc, pso_res0, static_cast<NSUInteger>(batch * n_blocks_per_b), 256);
 
-                mps::set_tensor(enc, block_stats, 0);
-                mps::set_tensor(enc, mean_denoms, 1);
-                mps::set_tensor(enc, state_batch, 2);
-                mps::set_scalar(enc, pr, 3);
-                mps::dispatch_groups_1d(enc, pso_red, static_cast<NSUInteger>(batch), 256);
+                    mps::set_tensor(enc, ws.block_stats, 0);
+                    mps::set_tensor(enc, mean_denoms, 1);
+                    mps::set_tensor(enc, ws.state_batch, 2);
+                    mps::set_tensor(enc, dims, 3);
+                    mps::set_scalar(enc, pr, 4);
+                    mps::dispatch_groups_1d(enc, pso_red0, static_cast<NSUInteger>(batch), 256);
+                } else {
+                    mps::set_tensor(enc, field, 0);
+                    mps::set_tensor(enc, v, 1);
+                    mps::set_tensor(enc, m_vox_batch, 2);
+                    mps::set_tensor(enc, dims, 3);
+                    mps::set_tensor(enc, ws.act_items, 4);
+                    mps::set_tensor(enc, err, 5);
+                    mps::set_tensor(enc, snorm, 6);
+                    mps::set_tensor(enc, ws.block_stats, 7);
+                    mps::set_scalar(enc, pr, 8);
+                    mps::dispatch_groups_indirect_1d(enc, pso_res_ind, ws.indirect_args, 12, 256);
+
+                    mps::set_tensor(enc, ws.block_stats, 0);
+                    mps::set_tensor(enc, mean_denoms, 1);
+                    mps::set_tensor(enc, ws.state_batch, 2);
+                    mps::set_tensor(enc, ws.act_items, 3);
+                    mps::set_scalar(enc, pr, 4);
+                    mps::dispatch_groups_indirect_1d(enc, pso_red_ind, ws.indirect_args, 24, 256);
+                }
+
+                mps::set_tensor(enc, ws.state_batch, 0);
+                mps::set_tensor(enc, ws.upd_items, 1);
+                mps::set_tensor(enc, ws.act_items, 2);
+                mps::set_tensor(enc, ws.counts, 3);
+                mps::set_tensor(enc, ws.indirect_args, 4);
+                mps::set_scalar(enc, pr, 5);
+                mps::dispatch_groups_1d(enc, pso_pack, 1, 32);
 
                 BatchGridParams pu = pr;
                 pu.param0 = (it == 0) ? 0.75f : 0.5f;
@@ -991,9 +1283,10 @@ void direct_invert_batch_3d_mps(
                 mps::set_tensor(enc, err, 1);
                 mps::set_tensor(enc, snorm, 2);
                 mps::set_tensor(enc, dims, 3);
-                mps::set_tensor(enc, state_batch, 4);
-                mps::set_scalar(enc, pu, 5);
-                mps::dispatch_1d(enc, pso_upd, static_cast<NSUInteger>(batch * vol), 256);
+                mps::set_tensor(enc, ws.state_batch, 4);
+                mps::set_tensor(enc, ws.upd_items, 5);
+                mps::set_scalar(enc, pu, 6);
+                mps::dispatch_groups_indirect_1d(enc, pso_upd_ind, ws.indirect_args, 0, 256);
             }
         }
     });
@@ -1043,7 +1336,8 @@ void direct_grad_force_batch_3d_mps(
     const int64_t vol = z_max * y_max * x_max;
     if (batch <= 0 || vol <= 0) return;
     const int64_t n_blocks_per_b = (vol + 255) / 256;
-    auto energy_blocks = at::empty({batch, n_blocks_per_b}, warped_white.options());
+    MpsDirectScratch& ws = get_mps_direct_scratch();
+    ws.ensure_energy(warped_white, batch, n_blocks_per_b);
     BatchGridParams p{
         static_cast<int>(batch), 3, static_cast<int>(z_max), static_cast<int>(y_max), static_cast<int>(x_max),
         0, 0, 0, static_cast<float>(grad_step), 0.0f, 0, static_cast<int>(n_blocks_per_b)};
@@ -1060,11 +1354,11 @@ void direct_grad_force_batch_3d_mps(
             mps::set_tensor(enc, m_vox_batch, 4);
             mps::set_tensor(enc, dims, 5);
             mps::set_tensor(enc, fwd_inc, 6);
-            mps::set_tensor(enc, energy_blocks, 7);
+            mps::set_tensor(enc, ws.energy_blocks, 7);
             mps::set_scalar(enc, p, 8);
             mps::dispatch_groups_1d(enc, pso_gf, static_cast<NSUInteger>(batch * n_blocks_per_b), 256);
 
-            mps::set_tensor(enc, energy_blocks, 0);
+            mps::set_tensor(enc, ws.energy_blocks, 0);
             mps::set_tensor(enc, energy_batch, 1);
             mps::set_scalar(enc, p, 2);
             mps::dispatch_groups_1d(enc, pso_re, static_cast<NSUInteger>(batch), 256);
