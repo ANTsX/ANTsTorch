@@ -83,7 +83,7 @@ def _build_ext_modules():
     if sys.platform == "win32":
         cxx_flags.extend(["/O2", "/std:c++17", "/EHsc", "/openmp"])
     elif sys.platform == "darwin":
-        cxx_flags.extend(["-O3", "-std=c++17", "-Wno-deprecated-declarations", "-Wno-c++20-extensions"])
+        cxx_flags.extend(["-O3", "-std=c++20", "-Wno-deprecated-declarations", "-Wno-c++20-extensions"])
         torch_root = os.path.dirname(os.path.abspath(torch.__file__))
         omp_inc_candidates = [
             os.path.join(torch_root, "include"),
@@ -101,7 +101,7 @@ def _build_ext_modules():
             cxx_flags.extend(["-Xpreprocessor", "-fopenmp"])
             extra_link_args.extend([f"-L{omp_lib}", "-lomp", f"-Wl,-rpath,{omp_lib}"])
     else:
-        cxx_flags.extend(["-O3", "-std=c++17", "-Wno-deprecated-declarations", "-Wno-c++20-extensions", "-fopenmp"])
+        cxx_flags.extend(["-O3", "-std=c++20", "-Wno-deprecated-declarations", "-Wno-c++20-extensions", "-fopenmp"])
         extra_link_args.append("-fopenmp")
 
     use_cuda = False
@@ -156,7 +156,7 @@ def _build_ext_modules():
             define_macros=define_macros,
             extra_compile_args={
                 "cxx": cxx_flags,
-                "nvcc": ["-O3", "-std=c++17", "--expt-relaxed-constexpr"],
+                "nvcc": ["-O3", "-std=c++20", "--expt-relaxed-constexpr"],
             },
             extra_link_args=extra_link_args,
         )
