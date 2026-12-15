@@ -1,16 +1,18 @@
 # Tracking: `antstorch`
 
-- **Current Phase**: `v0.9.1` — Apple Metal MPS `channels_last_3d` Guard for Native SIAM
-- **Latest Release**: `v0.9.1`
+- **Current Phase**: `v0.9.2` — Apple Metal MPS `channels_last_3d` Guard for Native SIAM & C++20 PyTorch 2.14 Build Compatibility
+- **Latest Release**: `v0.9.2`
 - **Blockers**: None
 - **Last Updated**: 2026-12-15
 
 ## Session Log
 
-### 2026-12-15 — Release `v0.9.1` (Apple Metal MPS `channels_last_3d` Guard for Native SIAM)
+### 2026-12-15 — Release `v0.9.2` (Apple Metal MPS `channels_last_3d` Guard for Native SIAM & C++20 PyTorch 2.14 Build)
 1. **Apple Metal MPS Fix (`antstorch/siam/predictor.py`, `antstorch/siam/distill.py`)**:
    - Disabled `torch.channels_last_3d` memory format when `device.type == "mps"` (preserving `channels_last_3d` on CUDA and CPU) to prevent Apple Metal's `MPSNDArrayDescriptor sliceDimension:withSubrange:` assertion during 3D native SIAM inference and student distillation.
-2. **Verification**:
+2. **Upstream C++20 Build Compatibility (`setup.py`, `af37413`)**:
+   - Integrated `-std=c++20` native extension compile flag for PyTorch 2.14+ header compatibility.
+3. **Verification**:
    - `python3 -m antsxqc.lint antstorch` -> `0 finding(s)`; CPU `pytest` (`tests/siam`, `tests/utilities/test_siam_labeling.py`, `tests/pipelines/test_siam_labeling.py`) -> `60 passed, 3 skipped, 0 failed`; live `antstorch.siam_brain_and_priors(..., fast=True, device="mps")` verified (`4.28 s` synthetic, `16.9 s` real `0.80 mm` whole-head brain).
 
 ### 2026-12-14 — Release `v0.9.0` (Native Fast PyTorch SIAM Engine, C++/OpenMP B-Spline Prefilter & `siam_brain_and_priors` Socrates Bridge)
