@@ -591,7 +591,8 @@ def distill_siam_student(
         warm_initialized = initialize_slim_student_from_teacher(student, teacher_models[0])
     student.to(resolved_device)
     is_3d = any(isinstance(m, torch.nn.Conv3d) for m in student.modules())
-    if is_3d:
+    use_cl_3d = bool(is_3d and resolved_device.type != "mps")
+    if use_cl_3d:
         student = student.to(memory_format=torch.channels_last_3d)
     student.train()
 
@@ -649,7 +650,7 @@ def distill_siam_student(
         return vol[:, z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
 
     def _eval_teacher_batch(batch_5d: torch.Tensor) -> torch.Tensor:
-        inp = batch_5d.contiguous(memory_format=torch.channels_last_3d) if is_3d else batch_5d
+        inp = batch_5d.contiguous(memory_format=torch.channels_last_3d) if use_cl_3d else batch_5d
         with torch.no_grad():
             t_out = teacher_models[0](inp).to(torch.float32)
             for t_model in teacher_models[1:]:
@@ -729,7 +730,7 @@ def distill_siam_student(
             if use_dr
             else teacher_batch
         )
-        if is_3d:
+        if use_cl_3d:
             student_batch = student_batch.contiguous(memory_format=torch.channels_last_3d)
 
         optimizer.zero_grad(set_to_none=True)

@@ -567,7 +567,9 @@ def get_cached_siam_bundle(
     """Load or return cached SIAM ``(plans, dataset_json, eval_models)`` on ``device``."""
     folder = Path(model_folder).resolve()
     fold_tuple = tuple(int(f) for f in folds)
-    cache_key = (str(folder), fold_tuple, str(device), str(model_dtype), bool(channels_last))
+    # Apple Metal MPS hits an internal MPSNDArray sliceDimension assertion under channels_last_3d.
+    eff_channels_last = bool(channels_last and device.type != "mps")
+    cache_key = (str(folder), fold_tuple, str(device), str(model_dtype), eff_channels_last)
 
     with _CACHE_LOCK:
         cached = _MODEL_BUNDLE_CACHE.get(cache_key)
@@ -603,7 +605,7 @@ def get_cached_siam_bundle(
         is_3d = any(isinstance(mod, torch.nn.Conv3d) for mod in net.modules())
         if model_dtype != torch.float32:
             net = net.to(dtype=model_dtype)
-        if channels_last and is_3d:
+        if eff_channels_last and is_3d:
             net = net.to(memory_format=torch.channels_last_3d)
         net = net.to(device)
         models.append(net)
@@ -799,13 +801,14 @@ def predict_siam_canonical_zyx(
         device, precision, fast=bool(dynamic_tile_size)
     )
     model_dtype = amp_dtype if amp_dtype in (torch.float16, torch.bfloat16) else torch.float32
+    eff_channels_last = bool(channels_last and device.type != "mps")
     plans, dataset_json, models = get_cached_siam_bundle(
         model_folder,
         folds,
         device=device,
         configuration=configuration,
         model_dtype=model_dtype,
-        channels_last=channels_last,
+        channels_last=eff_channels_last,
     )
     num_classes = len(dataset_json["labels"])
     validated_prob_labels = _validate_probability_labels(raw_prob_labels, num_classes=num_classes)
@@ -959,7 +962,7 @@ def predict_siam_canonical_zyx(
             else nullcontext()
         )
         is_3d_model = any(isinstance(mod, torch.nn.Conv3d) for mod in models[0].modules())
-        use_cl_input = bool(channels_last and is_3d_model)
+        use_cl_input = bool(eff_channels_last and is_3d_model)
         num_models = len(models)
         with amp_ctx:
             for sl in slicers:
