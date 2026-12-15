@@ -14,10 +14,12 @@ Implements:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from functools import reduce
 import gc
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -28,6 +30,7 @@ from scipy.ndimage import gaussian_filter1d
 import torch
 import torch.nn.functional as F
 
+from .._aot import get_aot_ext
 from .geometry import compute_head_foreground_bbox, get_nonzero_bbox
 from .network import build_siam_network_from_plans, load_siam_checkpoint_weights
 
@@ -39,7 +42,7 @@ _MAX_CACHED_GAUSSIANS = 8
 
 _CACHE_LOCK = threading.RLock()
 _MODEL_BUNDLE_CACHE: OrderedDict[
-    tuple[str, tuple[int, ...], str, str],
+    tuple[str, tuple[int, ...], str, str, bool],
     tuple[dict[str, Any], dict[str, Any], tuple[torch.nn.Module, ...]],
 ] = OrderedDict()
 _GAUSSIAN_CACHE: OrderedDict[tuple[tuple[int, ...], str, str], torch.Tensor] = OrderedDict()
@@ -125,8 +128,19 @@ def get_siam_cache_stats() -> dict[str, int]:
         }
 
 
-def resolve_siam_precision(device: torch.device, precision: str = "auto") -> tuple[bool, torch.dtype, torch.dtype]:
-    """Return ``(use_autocast, amp_dtype, accum_dtype)`` for ``device`` and ``precision``."""
+def resolve_siam_precision(
+    device: torch.device,
+    precision: str = "auto",
+    fast: bool = False,
+) -> tuple[bool, torch.dtype, torch.dtype]:
+    """Return ``(use_autocast, amp_dtype, accum_dtype)`` for ``device`` and ``precision``.
+
+    On CUDA and MPS, ``"auto"`` and ``"fp16"`` select ``(True, torch.float16, torch.float16)``.
+    On CPU, ``"bf16"`` enables ``(True, torch.bfloat16, torch.bfloat16)``, while ``"auto"``
+    (including ``fast=True`` on Apple Silicon arm64 where Accelerate ``fp32`` SGEMM is
+    substantially faster than unaccelerated CPU ``bf16`` 3D convolutions) uses ``fp32``.
+    """
+    _ = fast
     if not isinstance(precision, str):
         raise ValueError(f"precision must be one of {_VALID_PRECISIONS}, got {precision!r}.")
     mode = precision.strip().lower()
@@ -147,6 +161,57 @@ def resolve_siam_precision(device: torch.device, precision: str = "auto") -> tup
     if device.type in ("cuda", "mps", "cpu"):
         return True, torch.bfloat16, torch.bfloat16
     return False, torch.float32, torch.bfloat16
+
+
+def compute_unet_stride_divisors(
+    plans: dict[str, Any],
+    configuration: str = "3d_fullres",
+) -> tuple[int, ...]:
+    """Compute per-axis spatial stride product required for exact U-Net skip alignment."""
+    cfg = plans["configurations"][configuration]
+    raw_patch = cfg["patch_size"]
+    ndim = len(raw_patch)
+    strides = cfg["architecture"]["arch_kwargs"]["strides"]
+    divisors = [1] * ndim
+    for st in strides:
+        st_list = [int(st)] * ndim if isinstance(st, int) else [int(v) for v in st]
+        for d in range(min(ndim, len(st_list))):
+            divisors[d] *= max(1, st_list[d])
+    if ndim == 2:
+        return (1, divisors[0], divisors[1])
+    return tuple(divisors)
+
+
+def compute_effective_tile_size(
+    patch_size: tuple[int, int, int],
+    resampled_shape: tuple[int, int, int],
+    stride_divisors: tuple[int, ...],
+    dynamic_tile_size: bool = False,
+) -> tuple[int, int, int]:
+    """Shrink ``patch_size`` down to tight ``stride_divisors`` multiples when ``resampled_shape < patch_size``."""
+    if not dynamic_tile_size:
+        return (int(patch_size[0]), int(patch_size[1]), int(patch_size[2]))
+    divs = [max(1, int(stride_divisors[d])) if d < len(stride_divisors) else 1 for d in range(3)]
+    shrunk: list[int] = []
+    for d in range(3):
+        p_d = int(patch_size[d])
+        r_d = int(resampled_shape[d])
+        div_d = divs[d]
+        if r_d < p_d:
+            aligned = max(div_d, int(math.ceil(r_d / float(div_d))) * div_d)
+            shrunk.append(min(p_d, aligned))
+        else:
+            shrunk.append(p_d)
+    # InstanceNorm3d requires > 1 spatial element at the deepest encoder bottleneck.
+    if (shrunk[0] // divs[0]) * (shrunk[1] // divs[1]) * (shrunk[2] // divs[2]) <= 1:
+        best_ax = min(
+            (d for d in range(3) if int(patch_size[d]) >= 2 * divs[d]),
+            key=lambda d: divs[d],
+            default=None,
+        )
+        if best_ax is not None:
+            shrunk[best_ax] = 2 * divs[best_ax]
+    return (shrunk[0], shrunk[1], shrunk[2])
 
 
 def get_cached_gaussian(
@@ -252,8 +317,8 @@ def determine_do_sep_z_and_axis(
     return False, None
 
 
-def _bspline_prefilter_axis(tensor: torch.Tensor, axis: int) -> torch.Tensor:
-    """Exact float32 causal + anticausal cubic B-spline IIR prefilter along ``axis`` on device."""
+def _bspline_prefilter_axis_torch(tensor: torch.Tensor, axis: int) -> torch.Tensor:
+    """Pure-PyTorch float32 causal + anticausal cubic B-spline IIR prefilter along ``axis``."""
     length = tensor.shape[axis]
     if length <= 1:
         return tensor
@@ -279,6 +344,19 @@ def _bspline_prefilter_axis(tensor: torch.Tensor, axis: int) -> torch.Tensor:
         c_minus[idx] = pole * (c_minus[idx + 1] - c_plus[idx])
 
     return c_minus.reshape(length, *tail_shape).movedim(0, axis)
+
+
+def _bspline_prefilter_axis(tensor: torch.Tensor, axis: int) -> torch.Tensor:
+    """Exact float32 causal + anticausal cubic B-spline IIR prefilter along ``axis`` on device."""
+    length = tensor.shape[axis]
+    if length <= 1:
+        return tensor
+    if tensor.device.type == "cpu":
+        ext = get_aot_ext()
+        fn = getattr(ext, "siam_bspline_prefilter_axis_cpu", None) if ext is not None else None
+        if fn is not None:
+            return fn(tensor, int(axis))
+    return _bspline_prefilter_axis_torch(tensor, axis)
 
 
 def _bspline_eval_axis(
@@ -339,8 +417,17 @@ def _cubic_resize_nd_on_device(
         )
         work = work.index_select(t_ax, pad_idx)
 
-    for sp_ax in active_spatial_axes:
-        work = _bspline_prefilter_axis(work, sp_ax + 1)
+    if work.device.type == "cpu":
+        ext = get_aot_ext()
+        fn_3d = getattr(ext, "siam_bspline_prefilter_3d_cpu", None) if ext is not None else None
+        if fn_3d is not None:
+            work = fn_3d(work, [int(sp_ax + 1) for sp_ax in active_spatial_axes])
+        else:
+            for sp_ax in active_spatial_axes:
+                work = _bspline_prefilter_axis(work, sp_ax + 1)
+    else:
+        for sp_ax in active_spatial_axes:
+            work = _bspline_prefilter_axis(work, sp_ax + 1)
 
     for sp_ax in active_spatial_axes:
         work = _bspline_eval_axis(work, orig_shape[sp_ax], new_shape[sp_ax], npad, sp_ax + 1)
@@ -474,11 +561,13 @@ def get_cached_siam_bundle(
     folds: tuple[int, ...],
     device: torch.device,
     configuration: str = "3d_fullres",
+    model_dtype: torch.dtype = torch.float32,
+    channels_last: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], tuple[torch.nn.Module, ...]]:
     """Load or return cached SIAM ``(plans, dataset_json, eval_models)`` on ``device``."""
     folder = Path(model_folder).resolve()
     fold_tuple = tuple(int(f) for f in folds)
-    cache_key = (str(folder), fold_tuple, str(device), "fp32")
+    cache_key = (str(folder), fold_tuple, str(device), str(model_dtype), bool(channels_last))
 
     with _CACHE_LOCK:
         cached = _MODEL_BUNDLE_CACHE.get(cache_key)
@@ -511,7 +600,12 @@ def get_cached_siam_bundle(
         net.eval()
         for param in net.parameters():
             param.requires_grad_(False)
-        net.to(device)
+        is_3d = any(isinstance(mod, torch.nn.Conv3d) for mod in net.modules())
+        if model_dtype != torch.float32:
+            net = net.to(dtype=model_dtype)
+        if channels_last and is_3d:
+            net = net.to(memory_format=torch.channels_last_3d)
+        net = net.to(device)
         models.append(net)
 
     bundle = (plans, dataset_json, tuple(models))
@@ -524,6 +618,28 @@ def get_cached_siam_bundle(
     return bundle
 
 
+def _validate_probability_labels(
+    probability_labels: Sequence[int] | None,
+    num_classes: int | None = None,
+) -> tuple[int, ...] | None:
+    """Validate and normalize ``probability_labels`` preserving caller order."""
+    if probability_labels is None:
+        return None
+    if isinstance(probability_labels, (str, bytes)) or not isinstance(probability_labels, Sequence):
+        raise ValueError("probability_labels must be a sequence of integer label indices or None.")
+    cleaned: list[int] = []
+    for raw in probability_labels:
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            raise ValueError(f"probability_labels entries must be integers, got {raw!r}.")
+        lbl = int(raw)
+        if lbl < 0:
+            raise ValueError(f"probability_labels entry must be >= 0, got {lbl}.")
+        if num_classes is not None and lbl >= num_classes:
+            raise ValueError(f"probability_labels entry {lbl} out of range [0, {num_classes}).")
+        cleaned.append(lbl)
+    return tuple(cleaned)
+
+
 def _resample_logits_and_decode_slabs(
     logits_4d: torch.Tensor,
     crop_shape: tuple[int, int, int],
@@ -533,13 +649,15 @@ def _resample_logits_and_decode_slabs(
     target_spacing: list[float],
     prob_kwargs: dict[str, Any],
     return_probabilities: bool,
+    probability_labels: tuple[int, ...] | None = None,
     slab_size: int = 32,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Z-slabbed on-device trilinear/anisotropic logit resampling + argmax (+ optional softmax).
 
     Avoids allocating 18 full-resolution ``fp32`` logit volumes simultaneously when
-    ``return_probabilities=False`` and avoids double-buffering full-resolution
-    probabilities on device when ``return_probabilities=True``.
+    ``return_probabilities=False`` and allocates only ``len(probability_labels)``
+    output channels when ``probability_labels`` is specified while still computing
+    exact normalized softmax posteriors across all ``num_classes``.
     """
     num_classes, old_z, old_y, old_x = logits_4d.shape
     new_z, new_y, new_x = (int(crop_shape[0]), int(crop_shape[1]), int(crop_shape[2]))
@@ -554,7 +672,15 @@ def _resample_logits_and_decode_slabs(
     seg_dtype = np.uint8 if num_classes <= 255 else np.uint16
     seg_full = np.zeros(full_shape, dtype=seg_dtype)
     probs_full: np.ndarray | None = None
-    if return_probabilities:
+    sel_idx_tensor: torch.Tensor | None = None
+    if probability_labels is not None:
+        probs_full = np.zeros((len(probability_labels), *full_shape), dtype=np.float32)
+        for ch_idx, lbl in enumerate(probability_labels):
+            if lbl == 0:
+                probs_full[ch_idx] = 1.0
+        if len(probability_labels) > 0:
+            sel_idx_tensor = torch.tensor(probability_labels, device=device, dtype=torch.long)
+    elif return_probabilities:
         probs_full = np.zeros((num_classes, *full_shape), dtype=np.float32)
         probs_full[0] = 1.0
 
@@ -613,12 +739,19 @@ def _resample_logits_and_decode_slabs(
                     align_corners=False if mode_2d == "bilinear" else None,
                 )
 
-        if return_probabilities and probs_full is not None:
+        if probs_full is not None:
             slab_probs = torch.softmax(slab_yx, dim=1)
             slab_seg = slab_probs.argmax(dim=1)
-            probs_full[:, bz0 + z0 : bz0 + z1, by0:by1, bx0:bx1] = (
-                slab_probs.permute(1, 0, 2, 3).cpu().numpy()
-            )
+            if probability_labels is not None:
+                if sel_idx_tensor is not None:
+                    sel_slab = slab_probs.index_select(1, sel_idx_tensor)
+                    probs_full[:, bz0 + z0 : bz0 + z1, by0:by1, bx0:bx1] = (
+                        sel_slab.permute(1, 0, 2, 3).cpu().numpy()
+                    )
+            else:
+                probs_full[:, bz0 + z0 : bz0 + z1, by0:by1, bx0:bx1] = (
+                    slab_probs.permute(1, 0, 2, 3).cpu().numpy()
+                )
         else:
             slab_seg = slab_yx.argmax(dim=1)
 
@@ -634,9 +767,12 @@ def predict_siam_canonical_zyx(
     folds: tuple[int, ...],
     device: torch.device,
     return_probabilities: bool = False,
+    probability_labels: Sequence[int] | None = None,
     tile_step_size: float = 0.5,
     crop_foreground: bool = False,
     crop_margin_mm: float = 16.0,
+    dynamic_tile_size: bool = False,
+    channels_last: bool = True,
     precision: str = "auto",
     configuration: str = "3d_fullres",
     verbose: bool = False,
@@ -654,18 +790,40 @@ def predict_siam_canonical_zyx(
     -------
     dict
         ``segmentation`` (``(Z, Y, X)`` uint8/uint16), ``probabilities`` (optional
-        ``(num_classes, Z, Y, X)`` float32), ``labels`` (sorted label dict),
-        ``num_tiles`` (number of sliding-window tiles evaluated), and ``active_bbox``.
+        ``(num_classes_or_selected, Z, Y, X)`` float32), ``selected_probabilities``
+        (optional ``dict[int, np.ndarray]`` when ``probability_labels`` is set),
+        ``labels`` (sorted label dict), ``num_tiles``, ``tile_size``, and ``active_bbox``.
     """
-    use_autocast, amp_dtype, accum_dtype = resolve_siam_precision(device, precision)
-    plans, dataset_json, models = get_cached_siam_bundle(
-        model_folder, folds, device=device, configuration=configuration
+    raw_prob_labels = _validate_probability_labels(probability_labels)
+    use_autocast, amp_dtype, accum_dtype = resolve_siam_precision(
+        device, precision, fast=bool(dynamic_tile_size)
     )
+    model_dtype = amp_dtype if amp_dtype in (torch.float16, torch.bfloat16) else torch.float32
+    plans, dataset_json, models = get_cached_siam_bundle(
+        model_folder,
+        folds,
+        device=device,
+        configuration=configuration,
+        model_dtype=model_dtype,
+        channels_last=channels_last,
+    )
+    num_classes = len(dataset_json["labels"])
+    validated_prob_labels = _validate_probability_labels(raw_prob_labels, num_classes=num_classes)
+    unique_prob_labels = (
+        tuple(dict.fromkeys(validated_prob_labels)) if validated_prob_labels is not None else None
+    )
+
     config = plans["configurations"][configuration]
     transpose_forward = [int(i) for i in plans.get("transpose_forward", [0, 1, 2])]
     transpose_backward = [int(i) for i in plans.get("transpose_backward", [0, 1, 2])]
 
-    data_tf = np.ascontiguousarray(data_czyx.transpose([0, *[i + 1 for i in transpose_forward]]), dtype=np.float32)
+    if transpose_forward == [0, 1, 2]:
+        data_tf = np.ascontiguousarray(data_czyx, dtype=np.float32)
+    else:
+        data_tf = np.ascontiguousarray(
+            data_czyx.transpose([0, *[i + 1 for i in transpose_forward]]),
+            dtype=np.float32,
+        )
     orig_spacing = [float(spacing_zyx[i]) for i in transpose_forward]
     shape_before_cropping = (int(data_tf.shape[1]), int(data_tf.shape[2]), int(data_tf.shape[3]))
 
@@ -757,17 +915,27 @@ def predict_siam_canonical_zyx(
         else:
             patch_size = (1, raw_patch[0], raw_patch[1])
 
-        padded, unpad_slices = _pad_to_min_shape_on_device(resampled, patch_size)
+        stride_divisors = compute_unet_stride_divisors(plans, configuration=configuration)
+        tile_size = compute_effective_tile_size(
+            patch_size=patch_size,
+            resampled_shape=resampled_shape,
+            stride_divisors=stride_divisors,
+            dynamic_tile_size=bool(dynamic_tile_size),
+        )
+
+        padded, unpad_slices = _pad_to_min_shape_on_device(resampled, tile_size)
         del resampled
+        if model_dtype != torch.float32:
+            padded = padded.to(dtype=model_dtype)
         padded_shape = (int(padded.shape[1]), int(padded.shape[2]), int(padded.shape[3]))
 
-        steps = compute_steps_for_sliding_window(padded_shape, patch_size, tile_step_size)
+        steps = compute_steps_for_sliding_window(padded_shape, tile_size, tile_step_size)
         slicers = [
             (
                 slice(None),
-                slice(sz, sz + patch_size[0]),
-                slice(sy, sy + patch_size[1]),
-                slice(sx, sx + patch_size[2]),
+                slice(sz, sz + tile_size[0]),
+                slice(sy, sy + tile_size[1]),
+                slice(sx, sx + tile_size[2]),
             )
             for sz in steps[0]
             for sy in steps[1]
@@ -777,12 +945,11 @@ def predict_siam_canonical_zyx(
         if verbose:
             print(
                 f"SIAM native inference: crop={crop_shape} -> grid={resampled_shape} "
-                f"(padded={padded_shape}), tiles={num_tiles}, folds={len(models)}, "
-                f"device={device}, accum_dtype={accum_dtype}"
+                f"(padded={padded_shape}, tile={tile_size}), tiles={num_tiles}, folds={len(models)}, "
+                f"device={device}, model_dtype={model_dtype}, accum_dtype={accum_dtype}"
             )
 
-        num_classes = len(dataset_json["labels"])
-        gaussian = get_cached_gaussian(patch_size, device=device, dtype=accum_dtype)
+        gaussian = get_cached_gaussian(tile_size, device=device, dtype=accum_dtype)
         accum_logits = torch.zeros((num_classes, *padded_shape), device=device, dtype=accum_dtype)
         weight_sum = torch.zeros(padded_shape, device=device, dtype=accum_dtype)
 
@@ -791,10 +958,14 @@ def predict_siam_canonical_zyx(
             if use_autocast
             else nullcontext()
         )
+        is_3d_model = any(isinstance(mod, torch.nn.Conv3d) for mod in models[0].modules())
+        use_cl_input = bool(channels_last and is_3d_model)
         num_models = len(models)
         with amp_ctx:
             for sl in slicers:
                 patch = padded[sl][None]
+                if use_cl_input:
+                    patch = patch.contiguous(memory_format=torch.channels_last_3d)
                 tile_pred = models[0](patch)[0]
                 if num_models > 1:
                     tile_sum = tile_pred.to(torch.float32)
@@ -829,23 +1000,46 @@ def predict_siam_canonical_zyx(
             current_spacing=target_spacing,
             target_spacing=orig_spacing,
             prob_kwargs=prob_res_kwargs,
-            return_probabilities=return_probabilities,
+            return_probabilities=bool(return_probabilities),
+            probability_labels=unique_prob_labels,
         )
         del unpadded_logits, accum_logits
 
-    seg_zyx = np.ascontiguousarray(seg_tf.transpose(transpose_backward))
+    if transpose_backward == [0, 1, 2]:
+        seg_zyx = np.ascontiguousarray(seg_tf)
+    else:
+        seg_zyx = np.ascontiguousarray(seg_tf.transpose(transpose_backward))
+
     probs_zyx: np.ndarray | None = None
-    if return_probabilities and probs_tf is not None:
-        probs_zyx = np.ascontiguousarray(
-            probs_tf.transpose([0, *[i + 1 for i in transpose_backward]])
-        )
+    selected_probabilities: dict[int, np.ndarray] | None = None
+    if probs_tf is not None:
+        if transpose_backward == [0, 1, 2]:
+            probs_oriented = np.ascontiguousarray(probs_tf)
+        else:
+            probs_oriented = np.ascontiguousarray(
+                probs_tf.transpose([0, *[i + 1 for i in transpose_backward]])
+            )
+        if unique_prob_labels is not None and validated_prob_labels is not None:
+            unique_map = {lbl: probs_oriented[idx] for idx, lbl in enumerate(unique_prob_labels)}
+            selected_probabilities = {lbl: unique_map[lbl] for lbl in validated_prob_labels}
+            if return_probabilities:
+                if len(validated_prob_labels) > 0:
+                    probs_zyx = np.stack([unique_map[lbl] for lbl in validated_prob_labels], axis=0)
+                else:
+                    probs_zyx = np.zeros((0, *seg_zyx.shape), dtype=np.float32)
+        elif return_probabilities:
+            probs_zyx = probs_oriented
 
     labels = dataset_json["labels"]
     sorted_labels = dict(sorted(labels.items(), key=lambda item: item[1]))
-    return {
+    out_dict: dict[str, Any] = {
         "segmentation": seg_zyx,
         "probabilities": probs_zyx,
         "labels": sorted_labels,
         "num_tiles": num_tiles,
+        "tile_size": tile_size,
         "active_bbox": active_bbox,
     }
+    if selected_probabilities is not None:
+        out_dict["selected_probabilities"] = selected_probabilities
+    return out_dict

@@ -96,8 +96,15 @@ def image_to_canonical_zyx(
     inv_perm_from_zyx = tuple(int(ax) for ax in np.argsort(perm_to_zyx))
     zyx_spacing = tuple(float(zooms[ax]) for ax in perm_to_zyx)
 
-    flip_slices = tuple(slice(None, None, -1) if flip else slice(None) for flip in flips)
-    canonical_zyx = np.ascontiguousarray(native[flip_slices].transpose(perm_to_zyx)[None], dtype=np.float32)
+    if flips == (False, False, False) and perm_to_zyx == (0, 1, 2):
+        canonical_zyx = np.ascontiguousarray(native, dtype=np.float32)[None]
+    else:
+        view = native if flips == (False, False, False) else native[
+            tuple(slice(None, None, -1) if flip else slice(None) for flip in flips)
+        ]
+        if perm_to_zyx != (0, 1, 2):
+            view = view.transpose(perm_to_zyx)
+        canonical_zyx = np.ascontiguousarray(view, dtype=np.float32)[None]
     transform = SiamCanonicalTransform(
         flip_axes=flips,  # type: ignore[arg-type]
         perm_to_zyx=perm_to_zyx,  # type: ignore[arg-type]
@@ -116,8 +123,12 @@ def canonical_zyx_to_native_array(
     arr = np.asarray(zyx_array)
     if arr.ndim != 3:
         raise ValueError(f"Expected 3-D (Z, Y, X) array, got shape {arr.shape}.")
-    flip_slices = tuple(slice(None, None, -1) if flip else slice(None) for flip in transform.flip_axes)
-    restored = arr.transpose(transform.inv_perm_from_zyx)[flip_slices]
+    if transform.perm_to_zyx == (0, 1, 2) and transform.flip_axes == (False, False, False):
+        return np.ascontiguousarray(arr)
+    restored = arr if transform.inv_perm_from_zyx == (0, 1, 2) else arr.transpose(transform.inv_perm_from_zyx)
+    if transform.flip_axes != (False, False, False):
+        flip_slices = tuple(slice(None, None, -1) if flip else slice(None) for flip in transform.flip_axes)
+        restored = restored[flip_slices]
     return np.ascontiguousarray(restored)
 
 

@@ -177,6 +177,12 @@ at::Tensor bspline_eval_points_3d_cpu(
     bool closed_x, bool closed_y, bool closed_z);
 
 // ============================================================================
+// 6. SIAM Cubic B-Spline Causal + Anticausal IIR Prefilter (CPU)
+// ============================================================================
+at::Tensor siam_bspline_prefilter_axis_cpu(at::Tensor tensor, int64_t axis);
+at::Tensor siam_bspline_prefilter_3d_cpu(at::Tensor tensor, std::vector<int64_t> axes);
+
+// ============================================================================
 // Apple Metal MPS Declarations (macOS)
 // ============================================================================
 #if defined(ANTSTORCH_WITH_MPS)

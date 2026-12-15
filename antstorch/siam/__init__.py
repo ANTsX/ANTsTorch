@@ -1,10 +1,12 @@
 """Native pure-PyTorch SIAM segmentation engine for ANTsTorch."""
 
+from .bridge import siam_brain_and_priors
 from .distill import (
     augment_domain_randomized_patch,
     build_slim_siam_student,
     distill_siam_student,
     export_siam_student_bundle,
+    initialize_slim_student_from_teacher,
     make_slim_siam_plans,
     siam_distillation_loss,
 )
@@ -18,6 +20,8 @@ from .geometry import (
     image_to_canonical_zyx,
 )
 from .network import (
+    BasicBlockD,
+    BottleneckD,
     PlainConvUNet,
     ResidualEncoderUNet,
     build_siam_network_from_plans,
@@ -26,8 +30,10 @@ from .network import (
 from .predictor import (
     atomic_file_lock,
     clear_siam_cache,
+    compute_effective_tile_size,
     compute_new_shape,
     compute_steps_for_sliding_window,
+    compute_unet_stride_divisors,
     determine_do_sep_z_and_axis,
     get_cached_gaussian,
     get_cached_siam_bundle,
@@ -38,6 +44,8 @@ from .predictor import (
 )
 
 __all__ = [
+    "BasicBlockD",
+    "BottleneckD",
     "PlainConvUNet",
     "ResidualEncoderUNet",
     "SiamCanonicalTransform",
@@ -48,10 +56,12 @@ __all__ = [
     "canonical_zyx_to_native_array",
     "canonical_zyx_to_native_image",
     "clear_siam_cache",
+    "compute_effective_tile_size",
     "compute_head_foreground_bbox",
     "compute_new_shape",
     "compute_ras_io_orientation",
     "compute_steps_for_sliding_window",
+    "compute_unet_stride_divisors",
     "determine_do_sep_z_and_axis",
     "distill_siam_student",
     "export_siam_student_bundle",
@@ -60,10 +70,12 @@ __all__ = [
     "get_nonzero_bbox",
     "get_siam_cache_stats",
     "image_to_canonical_zyx",
+    "initialize_slim_student_from_teacher",
     "load_siam_checkpoint_weights",
     "make_slim_siam_plans",
     "predict_siam_canonical_zyx",
     "resample_data_on_device",
     "resolve_siam_precision",
+    "siam_brain_and_priors",
     "siam_distillation_loss",
 ]

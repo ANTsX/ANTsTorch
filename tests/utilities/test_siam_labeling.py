@@ -119,9 +119,11 @@ def test_native_geometry_and_probability_order(
         folds,
         device,
         return_probabilities=False,
+        probability_labels=None,
         tile_step_size=0.5,
         crop_foreground=False,
         crop_margin_mm=16.0,
+        dynamic_tile_size=False,
         precision="auto",
         verbose=False,
     ):
@@ -288,9 +290,11 @@ def mock_predictor(monkeypatch, tmp_path, folds=(0, 1, 2, 3, 4)):
         folds,
         device,
         return_probabilities=False,
+        probability_labels=None,
         tile_step_size=0.5,
         crop_foreground=False,
         crop_margin_mm=16.0,
+        dynamic_tile_size=False,
         precision="auto",
         verbose=False,
     ):
@@ -298,6 +302,7 @@ def mock_predictor(monkeypatch, tmp_path, folds=(0, 1, 2, 3, 4)):
         calls["spacing"] = spacing_zyx
         calls["tile_step_size"] = tile_step_size
         calls["crop_foreground"] = crop_foreground
+        calls["dynamic_tile_size"] = dynamic_tile_size
         seg = data_czyx[0].astype(np.uint8)
         return {
             "segmentation": seg,
@@ -402,6 +407,11 @@ def test_too_many_folds(monkeypatch, tmp_path):
         {"crop_foreground": "yes"},
         {"fast": 1},
         {"precision": "int8"},
+        {"model": "v9.9"},
+        {"model": "fast_student"},
+        {"model": 123},
+        {"probability_labels": "GM"},
+        {"probability_labels": (-1,)},
     ],
 )
 def test_reject_invalid_options_before_resolving_model(monkeypatch, kwargs):
@@ -411,3 +421,31 @@ def test_reject_invalid_options_before_resolving_model(monkeypatch, kwargs):
     with pytest.raises(ValueError):
         siam.siam_labeling(image, device="cpu", **kwargs)
     get_model.assert_not_called()
+
+
+def test_fast_mode_defaults_dynamic_tile_size_and_overrides(monkeypatch, tmp_path):
+    calls = mock_predictor(monkeypatch, tmp_path, folds=(0, 1, 2, 3, 4))
+
+    near_iso = ants.from_numpy(
+        (np.arange(64).reshape(4, 4, 4) % 18).astype(np.float32),
+        spacing=(0.95, 1.0, 0.9),
+    )
+    siam.siam_labeling(near_iso, fast=True, device="cpu")
+    assert calls["use_folds"] == (0,)
+    assert calls["tile_step_size"] == 0.75
+    assert calls["crop_foreground"] is True
+    assert calls["dynamic_tile_size"] is True
+    assert calls["spacing"] == (0.75, 0.75, 0.75)
+
+    # Explicit overrides on fast=True are respected
+    siam.siam_labeling(
+        near_iso,
+        fast=True,
+        crop_foreground=False,
+        tile_step_size=0.5,
+        voxel_size=1.0,
+        device="cpu",
+    )
+    assert calls["tile_step_size"] == 0.5
+    assert calls["crop_foreground"] is False
+    assert calls["spacing"] == (1.0, 1.0, 1.0)

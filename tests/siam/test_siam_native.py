@@ -662,3 +662,396 @@ def test_exact_forward_logit_and_segmentation_parity_against_nnunetv2(
     )
     np.testing.assert_allclose(our_probs, ref_probs_native, atol=2e-5)
     clear_siam_cache()
+
+
+def test_dynamic_stride_tile_shrinking_and_siam_v03_divisors(tmp_path):
+    from antstorch.siam import compute_effective_tile_size, compute_unet_stride_divisors
+
+    plans, dataset_json = _make_plans(
+        arch_type="ResidualEncoderUNet",
+        features_per_stage=[4, 8, 8, 8, 8, 8, 8],
+        patch_size=[256, 256, 192],
+    )
+    plans["configurations"]["3d_fullres"]["architecture"]["arch_kwargs"]["strides"] = [
+        [1, 1, 1],
+        [2, 2, 2],
+        [2, 2, 2],
+        [2, 2, 2],
+        [2, 2, 2],
+        [2, 2, 2],
+        [2, 2, 1],
+    ]
+    divisors = compute_unet_stride_divisors(plans, configuration="3d_fullres")
+    assert divisors == (64, 64, 32)
+
+    assert compute_effective_tile_size(
+        (256, 256, 192), (180, 192, 150), divisors, dynamic_tile_size=True
+    ) == (192, 192, 160)
+    assert compute_effective_tile_size(
+        (256, 256, 192), (192, 224, 160), divisors, dynamic_tile_size=True
+    ) == (192, 256, 160)
+    assert compute_effective_tile_size(
+        (256, 256, 192), (180, 192, 150), divisors, dynamic_tile_size=False
+    ) == (256, 256, 192)
+    # Tiny crop < (64, 64, 32) avoids degenerate (1, 1, 1) InstanceNorm3d bottleneck by bumping smallest divisor axis
+    assert compute_effective_tile_size(
+        (256, 256, 192), (16, 16, 16), divisors, dynamic_tile_size=True
+    ) == (64, 64, 64)
+
+    # End-to-end shrunk tile pass on smaller (32, 32, 24) patch with (8, 8, 4) stride divisor
+    clear_siam_cache()
+    small_plans, small_ds = _make_plans(
+        arch_type="ResidualEncoderUNet",
+        features_per_stage=[4, 8, 12, 16],
+        patch_size=[32, 32, 24],
+        spacing=[1.0, 1.0, 1.0],
+    )
+    small_plans["configurations"]["3d_fullres"]["architecture"]["arch_kwargs"]["strides"] = [
+        [1, 1, 1],
+        [2, 2, 2],
+        [2, 2, 2],
+        [2, 2, 1],
+    ]
+    assert compute_unet_stride_divisors(small_plans) == (8, 8, 4)
+    bundle = _write_bundle(tmp_path / "dyn_tile", small_plans, small_ds, folds=(0,))
+
+    data = np.random.default_rng(19).normal(size=(1, 15, 22, 17)).astype(np.float32)
+    res_dyn = predict_siam_canonical_zyx(
+        data_czyx=data,
+        spacing_zyx=(1.0, 1.0, 1.0),
+        model_folder=bundle,
+        folds=(0,),
+        device=torch.device("cpu"),
+        dynamic_tile_size=True,
+    )
+    assert res_dyn["tile_size"] == (16, 24, 20)
+    assert res_dyn["num_tiles"] == 1
+    assert res_dyn["segmentation"].shape == (15, 22, 17)
+    clear_siam_cache()
+
+
+def test_channels_last_3d_fp16_and_bf16_bundle_caching_and_bottleneck_inplace(tmp_path):
+    from antstorch.siam import BottleneckD, get_cached_siam_bundle
+
+    clear_siam_cache()
+    for arch_type in ("PlainConvUNet", "ResidualEncoderUNet"):
+        for norm_name in ("torch.nn.InstanceNorm3d", "torch.nn.BatchNorm3d"):
+            plans, dataset_json = _make_plans(
+                arch_type=arch_type,
+                features_per_stage=[4, 8, 16],
+                patch_size=[8, 8, 8],
+            )
+            plans["configurations"]["3d_fullres"]["architecture"]["arch_kwargs"]["norm_op"] = norm_name
+            b_dir = _write_bundle(tmp_path / f"{arch_type}_{norm_name.split('.')[-1]}", plans, dataset_json, folds=(0,))
+
+            for dt in (torch.float32, torch.bfloat16, torch.float16):
+                _, _, models = get_cached_siam_bundle(
+                    b_dir,
+                    folds=(0,),
+                    device=torch.device("cpu"),
+                    model_dtype=dt,
+                    channels_last=True,
+                )
+                net = models[0]
+                conv_weights = [m.weight for m in net.modules() if isinstance(m, torch.nn.Conv3d)]
+                assert conv_weights and all(w.dtype == dt for w in conv_weights)
+                assert all(w.is_contiguous(memory_format=torch.channels_last_3d) for w in conv_weights)
+
+                probe = torch.randn(1, 1, 8, 8, 8, dtype=dt).contiguous(memory_format=torch.channels_last_3d)
+                with torch.inference_mode():
+                    out = net(probe)
+                assert out.shape == (1, 18, 8, 8, 8)
+                assert bool(torch.isfinite(out).all().item())
+
+    # End-to-end CPU bf16 inference via siam_labeling
+    plans_bf, ds_bf = _make_plans(arch_type="ResidualEncoderUNet", features_per_stage=[4, 8, 16], patch_size=[8, 8, 8])
+    bf_dir = _write_bundle(tmp_path / "bf16_e2e", plans_bf, ds_bf, folds=(0,))
+    img = ants.from_numpy(np.random.default_rng(12).normal(size=(8, 8, 8)).astype(np.float32), spacing=(0.75, 0.75, 0.75))
+    bf_out = siam_labeling(img, model_folder=bf_dir, precision="bf16", device="cpu", return_probability_images=True)
+    probs = np.stack([p.numpy() for p in bf_out["probability_images"]])
+    assert np.isfinite(probs).all()
+    np.testing.assert_allclose(probs.sum(axis=0), 1.0, atol=1e-4)
+
+    # BottleneckD inference (in-place add_) and autograd backward safety
+    btl_net = ResidualEncoderUNet(
+        input_channels=1,
+        n_stages=3,
+        features_per_stage=[8, 16, 32],
+        conv_op="torch.nn.Conv3d",
+        kernel_sizes=[[3, 3, 3]] * 3,
+        strides=[[1, 1, 1], [2, 2, 2], [2, 2, 2]],
+        n_blocks_per_stage=[1, 2, 2],
+        num_classes=18,
+        n_conv_per_stage_decoder=[1, 1],
+        conv_bias=True,
+        norm_op="torch.nn.InstanceNorm3d",
+        norm_op_kwargs={"eps": 1e-5, "affine": True},
+        nonlin="torch.nn.LeakyReLU",
+        block=BottleneckD,
+        bottleneck_channels=[4, 8, 16],
+    )
+    x_train = torch.randn(1, 1, 8, 8, 8, requires_grad=True)
+    loss = btl_net(x_train).square().mean()
+    loss.backward()
+    assert x_train.grad is not None and bool(torch.isfinite(x_train.grad).all().item())
+    btl_net.eval()
+    with torch.inference_mode():
+        y_eval = btl_net(torch.randn(1, 1, 8, 8, 8))
+    assert y_eval.shape == (1, 18, 8, 8, 8)
+    clear_siam_cache()
+
+
+def test_selected_probability_labels_and_zero_copy_identity_transpose(tmp_path):
+    from antstorch.siam import canonical_zyx_to_native_array
+
+    clear_siam_cache()
+    # Direction where native (I, J, K) maps directly to canonical (Z, Y, X) with perm=(0,1,2) and flips=(False,False,False):
+    # canonical RAS (X, Y, Z) corresponds to ZYX=(0,1,2) when I->Z (+LPS_z), J->Y (-LPS_y), K->X (-LPS_x).
+    dir_zyx = np.array([[0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    raw = np.ascontiguousarray(np.arange(6 * 7 * 8, dtype=np.float32).reshape(6, 7, 8) + 1.0)
+    img_zyx = ants.from_numpy(raw, spacing=(1.0, 1.0, 1.0), direction=dir_zyx)
+    czyx, tx = image_to_canonical_zyx(img_zyx, array=raw)
+    assert tx.perm_to_zyx == (0, 1, 2)
+    assert tx.flip_axes == (False, False, False)
+    assert np.shares_memory(czyx, raw)
+    back_arr = canonical_zyx_to_native_array(czyx[0], tx)
+    assert np.shares_memory(back_arr, raw)
+
+    plans, dataset_json = _make_plans(features_per_stage=[4, 8, 16], patch_size=[8, 8, 8], spacing=[1.0, 1.0, 1.0])
+    bundle = _write_bundle(tmp_path / "prob_labels", plans, dataset_json, folds=(0,))
+
+    rng = np.random.default_rng(314)
+    vol = np.abs(rng.normal(1.0, 0.2, size=(24, 24, 24))).astype(np.float32) + 0.1
+    vol[6:18, 6:18, 6:18] = rng.normal(150.0, 30.0, size=(12, 12, 12)).astype(np.float32)
+    head_img = ants.from_numpy(vol, spacing=(1.0, 1.0, 1.0))
+
+    full_res = siam_labeling(
+        head_img,
+        return_probability_images=True,
+        crop_foreground=True,
+        crop_margin_mm=2.0,
+        model_folder=bundle,
+        device="cpu",
+    )
+    wanted = (0, 1, 2, 3, 4, 13, 14, 17)
+    sel_only = siam_labeling(
+        head_img,
+        return_probability_images=False,
+        probability_labels=wanted,
+        crop_foreground=True,
+        crop_margin_mm=2.0,
+        model_folder=bundle,
+        device="cpu",
+    )
+    assert "probability_images" not in sel_only
+    assert tuple(sel_only["selected_probability_images"].keys()) == wanted
+    np.testing.assert_array_equal(
+        sel_only["segmentation_image"].numpy(),
+        full_res["segmentation_image"].numpy(),
+    )
+    for lbl in wanted:
+        np.testing.assert_allclose(
+            sel_only["selected_probability_images"][lbl].numpy(),
+            full_res["probability_images"][lbl].numpy(),
+            atol=1e-6,
+            rtol=0.0,
+        )
+
+    sel_both = siam_labeling(
+        head_img,
+        return_probability_images=True,
+        probability_labels=(17, 1, 13),
+        crop_foreground=True,
+        crop_margin_mm=2.0,
+        model_folder=bundle,
+        device="cpu",
+    )
+    assert len(sel_both["probability_images"]) == 3
+    for idx, lbl in enumerate((17, 1, 13)):
+        np.testing.assert_array_equal(
+            sel_both["probability_images"][idx].numpy(),
+            sel_both["selected_probability_images"][lbl].numpy(),
+        )
+
+    for bad_labels in ((18,), (-1,), "1,2", (True,)):
+        with pytest.raises(ValueError):
+            siam_labeling(head_img, probability_labels=bad_labels, model_folder=bundle, device="cpu")  # type: ignore[arg-type]
+    clear_siam_cache()
+
+
+def test_cpp_aot_bspline_prefilter_parity_and_pure_torch_fallback(monkeypatch):
+    from antstorch._aot import get_aot_ext
+    from antstorch.siam.predictor import _bspline_prefilter_axis, _bspline_prefilter_axis_torch
+
+    ext = get_aot_ext()
+    assert ext is not None
+    assert hasattr(ext, "siam_bspline_prefilter_axis_cpu")
+    assert hasattr(ext, "siam_bspline_prefilter_3d_cpu")
+
+    rng = torch.Generator(device="cpu").manual_seed(20261215)
+    x = torch.randn((2, 29, 35, 41), generator=rng, dtype=torch.float32)
+    for axis in (0, 1, 2, 3):
+        ref = _bspline_prefilter_axis_torch(x, axis)
+        cpp = _bspline_prefilter_axis(x, axis)
+        assert float((ref - cpp).abs().max().item()) < 1e-5
+
+    ref_3d = x
+    for axis in (1, 2, 3):
+        ref_3d = _bspline_prefilter_axis_torch(ref_3d, axis)
+    cpp_3d = ext.siam_bspline_prefilter_3d_cpu(x, [1, 2, 3])
+    assert float((ref_3d - cpp_3d).abs().max().item()) < 1e-5
+
+    # Length-1 edge case
+    singleton = torch.randn((1, 1, 9, 7), generator=rng, dtype=torch.float32)
+    assert torch.equal(ext.siam_bspline_prefilter_axis_cpu(singleton, 1), singleton)
+
+    # Fallback path when custom kernels are disabled via environment variable
+    monkeypatch.setenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", "1")
+    out_fb = resample_data_on_device(
+        x, new_shape=(20, 24, 28), current_spacing=(1.0, 1.0, 1.0), new_spacing=(1.4, 1.4, 1.4), order=3
+    )
+    monkeypatch.delenv("ANTSTORCH_DISABLE_CUSTOM_KERNELS", raising=False)
+    out_aot = resample_data_on_device(
+        x, new_shape=(20, 24, 28), current_spacing=(1.0, 1.0, 1.0), new_spacing=(1.4, 1.4, 1.4), order=3
+    )
+    assert float((out_fb - out_aot).abs().max().item()) < 1e-5
+
+
+def test_siam_brain_and_priors_dura_stripping_anomaly_routing_and_socrates_integration():
+    import antstorch
+    from antstorch.siam import siam_brain_and_priors
+
+    assert antstorch.siam_brain_and_priors is siam_brain_and_priors
+    assert antstorch.utilities.siam_brain_and_priors is siam_brain_and_priors
+
+    shape = (26, 26, 26)
+    zz, yy, xx = np.ogrid[:26, :26, :26]
+    dist = np.sqrt((zz - 13.0) ** 2 + (yy - 13.0) ** 2 + (xx - 13.0) ** 2)
+
+    probs = np.zeros((18, *shape), dtype=np.float32)
+    # Concentric brain anatomy + WMH lesion inside WM + exterior dura/vessel shell + internal ventricular hole + disconnected noise island
+    vent_mask = dist <= 2.2
+    wmh_mask = (zz >= 12) & (zz <= 14) & (yy >= 18) & (yy <= 19) & (xx >= 12) & (xx <= 14)
+    deep_gm_mask = (dist > 2.2) & (dist <= 4.0) & (~wmh_mask)
+    wm_mask = (dist > 4.0) & (dist <= 7.0) & (~wmh_mask)
+    gm_mask = (dist > 7.0) & (dist <= 9.5)
+    sulcal_csf_mask = (dist > 9.5) & (dist <= 10.5)
+    dura_shell_mask = (dist > 9.0) & (dist <= 10.8) & (zz >= 18)  # superior dural/sinus cap overlapping outer rim
+    skull_mask = (dist > 10.8) & (dist <= 12.2)
+    island_mask = (zz <= 2) & (yy <= 2) & (xx <= 2)
+
+    probs[4][vent_mask] = 0.35  # deliberately < 0.50 with background 0.65 to verify 3D hole-filling!
+    probs[0][vent_mask] = 0.65
+    probs[6][deep_gm_mask] = 0.55
+    probs[12][deep_gm_mask] = 0.35
+    probs[2][deep_gm_mask] = 0.10
+    probs[2][wm_mask] = 0.90
+    probs[1][wm_mask] = 0.10
+    probs[17][wmh_mask] = 0.85  # WMH / T1 hypointensity anomaly
+    probs[2][wmh_mask] = 0.15
+    probs[1][gm_mask] = 0.88
+    probs[3][gm_mask] = 0.12
+    probs[3][sulcal_csf_mask] = 0.80
+    probs[0][sulcal_csf_mask] = 0.20
+
+    # Override superior dural/vascular cap (Dura=13 + vascular=14 = 0.78 > 0.50)
+    probs[:, dura_shell_mask] = 0.0
+    probs[13][dura_shell_mask] = 0.48
+    probs[14][dura_shell_mask] = 0.30
+    probs[1][dura_shell_mask] = 0.22
+
+    probs[:, skull_mask] = 0.0
+    probs[15][skull_mask] = 0.70
+    probs[16][skull_mask] = 0.30
+
+    probs[:, island_mask] = 0.0
+    probs[1][island_mask] = 0.95
+    probs[0][island_mask] = 0.05
+
+    assigned = probs.sum(axis=0)
+    outside = assigned == 0.0
+    probs[0][outside] = 1.0
+    probs /= probs.sum(axis=0, keepdims=True)
+
+    # Construct synthetic T1w intensities matching tissue classes (with dark WMH inside WM)
+    t1 = np.full(shape, 10.0, dtype=np.float32)
+    t1[sulcal_csf_mask | vent_mask] = 35.0
+    t1[gm_mask] = 110.0
+    t1[deep_gm_mask] = 125.0
+    t1[wm_mask] = 185.0
+    t1[wmh_mask] = 105.0  # T1-hypointense lesion near GM intensity!
+    t1[dura_shell_mask] = 115.0  # Dura near GM intensity!
+    t1[skull_mask] = 240.0
+    rng = np.random.default_rng(909)
+    t1 += rng.normal(0.0, 3.0, size=shape).astype(np.float32)
+
+    direction = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    head_img = ants.from_numpy(t1, origin=(-12.0, 15.0, -8.0), spacing=(1.0, 1.0, 1.1), direction=direction)
+    seg_img = ants.from_numpy_like(probs.argmax(axis=0).astype(np.float32), head_img)
+    prob_imgs = [ants.from_numpy_like(probs[c], head_img) for c in range(18)]
+    siam_res = {"segmentation_image": seg_img, "probability_images": prob_imgs, "labels": {"background": 0}}
+
+    bridge = siam_brain_and_priors(head_img, siam_result=siam_res, dura_threshold=0.50, anomaly_to_wm=True)
+    bmask = bridge["brain_mask"].numpy()
+    assert set(np.unique(bmask)).issubset({0.0, 1.0})
+    # Dura/vessels, skull, and disconnected exterior island are strictly stripped (0.0)
+    assert np.all(bmask[dura_shell_mask] == 0.0)
+    assert np.all(bmask[skull_mask] == 0.0)
+    assert np.all(bmask[island_mask] == 0.0)
+    # Internal low-confidence ventricular cavity and WMH lesion are retained inside brain_mask (1.0)
+    assert np.all(bmask[vent_mask] == 1.0)
+    assert np.all(bmask[wmh_mask] == 1.0)
+
+    priors_np = np.stack([p.numpy() for p in bridge["priors"]], axis=0)
+    assert priors_np.shape == (6, *shape)
+    np.testing.assert_allclose(priors_np.sum(axis=0), 1.0, atol=1e-5)
+    # WMH routed into WM prior (index 2), zero WMH contamination in GM prior (index 1)
+    assert np.all(priors_np[2][wmh_mask] > 0.99)
+    assert np.all(priors_np[1][wmh_mask] == 0.0)
+    # Class-5 brain-stem prior is all-zero when brain_stem_prior=None
+    assert np.all(priors_np[4] == 0.0)
+    np.testing.assert_allclose(
+        bridge["dura_vessel_probability"].numpy()[dura_shell_mask], 0.78, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        bridge["anomaly_probability"].numpy()[wmh_mask], 0.85, atol=1e-5
+    )
+
+    # Target-grid resampling onto a different physical grid
+    target_grid = ants.resample_image(head_img, (1.2, 1.2, 1.3), use_voxels=False, interp_type=0)
+    resampled_bridge = siam_brain_and_priors(
+        head_img, siam_result=siam_res, target_image=target_grid, anomaly_to_wm=False
+    )
+    assert ants.image_physical_space_consistency(resampled_bridge["brain_mask"], target_grid)
+    assert all(ants.image_physical_space_consistency(p, target_grid) for p in resampled_bridge["priors"])
+    res_priors_np = np.stack([p.numpy() for p in resampled_bridge["priors"]], axis=0)
+    np.testing.assert_allclose(res_priors_np.sum(axis=0), 1.0, atol=1e-5)
+
+    # Direct integration with antstorch.atropos_socrates (both all-zero class-5 prior and explicit brain_stem_prior)
+    soc = antstorch.atropos_socrates(
+        head_img,
+        mask=bridge["brain_mask"],
+        priors=bridge["priors"],
+        partial_volume_pairs=((1, 2), (2, 3)),
+        prior_weight=0.35,
+        iterations=4,
+        device="cpu",
+    )
+    soc_post = np.stack([p.numpy() for p in soc["probability_images"]], axis=0)
+    assert np.isfinite(soc_post).all()
+    np.testing.assert_allclose(soc_post[:, bmask > 0.5].sum(axis=0), 1.0, atol=1e-4)
+    assert np.all(soc["segmentation_image"].numpy()[dura_shell_mask] == 0.0)
+
+    bs_prior = ants.from_numpy_like(((zz >= 9) & (zz <= 11) & (yy >= 12) & (yy <= 14) & (xx >= 12) & (xx <= 14)).astype(np.float32) * 0.8, head_img)
+    bridge_bs = siam_brain_and_priors(head_img, siam_result=siam_res, brain_stem_prior=bs_prior)
+    soc_bs = antstorch.atropos_socrates(
+        head_img,
+        mask=bridge_bs["brain_mask"],
+        priors=bridge_bs["priors"],
+        partial_volume_pairs=((1, 2), (2, 3)),
+        iterations=3,
+        device="cpu",
+    )
+    assert np.isfinite(soc_bs["parameters"]["means"]).all()
+    assert np.isfinite(soc_bs["parameters"]["variances"]).all()
+

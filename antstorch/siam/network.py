@@ -94,13 +94,38 @@ def _matching_convtransp(conv_op: type[nn.Module]) -> type[nn.Module]:
     raise ValueError(f"Unsupported convolution operator: {conv_op!r}")
 
 
+class _DtypeSafeAvgPool3d(nn.AvgPool3d):
+    """``nn.AvgPool3d`` that promotes ``fp16``/``bf16`` CPU inputs cleanly without altering state-dict keys."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type == "cpu" and x.dtype in (torch.float16, torch.bfloat16):
+            return super().forward(x.float()).to(x.dtype)
+        return super().forward(x)
+
+
+class _DtypeSafeAvgPool2d(nn.AvgPool2d):
+    """``nn.AvgPool2d`` that promotes ``fp16``/``bf16`` CPU inputs cleanly without altering state-dict keys."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type == "cpu" and x.dtype in (torch.float16, torch.bfloat16):
+            return super().forward(x.float()).to(x.dtype)
+        return super().forward(x)
+
+
 def _matching_pool_op(conv_op: type[nn.Module], pool_type: str) -> type[nn.Module]:
     dim = _conv_dim(conv_op)
     if pool_type == "avg":
-        return nn.AvgPool3d if dim == 3 else nn.AvgPool2d
+        return _DtypeSafeAvgPool3d if dim == 3 else _DtypeSafeAvgPool2d
     if pool_type == "max":
         return nn.MaxPool3d if dim == 3 else nn.MaxPool2d
     raise ValueError(f"Unsupported pool_type: {pool_type!r}")
+
+
+def _prepare_nonlin_kwargs(nonlin: type[nn.Module] | None, nonlin_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+    act_kwargs = {} if nonlin_kwargs is None else dict(nonlin_kwargs)
+    if nonlin in (nn.LeakyReLU, nn.ReLU) and "inplace" not in act_kwargs:
+        act_kwargs["inplace"] = True
+    return act_kwargs
 
 
 def _resolve_op(spec: Any, table: dict[str, type[nn.Module]], allow_none: bool = True) -> Any:
@@ -152,7 +177,7 @@ class ConvDropoutNormReLU(nn.Module):
 
         norm_kwargs = {} if norm_op_kwargs is None else dict(norm_op_kwargs)
         drop_kwargs = {} if dropout_op_kwargs is None else dict(dropout_op_kwargs)
-        act_kwargs = {} if nonlin_kwargs is None else dict(nonlin_kwargs)
+        act_kwargs = _prepare_nonlin_kwargs(nonlin, nonlin_kwargs)
 
         ops: list[nn.Module] = []
         self.conv = conv_op(
@@ -383,7 +408,7 @@ class BasicBlockD(nn.Module):
         stride_list = _to_tuple(conv_op, stride)
         self.stride = stride_list
         kernel_list = _to_tuple(conv_op, kernel_size)
-        act_kwargs = {} if nonlin_kwargs is None else dict(nonlin_kwargs)
+        act_kwargs = _prepare_nonlin_kwargs(nonlin, nonlin_kwargs)
 
         self.conv1 = ConvDropoutNormReLU(
             conv_op,
@@ -445,12 +470,124 @@ class BasicBlockD(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         residual = self.skip(x) if self.skip is not None else x
         out = self.conv2(self.conv1(x))
-        out = out + residual
+        if torch.is_grad_enabled() and (out.requires_grad or residual.requires_grad):
+            out = out + residual
+        else:
+            out.add_(residual)
         return self.nonlin2(out)
 
 
+class BottleneckD(nn.Module):
+    """ResNet-D bottleneck residual block matching ``BottleneckD``."""
+
+    def __init__(
+        self,
+        conv_op: type[nn.Module],
+        input_channels: int,
+        bottleneck_channels: int,
+        output_channels: int,
+        kernel_size: int | list[int] | tuple[int, ...],
+        stride: int | list[int] | tuple[int, ...],
+        conv_bias: bool = False,
+        norm_op: type[nn.Module] | None = None,
+        norm_op_kwargs: dict[str, Any] | None = None,
+        dropout_op: type[nn.Module] | None = None,
+        dropout_op_kwargs: dict[str, Any] | None = None,
+        nonlin: type[nn.Module] | None = None,
+        nonlin_kwargs: dict[str, Any] | None = None,
+    ):
+        super().__init__()
+        self.input_channels = int(input_channels)
+        self.bottleneck_channels = int(bottleneck_channels)
+        self.output_channels = int(output_channels)
+        stride_list = _to_tuple(conv_op, stride)
+        self.stride = stride_list
+        kernel_list = _to_tuple(conv_op, kernel_size)
+        act_kwargs = _prepare_nonlin_kwargs(nonlin, nonlin_kwargs)
+
+        self.conv1 = ConvDropoutNormReLU(
+            conv_op,
+            self.input_channels,
+            self.bottleneck_channels,
+            1,
+            1,
+            conv_bias,
+            norm_op,
+            norm_op_kwargs,
+            None,
+            None,
+            nonlin,
+            act_kwargs,
+        )
+        self.conv2 = ConvDropoutNormReLU(
+            conv_op,
+            self.bottleneck_channels,
+            self.bottleneck_channels,
+            kernel_list,
+            stride_list,
+            conv_bias,
+            norm_op,
+            norm_op_kwargs,
+            dropout_op,
+            dropout_op_kwargs,
+            nonlin,
+            act_kwargs,
+        )
+        self.conv3 = ConvDropoutNormReLU(
+            conv_op,
+            self.bottleneck_channels,
+            self.output_channels,
+            1,
+            1,
+            conv_bias,
+            norm_op,
+            norm_op_kwargs,
+            None,
+            None,
+            None,
+            None,
+        )
+        self.nonlin3 = nonlin(**act_kwargs) if nonlin is not None else nn.Identity()
+
+        has_stride = any(v != 1 for v in stride_list)
+        requires_projection = self.input_channels != self.output_channels
+        if has_stride or requires_projection:
+            ops: list[nn.Module] = []
+            if has_stride:
+                ops.append(_matching_pool_op(conv_op, "avg")(stride_list, stride_list))
+            if requires_projection:
+                ops.append(
+                    ConvDropoutNormReLU(
+                        conv_op,
+                        self.input_channels,
+                        self.output_channels,
+                        1,
+                        1,
+                        False,
+                        norm_op,
+                        norm_op_kwargs,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                )
+            self.skip: nn.Module | None = nn.Sequential(*ops)
+        else:
+            self.skip = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = self.skip(x) if self.skip is not None else x
+        out = self.conv3(self.conv2(self.conv1(x)))
+        if torch.is_grad_enabled() and (out.requires_grad or residual.requires_grad):
+            out = out + residual
+        else:
+            out.add_(residual)
+        return self.nonlin3(out)
+
+
 class StackedResidualBlocks(nn.Module):
-    """Sequence of ``BasicBlockD`` residual blocks matching ``StackedResidualBlocks``."""
+    """Sequence of ``BasicBlockD`` or ``BottleneckD`` residual blocks matching ``StackedResidualBlocks``."""
 
     def __init__(
         self,
@@ -467,6 +604,8 @@ class StackedResidualBlocks(nn.Module):
         dropout_op_kwargs: dict[str, Any] | None = None,
         nonlin: type[nn.Module] | None = None,
         nonlin_kwargs: dict[str, Any] | None = None,
+        block: type[nn.Module] = BasicBlockD,
+        bottleneck_channels: int | list[int] | tuple[int, ...] | None = None,
     ):
         super().__init__()
         if n_blocks < 1:
@@ -476,30 +615,21 @@ class StackedResidualBlocks(nn.Module):
             if not isinstance(output_channels, (tuple, list))
             else [int(c) for c in output_channels]
         )
-        blocks = [
-            BasicBlockD(
-                conv_op,
-                input_channels,
-                out_list[0],
-                kernel_size,
-                initial_stride,
-                conv_bias,
-                norm_op,
-                norm_op_kwargs,
-                dropout_op,
-                dropout_op_kwargs,
-                nonlin,
-                nonlin_kwargs,
-            )
-        ]
-        for idx in range(1, n_blocks):
-            blocks.append(
-                BasicBlockD(
+        if block is BottleneckD:
+            if bottleneck_channels is None:
+                btl_list = [max(1, c // 4) for c in out_list]
+            elif not isinstance(bottleneck_channels, (tuple, list)):
+                btl_list = [int(bottleneck_channels)] * n_blocks
+            else:
+                btl_list = [int(c) for c in bottleneck_channels]
+            blocks: list[nn.Module] = [
+                BottleneckD(
                     conv_op,
-                    out_list[idx - 1],
-                    out_list[idx],
+                    input_channels,
+                    btl_list[0],
+                    out_list[0],
                     kernel_size,
-                    1,
+                    initial_stride,
                     conv_bias,
                     norm_op,
                     norm_op_kwargs,
@@ -508,7 +638,59 @@ class StackedResidualBlocks(nn.Module):
                     nonlin,
                     nonlin_kwargs,
                 )
-            )
+            ]
+            for idx in range(1, n_blocks):
+                blocks.append(
+                    BottleneckD(
+                        conv_op,
+                        out_list[idx - 1],
+                        btl_list[idx],
+                        out_list[idx],
+                        kernel_size,
+                        1,
+                        conv_bias,
+                        norm_op,
+                        norm_op_kwargs,
+                        dropout_op,
+                        dropout_op_kwargs,
+                        nonlin,
+                        nonlin_kwargs,
+                    )
+                )
+        else:
+            blocks = [
+                BasicBlockD(
+                    conv_op,
+                    input_channels,
+                    out_list[0],
+                    kernel_size,
+                    initial_stride,
+                    conv_bias,
+                    norm_op,
+                    norm_op_kwargs,
+                    dropout_op,
+                    dropout_op_kwargs,
+                    nonlin,
+                    nonlin_kwargs,
+                )
+            ]
+            for idx in range(1, n_blocks):
+                blocks.append(
+                    BasicBlockD(
+                        conv_op,
+                        out_list[idx - 1],
+                        out_list[idx],
+                        kernel_size,
+                        1,
+                        conv_bias,
+                        norm_op,
+                        norm_op_kwargs,
+                        dropout_op,
+                        dropout_op_kwargs,
+                        nonlin,
+                        nonlin_kwargs,
+                    )
+                )
         self.blocks = nn.Sequential(*blocks)
         self.initial_stride = _to_tuple(conv_op, initial_stride)
         self.output_channels = out_list[-1]
@@ -540,6 +722,8 @@ class ResidualEncoder(nn.Module):
         disable_default_stem: bool = False,
         stem_channels: int | None = None,
         pool_type: str = "conv",
+        block: type[nn.Module] = BasicBlockD,
+        bottleneck_channels: int | list[int] | tuple[int, ...] | None = None,
     ):
         super().__init__()
         kernels = [kernel_sizes] * n_stages if isinstance(kernel_sizes, int) else list(kernel_sizes)
@@ -554,8 +738,14 @@ class ResidualEncoder(nn.Module):
             else [int(n) for n in n_blocks_per_stage]
         )
         stride_list = [strides] * n_stages if isinstance(strides, int) else list(strides)
+        if bottleneck_channels is None:
+            btl_per_stage: list[int | None] = [None] * n_stages
+        elif isinstance(bottleneck_channels, int):
+            btl_per_stage = [int(bottleneck_channels)] * n_stages
+        else:
+            btl_per_stage = [None if b is None else int(b) for b in bottleneck_channels]
 
-        if not (len(kernels) == len(features) == len(n_blocks) == len(stride_list) == n_stages):
+        if not (len(kernels) == len(features) == len(n_blocks) == len(stride_list) == len(btl_per_stage) == n_stages):
             raise ValueError("ResidualEncoder stage parameter lists must all have length n_stages.")
 
         pool_op = _matching_pool_op(conv_op, pool_type) if pool_type != "conv" else None
@@ -599,6 +789,8 @@ class ResidualEncoder(nn.Module):
                 dropout_op_kwargs,
                 nonlin,
                 nonlin_kwargs,
+                block=block,
+                bottleneck_channels=btl_per_stage[s],
             )
             if pool_op is not None:
                 stage = nn.Sequential(pool_op(stride_list[s]), stage)
@@ -809,12 +1001,22 @@ class ResidualEncoderUNet(nn.Module):
         nonlin_kwargs: dict[str, Any] | None = None,
         deep_supervision: bool = False,
         stem_channels: int | None = None,
+        block: type[nn.Module] | str = BasicBlockD,
+        bottleneck_channels: int | list[int] | tuple[int, ...] | None = None,
     ):
         super().__init__()
         resolved_conv = _resolve_op(conv_op, _CONV_OPS, allow_none=False)
         resolved_norm = _resolve_op(norm_op, _NORM_OPS, allow_none=True)
         resolved_drop = _resolve_op(dropout_op, _DROPOUT_OPS, allow_none=True)
         resolved_nonlin = _resolve_op(nonlin, _NONLIN_OPS, allow_none=True)
+        if block is BasicBlockD or block is BottleneckD:
+            resolved_block = block
+        elif isinstance(block, str) and block.rsplit(".", 1)[-1] == "BottleneckD":
+            resolved_block = BottleneckD
+        elif isinstance(block, str) and block.rsplit(".", 1)[-1] == "BasicBlockD":
+            resolved_block = BasicBlockD
+        else:
+            raise ValueError(f"Unsupported residual block specification: {block!r}")
 
         self.encoder = ResidualEncoder(
             input_channels=input_channels,
@@ -834,6 +1036,8 @@ class ResidualEncoderUNet(nn.Module):
             return_skips=True,
             disable_default_stem=False,
             stem_channels=stem_channels,
+            block=resolved_block,
+            bottleneck_channels=bottleneck_channels,
         )
         self.decoder = UNetDecoder(
             self.encoder,
@@ -887,8 +1091,8 @@ def build_siam_network_from_plans(
             **kwargs,
         )
     if short_name == "ResidualEncoderUNet":
-        kwargs.pop("block", None)
-        kwargs.pop("bottleneck_channels", None)
+        if kwargs.get("block") is None:
+            kwargs.pop("block", None)
         return ResidualEncoderUNet(
             input_channels=input_channels,
             num_classes=num_classes,

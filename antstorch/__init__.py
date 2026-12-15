@@ -15,6 +15,7 @@ from . import socrates
 from . import siam
 from . import benchmark
 
+from .siam import siam_brain_and_priors
 from .socrates import atropos_socrates
 from .syn import label_image_registration
 

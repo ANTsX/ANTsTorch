@@ -74,6 +74,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("bspline_scattered_omega_delta_3d_cpu", &antstorch::bspline_scattered_omega_delta_3d_cpu);
     m.def("bspline_eval_points_3d_cpu", &antstorch::bspline_eval_points_3d_cpu);
 
+    // 6. CPU SIAM Cubic B-Spline IIR Prefilter
+    m.def("siam_bspline_prefilter_axis_cpu", &antstorch::siam_bspline_prefilter_axis_cpu);
+    m.def("siam_bspline_prefilter_3d_cpu", &antstorch::siam_bspline_prefilter_3d_cpu);
+
 #if defined(ANTSTORCH_WITH_MPS)
     m.def("grid_sample_3d_forward_mps", &antstorch::grid_sample_3d_forward_mps);
     m.def("grid_sample_3d_backward_mps", &antstorch::grid_sample_3d_backward_mps);
