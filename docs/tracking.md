@@ -1,11 +1,21 @@
 # Tracking: `antstorch`
 
-- **Current Phase**: `v0.8.1` — Opt-In Per-Item DiReCT Convergence Freezing, Active-BBox Batched Cropping, Inner-Inversion Early Exit & macOS OpenMP (`antstorch._C`)
-- **Latest Release**: `v0.8.1`
+- **Current Phase**: `v0.9.0` — Native Fast PyTorch SIAM Engine (`antstorch.siam`), C++/OpenMP B-Spline Prefilter (`antstorch._C`), & `siam_brain_and_priors` Socrates Bridge
+- **Latest Release**: `v0.9.0`
 - **Blockers**: None
 - **Last Updated**: 2026-12-14
 
 ## Session Log
+
+### 2026-12-14 — Release `v0.9.0` (Native Fast PyTorch SIAM Engine, C++/OpenMP B-Spline Prefilter & `siam_brain_and_priors` Socrates Bridge)
+1. **Native Fast PyTorch SIAM Inference Engine (`antstorch/siam/`, `antstorch/utilities/siam_labeling.py`, `csrc/cpu/siam_bspline.cpp`)**:
+   - Replaced external `nnunetv2`/`nibabel`/`filelock` dependency with a pure-PyTorch native SIAM engine (`antstorch.siam`) with persistent on-device model/window LRU caching (`clear_siam_cache`), polar-decomposition RAS canonicalization, and `fast=True` preset.
+   - Landed 4 code-only optimizations: (a) dynamic `(64, 64, 32)` U-Net stride-aligned tile shrinking (`dynamic_tile_size=True`), (b) `channels_last_3d` + CPU `bf16` (`_DtypeSafeAvgPool3d`/`2d`) + cached `fp16` fold weights, (c) in-place residual/activation ops + skipped identity `[0, 1, 2]` transposes + selective `probability_labels` slabbed softmax decoding, and (d) AOT C++/OpenMP cubic B-spline causal + anticausal IIR prefilter (`siam_bspline_prefilter_axis_cpu`, `siam_bspline_prefilter_3d_cpu`).
+   - Added `antstorch.siam.distill_siam_student` training utility and custom `model_folder=...` loading for future GPU-distilled student checkpoints.
+2. **Dura/Vessel-Stripped Socrates Bridge (`antstorch/siam/bridge.py`, exported at `antstorch.siam_brain_and_priors`)**:
+   - Strips `Dura (13)`, `Vessels (14)`, `Skull (15)`, and `Head (16)` from the intracranial `brain_mask` (with 3-D hole filling for internal ventricles/lesions) and routes `Anomalies/WMH (17)` into inner-WM support (`priors[2]`) alongside normalized 6-tissue spatial priors `[CSF, GM, WM, DeepGM, BrainStem, CerebellarGM]` ready for `antstorch.atropos_socrates`.
+3. **Verification**:
+   - Verified `0` `antsxqc.lint` findings (zero `.antsxqc-allow`), full CPU `pytest` suite (`tests/siam`, `tests/utilities/test_siam_labeling.py`, `tests/pipelines/test_siam_labeling.py`, `tests/socrates`), and real-image pure-CPU `siam_labeling(..., fast=True)` + `siam_brain_and_priors` parity check.
 
 ### 2026-12-14 — Release `v0.8.1` (Per-Item Batched DiReCT Convergence, Active-BBox Cropping, Inner-Inversion Early Exit & macOS OpenMP)
 1. **Opt-In Automatic DiReCT Convergence & Zero-Crosstalk Per-Item Freezing (`antstorch/direct/{core,bridge}.py`, `tests/direct/test_direct.py`)**:
