@@ -12,6 +12,7 @@ from . import syn
 from . import registration
 from . import direct
 from . import socrates
+from . import siam
 from . import benchmark
 
 from .socrates import atropos_socrates
