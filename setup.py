@@ -73,6 +73,7 @@ def _build_ext_modules():
         "csrc/cpu/weingarten_3d.cpp",
         "csrc/cpu/socrates_3d.cpp",
         "csrc/cpu/dd_bspline_n4.cpp",
+        "csrc/cpu/siam_bspline.cpp",
     ]
     include_dirs = [os.path.abspath("csrc")]
     define_macros: list[tuple[str, str | None]] = []
