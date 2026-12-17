@@ -72,7 +72,7 @@ jobs:
       - name: Download ANTsTorch models (cache miss)
         if: steps.restore-cache.outputs.cache-hit != 'true'
         run: |
-          pip install -e .
+          ANTSTORCH_NO_EXTENSIONS=1 pip install -e .
           python tools/data/download_antstorch_data.py --strict
 
       - name: Save newly downloaded ANTsTorch data to cache
@@ -132,7 +132,8 @@ jobs:
 
       - name: Install ANTsTorch and dependencies
         run: |
-          pip install -e ".[notebooks]"
+          pip install "setuptools>=77.0" wheel ninja torch
+          pip install --no-build-isolation -e ".[notebooks]"
           pip install --no-deps --force-reinstall git+https://github.com/ANTsX/ANTsNormalizingFlows.git@main
 
       - name: Run tests (individually via pytest)

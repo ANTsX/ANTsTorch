@@ -20,8 +20,15 @@ def _build_ext_modules():
     if _extensions_disabled():
         return [], {}
 
-    import torch
-    from torch.utils.cpp_extension import BuildExtension, CUDA_HOME, CUDAExtension, CppExtension
+    try:
+        import torch
+        from torch.utils.cpp_extension import BuildExtension, CUDA_HOME, CUDAExtension, CppExtension
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "Building the native antstorch._C extension requires torch to be installed in the "
+            "build environment. Install torch first and run `pip install --no-build-isolation -e .`, "
+            "or set `ANTSTORCH_NO_EXTENSIONS=1` to install without native extensions."
+        ) from exc
 
     use_ninja = bool(shutil.which("ninja"))
 
