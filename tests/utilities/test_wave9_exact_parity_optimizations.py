@@ -266,7 +266,7 @@ def test_direct_invert_zero_fastpath_and_host_early_break_bit_exact(tmp_path, mo
 
 def test_generic_label_syntx_delegation_zero_voxel_diff_and_fixed_bbox_exactness(tmp_path, monkeypatch):
     """Verify 3D genericLabel syntx delegation has 0 voxel diff against 8-corner one-hot voting."""
-    import syntx
+    syntx = pytest.importorskip("syntx", reason="syntx not installed")
 
     rng = np.random.RandomState(4242)
     fixed = ants.from_numpy(

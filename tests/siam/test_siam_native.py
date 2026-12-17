@@ -12,7 +12,6 @@ import time
 import ants
 import numpy as np
 import pytest
-from skimage.transform import resize as skimage_resize
 import torch
 
 from antstorch.siam import (
@@ -310,6 +309,7 @@ def test_bitwise_canonical_ras_geometry_parity_against_nibabel():
 def test_on_device_resampling_matches_nnunet_isotropic_and_anisotropic(
     old_spacing, new_spacing, order
 ):
+    skimage_resize = pytest.importorskip("skimage.transform").resize
     rng = np.random.default_rng(99)
     arr = rng.normal(size=(2, 12, 14, 15)).astype(np.float32)
     new_shape = tuple(
