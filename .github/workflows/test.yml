@@ -72,7 +72,7 @@ jobs:
       - name: Download ANTsTorch models (cache miss)
         if: steps.restore-cache.outputs.cache-hit != 'true'
         run: |
-          pip install -e .
+          ANTSTORCH_NO_EXTENSIONS=1 pip install -e .
           python tools/data/download_antstorch_data.py --strict
 
       - name: Save newly downloaded ANTsTorch data to cache
@@ -132,7 +132,8 @@ jobs:
 
       - name: Install ANTsTorch and dependencies
         run: |
-          pip install -e ".[notebooks]"
+          pip install "setuptools>=77.0" wheel ninja torch
+          pip install --no-build-isolation -e ".[notebooks]"
           pip install --no-deps --force-reinstall git+https://github.com/ANTsX/ANTsNormalizingFlows.git@main
 
       - name: Run tests (individually via pytest)
@@ -140,7 +141,7 @@ jobs:
           # pytest-forked 1.7.5 marshals TestReport.__dict__; pytest 9.2
           # adds a structured NodeId that marshal cannot serialize (child exit 3).
           # Keep per-test isolation on compatible pytest until the plugin is fixed.
-          pip install "pytest<9.2" pytest-xdist pytest-forked psutil
+          pip install "pytest<9.2" pytest-xdist pytest-forked psutil scikit-image
           while IFS= read -r -d '' f; do
             echo "🔍 Running $f"
             python -c "import psutil; print('Memory before:', psutil.virtual_memory().used // (1024*1024), 'MB')"

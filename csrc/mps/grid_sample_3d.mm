@@ -257,7 +257,10 @@ std::tuple<at::Tensor, at::Tensor> grid_sample_3d_backward_mps(
     const int d = static_cast<int>(img_c.size(2));
     const int h = static_cast<int>(img_c.size(3));
     const int w = static_cast<int>(img_c.size(4));
-    const int points = static_cast<int>(grd_c.numel() / 3);
+    const int od = static_cast<int>(grd_c.size(1));
+    const int oh = static_cast<int>(grd_c.size(2));
+    const int ow = static_cast<int>(grd_c.size(3));
+    const int points = od * oh * ow;
 
     auto gi = need_input_grad ? at::zeros_like(img_c) : at::zeros({1}, img_c.options());
     auto gg = need_grid_grad ? at::zeros_like(grd_c) : at::zeros({1}, grd_c.options());

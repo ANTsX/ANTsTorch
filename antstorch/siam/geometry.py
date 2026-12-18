@@ -57,7 +57,10 @@ def compute_ras_io_orientation(direction: np.ndarray, spacing: tuple[float, ...]
 
     ornt = np.zeros((3, 2), dtype=np.int64)
     used_out: set[int] = set()
-    for in_ax in range(3):
+    # Process input axes from strongest to weakest (stable on ties) so a given
+    # dimension is labeled consistently regardless of axis order (matches nibabel).
+    in_axes = np.argsort(np.min(-(rot**2), axis=0), kind="stable")
+    for in_ax in in_axes:
         col = rot[:, in_ax]
         if not np.allclose(col, 0.0):
             out_ax = int(np.argmax(np.abs(col)))

@@ -23,6 +23,7 @@ from antstorch.direct.core import _DirectGridContext, _invert_with_ctx
 from antstorch.utilities import _cache
 from antstorch.utilities._cropping import crop_image_from_center_point
 from antstorch.utilities._resample_ops import (
+    _ants_from_numpy,
     apply_transforms_single,
     batch_apply_transforms_channels,
 )
@@ -266,7 +267,9 @@ def test_direct_invert_zero_fastpath_and_host_early_break_bit_exact(tmp_path, mo
 
 def test_generic_label_syntx_delegation_zero_voxel_diff_and_fixed_bbox_exactness(tmp_path, monkeypatch):
     """Verify 3D genericLabel syntx delegation has 0 voxel diff against 8-corner one-hot voting."""
-    import syntx
+    syntx = pytest.importorskip("syntx", reason="syntx not installed")
+    if not hasattr(syntx, "apply_transforms"):
+        pytest.skip("installed syntx does not expose apply_transforms")
 
     rng = np.random.RandomState(4242)
     fixed = ants.from_numpy(
@@ -367,7 +370,7 @@ def test_generic_label_syntx_delegation_zero_voxel_diff_and_fixed_bbox_exactness
     assert got_u32.numpy().dtype == np.uint32
     assert int(np.sum(got_u32.numpy() != ref_u32)) == 0
 
-    mov_f64 = ants.from_numpy(
+    mov_f64 = _ants_from_numpy(
         hi_u32.astype(np.float64),
         origin=moving.origin,
         spacing=moving.spacing,
@@ -923,7 +926,7 @@ def test_fast_rank_intensity_exact_parity_and_nbm_batch2_no_prob(tmp_path, monke
 
     signed_arr = np.round(rng.uniform(-10.0, 25.0, size=(24, 26, 22)) * 2.0).astype(np.float64) / 2.0
     signed_arr[signed_arr == 0.5] = 0.0
-    signed_img = ants.from_numpy(signed_arr, pixeltype="double")
+    signed_img = _ants_from_numpy(signed_arr, pixeltype="double")
     ref_unmasked = ants.rank_intensity(signed_img, mask=None, get_mask=False)
     got_unmasked = _fast_rank_intensity(signed_img, mask=None, get_mask=False, device="cpu")
     assert float(np.max(np.abs(ref_unmasked.numpy() - got_unmasked.numpy()))) < 1e-6
