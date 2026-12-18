@@ -237,7 +237,10 @@ def test_runtime_never_imports_nibabel_or_nnunetv2(monkeypatch, tmp_path):
 
 
 def test_bitwise_canonical_ras_geometry_parity_against_nibabel():
+    import inspect
+
     nib = pytest.importorskip("nibabel")
+    nib_uses_sorted_axes = "argsort" in inspect.getsource(nib.orientations.io_orientation)
     rng = np.random.default_rng(2026)
 
     directions: list[np.ndarray] = [np.eye(3)]
@@ -248,6 +251,7 @@ def test_bitwise_canonical_ras_geometry_parity_against_nibabel():
             for col, (row, sgn) in enumerate(zip(perm, signs)):
                 mat[row, col] = sgn
             directions.append(mat)
+    n_exact_perm = len(directions)
 
     # Random orthogonal rotations and oblique/sheared matrices
     for _ in range(20):
@@ -268,33 +272,41 @@ def test_bitwise_canonical_ras_geometry_parity_against_nibabel():
         origin = tuple(float(v) for v in rng.uniform(-50.0, 50.0, size=3))
         image = ants.from_numpy(raw, origin=origin, spacing=spacing, direction=direction)
 
-        # Reference nibabel pipeline from legacy siam_labeling.py
-        affine = np.eye(4, dtype=np.float64)
-        affine[:3, :3] = image.direction @ np.diag(image.spacing)
-        affine[:3, 3] = image.origin
-        native_nib = nib.Nifti1Image(raw, lps_to_ras @ affine)
-        canonical_nib = nib.as_closest_canonical(native_nib)
-        undo_ornt = nib.orientations.ornt_transform(
-            nib.orientations.io_orientation(canonical_nib.affine),
-            nib.orientations.io_orientation(native_nib.affine),
-        )
-        ref_data = np.ascontiguousarray(np.asarray(canonical_nib.dataobj).transpose(2, 1, 0)[None])
-        ref_spacing = tuple(float(v) for v in nib.affines.voxel_sizes(canonical_nib.affine)[::-1])
-
         # Native pure-NumPy geometry
         our_data, tx = image_to_canonical_zyx(image)
 
-        assert np.max(np.abs(our_data - ref_data)) == 0.0, f"Forward mismatch at matrix {idx}"
-        np.testing.assert_allclose(tx.canonical_zyx_spacing, ref_spacing, rtol=0.0, atol=1e-13)
+        # Exact round-trip must always hold for every direction matrix
+        roundtrip_img = canonical_zyx_to_native_image(our_data[0], image, tx)
+        assert np.max(np.abs(roundtrip_img.numpy() - raw)) == 0.0, f"Roundtrip mismatch at matrix {idx}"
+        assert ants.image_physical_space_consistency(roundtrip_img, image)
 
-        # Non-symmetric synthetic output in canonical (Z, Y, X) to test inverse restoration
-        pred_zyx = np.arange(our_data.size, dtype=np.float32).reshape(our_data.shape[1:])
-        ref_back = np.ascontiguousarray(
-            nib.orientations.apply_orientation(pred_zyx.transpose(2, 1, 0), undo_ornt)
-        )
-        our_back_img = canonical_zyx_to_native_image(pred_zyx, image, tx)
-        assert np.max(np.abs(our_back_img.numpy() - ref_back)) == 0.0, f"Inverse mismatch at matrix {idx}"
-        assert ants.image_physical_space_consistency(our_back_img, image)
+        # nibabel < 5.3 broke oblique/sheared axis ties by input axis index rather than
+        # strongest-axis-first; compare all matrices on nibabel >= 5.3 and all signed
+        # axis permutations on older nibabel releases.
+        if nib_uses_sorted_axes or idx < n_exact_perm:
+            affine = np.eye(4, dtype=np.float64)
+            affine[:3, :3] = image.direction @ np.diag(image.spacing)
+            affine[:3, 3] = image.origin
+            native_nib = nib.Nifti1Image(raw, lps_to_ras @ affine)
+            canonical_nib = nib.as_closest_canonical(native_nib)
+            undo_ornt = nib.orientations.ornt_transform(
+                nib.orientations.io_orientation(canonical_nib.affine),
+                nib.orientations.io_orientation(native_nib.affine),
+            )
+            ref_data = np.ascontiguousarray(np.asarray(canonical_nib.dataobj).transpose(2, 1, 0)[None])
+            ref_spacing = tuple(float(v) for v in nib.affines.voxel_sizes(canonical_nib.affine)[::-1])
+
+            assert np.max(np.abs(our_data - ref_data)) == 0.0, f"Forward mismatch at matrix {idx}"
+            np.testing.assert_allclose(tx.canonical_zyx_spacing, ref_spacing, rtol=0.0, atol=1e-13)
+
+            # Non-symmetric synthetic output in canonical (Z, Y, X) to test inverse restoration
+            pred_zyx = np.arange(our_data.size, dtype=np.float32).reshape(our_data.shape[1:])
+            ref_back = np.ascontiguousarray(
+                nib.orientations.apply_orientation(pred_zyx.transpose(2, 1, 0), undo_ornt)
+            )
+            our_back_img = canonical_zyx_to_native_image(pred_zyx, image, tx)
+            assert np.max(np.abs(our_back_img.numpy() - ref_back)) == 0.0, f"Inverse mismatch at matrix {idx}"
+            assert ants.image_physical_space_consistency(our_back_img, image)
 
 
 @pytest.mark.parametrize(
