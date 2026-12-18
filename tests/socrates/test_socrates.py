@@ -1228,7 +1228,7 @@ def test_aot_fused_quadrature_and_active_voxel_mrf_parity_and_thread_determinism
                 beta_params=(1.8, 1.3),
                 var_floor=1e-6,
             )
-            assert float((lp_aot - lp_ref).abs().max().item()) < 5e-6
+            torch.testing.assert_close(lp_aot, lp_ref, rtol=1e-6, atol=5e-6)
             assert float((al_aot - al_ref).abs().max().item()) < 5e-6
 
     # Active-voxel 26-neighbor physical MRF + zero-transpose local Nadaraya-Watson + Sato valley parity

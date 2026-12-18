@@ -127,15 +127,26 @@ def test_siam_native_pipeline_and_optional_nnunet_parity(tmp_path, monkeypatch):
         seg, proba = reference.predict_single_npy_array(
             data, properties, save_or_return_probabilities=True
         )
+        proba_xyz = proba.transpose(0, 3, 2, 1)
+        # nnUNetPredictor accumulates sliding-window logits in float16 (torch.half) even on CPU,
+        # whereas the native CPU path accumulates in float32.
+        np.testing.assert_allclose(probabilities, proba_xyz, atol=2e-3)
+        top2 = np.sort(proba_xyz, axis=0)[-2:]
+        decisive = (top2[1] - top2[0]) > 2e-3
         np.testing.assert_array_equal(
-            result["segmentation_image"].numpy(), seg.transpose(2, 1, 0)
+            result["segmentation_image"].numpy()[decisive], seg.transpose(2, 1, 0)[decisive]
         )
-        np.testing.assert_allclose(probabilities, proba.transpose(0, 3, 2, 1), atol=1e-5)
 
         properties_zoomed = dict(properties, spacing=(1.0, 1.0, 1.0))
-        seg_zoomed = reference.predict_single_npy_array(data, properties_zoomed)
+        seg_zoomed, proba_zoomed = reference.predict_single_npy_array(
+            data, properties_zoomed, save_or_return_probabilities=True
+        )
+        pz_xyz = proba_zoomed.transpose(0, 3, 2, 1)
+        top2_z = np.sort(pz_xyz, axis=0)[-2:]
+        decisive_z = (top2_z[1] - top2_z[0]) > 2e-3
         np.testing.assert_array_equal(
-            zoomed["segmentation_image"].numpy(), seg_zoomed.transpose(2, 1, 0)
+            zoomed["segmentation_image"].numpy()[decisive_z],
+            seg_zoomed.transpose(2, 1, 0)[decisive_z],
         )
 
     siam.clear_siam_cache()
