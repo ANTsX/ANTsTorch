@@ -88,6 +88,8 @@ class DeterministicBSplineRegistration(nn.Module):
         moving: Tensor,
         fixed: Tensor,
         initial_affine_displacement: Optional[Tensor] = None,
+        *,
+        compute_jacobian: bool = True,
     ) -> Dict[str, Tensor]:
         result = self.transform(coefficients, moving, initial_affine_displacement)
         similarity = similarity_loss(
@@ -113,7 +115,10 @@ class DeterministicBSplineRegistration(nn.Module):
                 "coefficient_regularization": coefficient_regularization,
                 "velocity_regularization": velocity_regularization,
                 "bending_regularization": bending_regularization,
-                "jacobian_determinant": jacobian_determinant(result["displacement"], self.fixed_domain),
             }
         )
+        if compute_jacobian:
+            result["jacobian_determinant"] = jacobian_determinant(
+                result["displacement"], self.fixed_domain
+            )
         return result

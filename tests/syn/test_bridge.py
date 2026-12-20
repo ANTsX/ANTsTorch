@@ -244,3 +244,35 @@ def test_ants_image_to_tensor_rejects_unknown_normalization():
 
     with pytest.raises(ValueError, match="intensity normalization"):
         ants_image_to_tensor(_skewed_image_3d(), normalize="zscore")
+
+
+def test_apply_bspline_smoothing_operator_3d_matches_float64_reference_on_active_devices():
+    """Verify 3-D separable B-spline smoothing matches float64 reference on CPU and MPS/CUDA.
+
+    Specifically covers ``enforce_stationary_boundary=True`` (where the legacy
+    Q64 fixed-point GPU kernel quantized interior weights to zero when paired
+    with the ``1e10`` boundary weight).
+    """
+    from antstorch.bspline_flows import ImageDomain
+
+    torch.manual_seed(7)
+    domain = ImageDomain(size=(24, 28, 22), spacing=(1.5, 1.2, 1.0))
+    field_64 = torch.randn(1, *domain.torch_size, 3, dtype=torch.float64)
+    for enforce_boundary in (True, False):
+        ref = apply_bspline_smoothing_operator(
+            field_64, domain, mesh_size=(6, 7, 5), enforce_stationary_boundary=enforce_boundary
+        ).float()
+        assert ref.abs().max() > 1e-2
+        devices = ["cpu"]
+        if torch.backends.mps.is_available():
+            devices.append("mps")
+        if torch.cuda.is_available():
+            devices.append("cuda")
+        for dev in devices:
+            out = apply_bspline_smoothing_operator(
+                field_64.float().to(dev),
+                domain,
+                mesh_size=(6, 7, 5),
+                enforce_stationary_boundary=enforce_boundary,
+            ).cpu()
+            torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)

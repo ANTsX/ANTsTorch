@@ -50,6 +50,65 @@ def _build_1d_bspline_table(
     return idx_i32, w_f32
 
 
+_MAX_SEPARABLE_LATTICE = 64
+_SEPARABLE_SYNTHESIS_CACHE = {}
+
+
+def _build_1d_basis_matrix(
+    dense_size: int,
+    lattice_size: int,
+    periodic: bool,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Tensor:
+    """Build exact 1-D cubic B-spline basis matrix ``B`` of shape ``(dense_size, lattice_size)``."""
+    spans = lattice_size if periodic else lattice_size - 3
+    coordinate = torch.arange(dense_size, device=device, dtype=dtype) * (
+        float(spans) / float(dense_size - 1)
+    )
+    if not periodic:
+        safe_max = torch.nextafter(
+            coordinate.new_full((), float(spans)), coordinate.new_full((), float("-inf"))
+        )
+        coordinate = coordinate.clamp_max(safe_max)
+    base = torch.floor(coordinate).to(torch.long)
+    index = base[:, None] + torch.arange(4, device=device)
+    weights = cubic_bspline_basis(coordinate[:, None] - index.to(dtype) + 1.0)
+    scatter_index = index.remainder(lattice_size) if periodic else index
+    b_mat = torch.zeros((dense_size, lattice_size), dtype=dtype, device=device)
+    b_mat.scatter_add_(1, scatter_index, weights)
+    return b_mat.contiguous()
+
+
+def _get_separable_synthesis_matrices(
+    dense_torch: Tuple[int, ...],
+    lattice_torch: Tuple[int, ...],
+    closed_torch: Tuple[bool, ...],
+    stationary_boundary: bool,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
+    """Cached 1-D basis matrices ``(B_d, B_d.T)`` in PyTorch spatial order."""
+    key = (dense_torch, lattice_torch, closed_torch, bool(stationary_boundary), dtype, str(device))
+    cached = _SEPARABLE_SYNTHESIS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    b_mats = []
+    for dense_size, lattice_size, periodic in zip(dense_torch, lattice_torch, closed_torch):
+        b_mat = _build_1d_basis_matrix(dense_size, lattice_size, periodic, dtype, device)
+        if stationary_boundary:
+            b_mat = b_mat.clone()
+            b_mat[0, :] = 0.0
+            b_mat[-1, :] = 0.0
+        b_mats.append(b_mat.contiguous())
+    b_mats_t = tuple(b.t().contiguous() for b in b_mats)
+    result = (tuple(b_mats), b_mats_t)
+    if len(_SEPARABLE_SYNTHESIS_CACHE) >= 64:
+        _SEPARABLE_SYNTHESIS_CACHE.clear()
+    _SEPARABLE_SYNTHESIS_CACHE[key] = result
+    return result
+
+
 class _AOTBSplineSynthesize3D(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -144,6 +203,38 @@ def synthesize_bspline_velocity(
         chunk_size = point_count
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive or None")
+
+    if (
+        point_count > 0
+        and all(s >= 2 for s in domain.size)
+        and max(lattice_itk) <= _MAX_SEPARABLE_LATTICE
+    ):
+        # Exact Kronecker-separable synthesis via contiguous 1-D GEMMs: avoids
+        # 64-tap per-voxel kernels, Q64 atomic backward contention, and GPU->CPU
+        # scale syncs across CPU, CUDA, and MPS in both 2-D and 3-D.
+        closed_torch = tuple(reversed(closed_axes))
+        b_mats, b_mats_t = _get_separable_synthesis_matrices(
+            domain.torch_size,
+            lattice_torch,
+            closed_torch,
+            bool(stationary_boundary),
+            coefficients.dtype,
+            coefficients.device,
+        )
+        n_batch, n_chan = coefficients.shape[:2]
+        nc = n_batch * n_chan
+        if domain.dimension == 3:
+            kz, ky, kx = lattice_torch
+            dz, dy, dx = domain.torch_size
+            y = torch.matmul(b_mats[0], coefficients.reshape(nc, kz, ky * kx)).reshape(nc, dz, ky, kx)
+            y = torch.matmul(y.transpose(-2, -1), b_mats_t[1]).transpose(-2, -1)
+            y = torch.matmul(y, b_mats_t[2])
+            return y.reshape(n_batch, n_chan, dz, dy, dx)
+        ky, kx = lattice_torch
+        dy, dx = domain.torch_size
+        y = torch.matmul(b_mats[0], coefficients.reshape(nc, ky, kx))
+        y = torch.matmul(y, b_mats_t[1])
+        return y.reshape(n_batch, n_chan, dy, dx)
 
     if (
         domain.dimension == 3
