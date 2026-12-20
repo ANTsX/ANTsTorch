@@ -532,8 +532,12 @@ def bspline_svf_registration(
             physical_optimizer.reset()
         current_level_history = []
         previous = None
+        need_loss_value = bool(return_loss_history or verbose or convergence_tolerance is not None)
         for _ in range(iteration_count):
+            last_loss = None
+
             def closure():
+                nonlocal last_loss
                 if optimizer_impl is None:
                     coefficients.grad = None
                 else:
@@ -543,6 +547,7 @@ def bspline_svf_registration(
                     moving_level,
                     fixed_level,
                     initial_affine_displacement=initial_affine_displacement_level,
+                    compute_jacobian=False,
                 )["loss"]
                 if not torch.isfinite(loss):
                     raise FloatingPointError(
@@ -553,6 +558,7 @@ def bspline_svf_registration(
                     raise FloatingPointError(
                         f"non-finite coefficient gradient at resolution level {level + 1}"
                     )
+                last_loss = loss.detach()
                 return loss
 
             if optimizer_name == "physical_gradient_descent":
@@ -565,28 +571,21 @@ def bspline_svf_registration(
             else:
                 closure()
                 optimizer_impl.step()
-            with torch.no_grad():
-                current = float(
-                    model(
-                        coefficients,
-                        moving_level,
-                        fixed_level,
-                        initial_affine_displacement=initial_affine_displacement_level,
-                    )["loss"].item()
-                )
-            current_level_history.append(current)
-            if verbose:
-                print(f"  iteration {len(current_level_history):04d}: loss={current:.8g}")
-            if previous is not None and convergence_tolerance is not None:
-                if abs(previous - current) <= convergence_tolerance * max(1.0, abs(previous)):
-                    if verbose:
-                        print(
-                            "  convergence reached: "
-                            f"change={abs(previous - current):.8g}, "
-                            f"tolerance={convergence_tolerance:.8g}"
-                        )
-                    break
-            previous = current
+            if need_loss_value:
+                current = float(last_loss.item())
+                current_level_history.append(current)
+                if verbose:
+                    print(f"  iteration {len(current_level_history):04d}: loss={current:.8g}")
+                if previous is not None and convergence_tolerance is not None:
+                    if abs(previous - current) <= convergence_tolerance * max(1.0, abs(previous)):
+                        if verbose:
+                            print(
+                                "  convergence reached: "
+                                f"change={abs(previous - current):.8g}, "
+                                f"tolerance={convergence_tolerance:.8g}"
+                            )
+                        break
+                previous = current
         level_history.append(current_level_history)
         history.extend(current_level_history)
 

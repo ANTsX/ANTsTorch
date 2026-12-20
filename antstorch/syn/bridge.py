@@ -397,23 +397,37 @@ def apply_bspline_smoothing_operator(
     Tensor
         Smoothed field, same shape/order/dtype/device as ``field``.
     """
-    from antstorch.bspline_flows.bspline_scattered_data import fit_bspline_displacement_field
+    from antstorch.bspline_flows.bspline_scattered_data import (
+        _get_separable_smoother,
+        fit_bspline_displacement_field,
+    )
+    from antstorch.bspline_flows.bspline_synthesis import _MAX_SEPARABLE_LATTICE
 
     if isinstance(mesh_size, int):
         if mesh_size < 1:
             raise ValueError(f"mesh_size must be >= 1, got {mesh_size}")
-    elif any(int(value) < 1 for value in mesh_size):
-        raise ValueError(f"mesh_size must be >= 1 per axis, got {tuple(mesh_size)}")
+        mesh_itk = (mesh_size,) * field.shape[-1]
+    else:
+        mesh_itk = tuple(int(value) for value in mesh_size)
+        if any(value < 1 for value in mesh_itk):
+            raise ValueError(f"mesh_size must be >= 1 per axis, got {tuple(mesh_size)}")
     dim = field.shape[-1]
     if field.ndim != dim + 2 or field.shape[0] != 1:
         raise ValueError(f"field must have shape (1, *torch_shape, {dim})")
 
-    # (1, *torch_shape, dim) zyx-order -> (1, dim, *torch_shape) xyz-order.
-    # Both packages already share the same *spatial* torch-axis order (the
-    # architectural convergence noted throughout this project), so only the
-    # component axis needs reversing (an exact index flip, no resampling)
-    # -- unlike the ants.ANTsImage bridges above, which also need a spatial
-    # transpose because ants arrays are ITK-direct-order, not torch-order.
+    if (
+        spline_order == 3
+        and len(mesh_itk) == dim
+        and tuple(field.shape[1:-1]) == domain.torch_size
+    ):
+        lattice_itk = tuple(m + spline_order for m in mesh_itk)
+        if all(s >= 2 for s in domain.size) and max(lattice_itk) <= _MAX_SEPARABLE_LATTICE:
+            smoother = _get_separable_smoother(
+                domain, lattice_itk, enforce_stationary_boundary, 1e-6, field.dtype, field.device
+            )
+            return smoother.smooth_channel_last(field)
+
+    # Fallback for ultra-fine lattices (> _MAX_SEPARABLE_LATTICE) or non-cubic orders.
     field_xyz_first = field.movedim(-1, 1).flip(1)
     smoothed = fit_bspline_displacement_field(
         displacement_field=field_xyz_first,

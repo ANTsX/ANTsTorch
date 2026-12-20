@@ -124,3 +124,8 @@ def test_forward_reports_jacobian_of_the_composed_transform():
         rtol=0,
         atol=2e-12,
     )
+    without_jac = model(
+        coefficients, moving, fixed, initial_affine_displacement=affine_field, compute_jacobian=False
+    )
+    assert "jacobian_determinant" not in without_jac
+    torch.testing.assert_close(without_jac["loss"], with_affine["loss"], rtol=0, atol=0)
