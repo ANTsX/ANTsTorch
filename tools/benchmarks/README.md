@@ -50,11 +50,11 @@ Most of ANTsTorch's registration code follows [syntx](https://github.com/stnava/
 
 ### Label-guided ANTsTorch arms
 
-Four optional supervised arms call `antstorch.label_image_registration`:
+Six optional supervised arms call `antstorch.label_image_registration`:
 
 | Model | Deformable objective | Regularizer | Initialization |
 |---|---|---|---|
-| `label_syn` | One binary MeanSquares term per common nonzero DKT31 label | Gaussian (ANTs SyN) | Shared canonical affine |
+| `label_syn` | One binary MeanSquares term per selected common nonzero DKT31 label | Gaussian (ANTs SyN) | Shared canonical affine |
 | `label_intensity_syn` | The same label terms plus T1 local CC (radius 2, weight 1) | Gaussian (ANTs SyN) | Same shared canonical affine |
 | `label_navier_syn` | As `label_syn` | Navier-Cauchy (s = 2, ν = 0.20, `sobolev_alpha` 1.5, `flow_sigma` √2.4) | Same shared canonical affine |
 | `label_intensity_navier_syn` | As `label_intensity_syn` | Navier-Cauchy, as above | Same shared canonical affine |
@@ -63,10 +63,21 @@ Four optional supervised arms call `antstorch.label_image_registration`:
 
 All use a 4–2–1 pyramid and 100/100/20 iterations by default, the
 `antsRegistrationSyN[so]` step (0.2), with per-label MSQ weight 1
-(`--label-weight` to change it). `label_image_registration` keeps ANTs'
-Gaussian SyN by default even though `syn_registration()` now defaults to
-`navier`; the `*_navier_*` and `*_sobolev_*` arms change only the regularizer
-(and take its `flow_sigma` / `sobolev_alpha` presets).
+(`--label-weight` to change it). By default, `--max-labels 16` selects a
+deterministic bilateral subset of **16 DKT31 labels** (8 left/right matched
+pairs evenly spaced across the 31 bilateral cortical pairs, ~1/4 of the 62
+labels) to reduce per-iteration cost and evaluate generalization. Pass
+`--max-labels 0` to use all 62 labels, or `--label-subset ID1 ID2 ...` for an
+explicit list.
+
+Global `dice_sym` / `dice_fixed` / `dice_moving` are always evaluated on **all
+62 DKT31 labels**, and JSON records plus the Markdown summary additionally
+report `dice_*_seen` (optimized labels) and `dice_*_unseen` (held-out labels),
+along with `num_labels_optimized`, `num_labels_heldout`, `optimized_label_ids`,
+and `heldout_label_ids`. `label_image_registration` keeps ANTs' Gaussian SyN by
+default even though `syn_registration()` now defaults to `navier`; the
+`*_navier_*` and `*_sobolev_*` arms change only the regularizer (and take its
+`flow_sigma` / `sobolev_alpha` presets).
 They have no syntx counterpart and run after the paired comparison arms.
 They keep ANTsTorch's native optimizer/inverse settings and analytical
 sampling gradients, including in fair mode; the syntx-specific fair-mode
@@ -75,13 +86,11 @@ The affine is supplied as a transform file, so neither arm computes a
 label-centroid initialization. In particular, “labels only” refers to the
 **deformable objective**: its affine is still derived from image intensities.
 
-**These arms optimize the same manual DKT31 labels used to calculate
-Dice.** Their Dice measures fit to the supplied anatomy, rather than
-held-out anatomical accuracy, and should not be interpreted as an unbiased
-improvement over the intensity-only arms. JSON records identify this with
-`supervision: "evaluation_labels"`; summaries and plot labels also identify
-the supervised arms. The existing results table below predates these arms;
-no label-guided results are reported there yet.
+**Note on supervision:** JSON records identify these arms with
+`supervision: "evaluation_labels"` and `label_supervision_mode` (`"partial"`
+when held-out labels exist, `"full"` when all labels are optimized). When
+`--max-labels` is active, `dice_sym_unseen` provides a held-out anatomical
+overlap metric alongside the seen-label fit (`dice_sym_seen`).
 
 For example, run the usual comparison and two supervised arms together:
 

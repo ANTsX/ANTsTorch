@@ -33,6 +33,92 @@ def _dice_column(df):
     raise KeyError(f"Sørensen-Dice column ('MeanOverlap') not found; available: {list(df.columns)}")
 
 
+def _per_label_dice_map(reference_labels, warped_labels):
+    """Return ``{int(label_id): dice}`` for every valid nonzero label in ``[0, 1]``."""
+    ov = ants.label_overlap_measures(reference_labels, warped_labels)
+    df = ov[~ov['Label'].astype(str).isin(['All', '0', '0.0'])]
+    col = _dice_column(df)
+    labels = pd.to_numeric(df['Label'], errors='coerce').to_numpy(dtype=np.float64)
+    vals = pd.to_numeric(df[col], errors='coerce').to_numpy(dtype=np.float64)
+    out = {}
+    for lab, val in zip(labels, vals):
+        if np.isfinite(lab) and lab > 0 and np.isfinite(val) and 0.0 <= val <= 1.0:
+            out[int(round(lab))] = float(val)
+    return out
+
+
+def _bidirectional_per_label_dice(fl, ml, fi, mi, fwdtransforms, invtransforms, whichtoinvert_inv=None):
+    """Compute per-label Sørensen-Dice dictionaries in fixed and moving spaces."""
+    if whichtoinvert_inv is None:
+        whichtoinvert_inv = [True] + [False] * (len(invtransforms) - 1) if len(invtransforms) > 0 else []
+
+    ml_warped = ants.apply_transforms(
+        fixed=fi, moving=ml,
+        transformlist=fwdtransforms,
+        interpolator='nearestNeighbor'
+    )
+    fl.set_origin(fi.origin)
+    fl.set_spacing(fi.spacing)
+    fl.set_direction(fi.direction)
+    ml_warped.set_origin(fi.origin)
+    ml_warped.set_spacing(fi.spacing)
+    ml_warped.set_direction(fi.direction)
+    fixed_map = _per_label_dice_map(fl, ml_warped)
+
+    fl_warped = ants.apply_transforms(
+        fixed=mi, moving=fl,
+        transformlist=invtransforms,
+        whichtoinvert=whichtoinvert_inv,
+        interpolator='nearestNeighbor'
+    )
+    ml.set_origin(mi.origin)
+    ml.set_spacing(mi.spacing)
+    ml.set_direction(mi.direction)
+    fl_warped.set_origin(mi.origin)
+    fl_warped.set_spacing(mi.spacing)
+    fl_warped.set_direction(mi.direction)
+    moving_map = _per_label_dice_map(ml, fl_warped)
+    return fixed_map, moving_map
+
+
+def _mean_or_none(values):
+    return float(np.mean(values)) if len(values) > 0 else None
+
+
+def compute_bidirectional_dice_split(
+    fl, ml, fi, mi, fwdtransforms, invtransforms, seen_labels, whichtoinvert_inv=None
+):
+    """Compute bidirectional Dice over all labels, ``seen_labels``, and held-out (unseen) labels.
+
+    Runs ``ants.apply_transforms`` and ``ants.label_overlap_measures`` once per
+    direction and aggregates the per-label Dice scores into three groups:
+    ``all`` (identical to :func:`compute_bidirectional_dice`), ``seen``
+    (labels in ``seen_labels``), and ``unseen`` (nonzero labels not in
+    ``seen_labels``).
+    """
+    fixed_map, moving_map = _bidirectional_per_label_dice(
+        fl, ml, fi, mi, fwdtransforms, invtransforms, whichtoinvert_inv
+    )
+    seen_set = {int(lab) for lab in seen_labels}
+
+    def _summarize(pred):
+        f_vals = [v for k, v in fixed_map.items() if pred(k)]
+        m_vals = [v for k, v in moving_map.items() if pred(k)]
+        df = _mean_or_none(f_vals)
+        dm = _mean_or_none(m_vals)
+        ds = 0.5 * (df + dm) if (df is not None and dm is not None) else None
+        return df, dm, ds
+
+    all_f, all_m, all_s = _summarize(lambda _k: True)
+    seen_f, seen_m, seen_s = _summarize(lambda k: k in seen_set)
+    unseen_f, unseen_m, unseen_s = _summarize(lambda k: k not in seen_set)
+    return {
+        "all": (all_f or 0.0, all_m or 0.0, all_s or 0.0),
+        "seen": (seen_f, seen_m, seen_s),
+        "unseen": (unseen_f, unseen_m, unseen_s),
+    }
+
+
 def compute_bidirectional_dice(fl, ml, fi, mi, fwdtransforms, invtransforms, whichtoinvert_inv=None):
     """Computes bidirectional fixed, moving, and symmetric mean Dice scores.
 
@@ -71,49 +157,11 @@ def compute_bidirectional_dice(fl, ml, fi, mi, fwdtransforms, invtransforms, whi
     which correctly excludes this sentinel (and any other
     out-of-range/NaN value) regardless of its magnitude.
     """
-    if whichtoinvert_inv is None:
-        whichtoinvert_inv = [True] + [False] * (len(invtransforms) - 1) if len(invtransforms) > 0 else []
-
-    # 1. Fixed Space Dice
-    ml_warped = ants.apply_transforms(
-        fixed=fi, moving=ml,
-        transformlist=fwdtransforms,
-        interpolator='nearestNeighbor'
+    fixed_map, moving_map = _bidirectional_per_label_dice(
+        fl, ml, fi, mi, fwdtransforms, invtransforms, whichtoinvert_inv
     )
-    # Same physical space on both label maps (as syntx does).
-    fl.set_origin(fi.origin)
-    fl.set_spacing(fi.spacing)
-    fl.set_direction(fi.direction)
-    ml_warped.set_origin(fi.origin)
-    ml_warped.set_spacing(fi.spacing)
-    ml_warped.set_direction(fi.direction)
-    ov_fixed = ants.label_overlap_measures(fl, ml_warped)
-    df_fixed = ov_fixed[~ov_fixed['Label'].astype(str).isin(['All', '0', '0.0'])]
-    col_fixed = _dice_column(df_fixed)
-    vals_fixed = pd.to_numeric(df_fixed[col_fixed], errors='coerce').to_numpy(dtype=np.float64)
-    vals_fixed = vals_fixed[np.isfinite(vals_fixed) & (vals_fixed >= 0.0) & (vals_fixed <= 1.0)]
-    dice_fixed = float(np.mean(vals_fixed)) if len(vals_fixed) > 0 else 0.0
-
-    # 2. Moving Space Dice
-    fl_warped = ants.apply_transforms(
-        fixed=mi, moving=fl,
-        transformlist=invtransforms,
-        whichtoinvert=whichtoinvert_inv,
-        interpolator='nearestNeighbor'
-    )
-    ml.set_origin(mi.origin)
-    ml.set_spacing(mi.spacing)
-    ml.set_direction(mi.direction)
-    fl_warped.set_origin(mi.origin)
-    fl_warped.set_spacing(mi.spacing)
-    fl_warped.set_direction(mi.direction)
-    ov_moving = ants.label_overlap_measures(ml, fl_warped)
-    df_moving = ov_moving[~ov_moving['Label'].astype(str).isin(['All', '0', '0.0'])]
-    col_moving = _dice_column(df_moving)
-    vals_moving = pd.to_numeric(df_moving[col_moving], errors='coerce').to_numpy(dtype=np.float64)
-    vals_moving = vals_moving[np.isfinite(vals_moving) & (vals_moving >= 0.0) & (vals_moving <= 1.0)]
-    dice_moving = float(np.mean(vals_moving)) if len(vals_moving) > 0 else 0.0
-
+    dice_fixed = float(np.mean(list(fixed_map.values()))) if fixed_map else 0.0
+    dice_moving = float(np.mean(list(moving_map.values()))) if moving_map else 0.0
     dice_sym = 0.5 * (dice_fixed + dice_moving)
     return dice_fixed, dice_moving, dice_sym
 
