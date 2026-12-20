@@ -158,6 +158,8 @@ SYNTX_KWARGS = {
 
 
 LABEL_WEIGHT = 1.0
+LABEL_MAX_COUNT = 16  # --max-labels (0 = all common DKT31 labels; default 16 = 8 bilateral L/R pairs)
+LABEL_SUBSET = None  # --label-subset (explicit list of label IDs; overrides LABEL_MAX_COUNT)
 ANTSTORCH_EXTRA = {}  # set from CLI in main(); antstorch arms only (syntx arms are unaffected)
 
 # --- "fair" mode (default of the CLI; module default False so tools importing _run_* keep their behavior) ---
@@ -198,6 +200,9 @@ def _run_antstorch(reg, pair_idx, device, out_dir, matched=True):  # `matched` k
         extra.update(ANTSTORCH_EXTRA)
         if reg in LABEL_MODELS:
             extra["label_image_weighting"] = LABEL_WEIGHT
+            extra["label_max_count"] = LABEL_MAX_COUNT
+            if LABEL_SUBSET is not None:
+                extra["label_subset"] = list(LABEL_SUBSET)
     t0 = time.time()
     try:
         rec = antstorch_eval(
@@ -1106,10 +1111,53 @@ def _slash3(rec):
     return f"{g('dice_sym'):.4f} / {g('dice_fixed'):.4f} / {g('dice_moving'):.4f}"
 
 
+def _aggregate_label_split(results, models):
+    """Seen vs. unseen (held-out) Dice summary table for supervised label_* arms."""
+    import numpy as np
+    label_models = [m for m in models if m in LABEL_MODELS]
+    if not label_models:
+        return []
+    by = {}
+    for r in results:
+        if r.get("_status") == "SUCCESS" and r.get("_library") == "antstorch":
+            by.setdefault(r["_regularizer"], {})[r["pair_idx"]] = r
+    rows = []
+    for reg in label_models:
+        A = by.get(reg, {})
+        if not A:
+            continue
+        recs = [A[p] for p in sorted(A)]
+        if not any("dice_sym_seen" in r for r in recs):
+            continue
+        opt_n = int(round(np.mean([r.get("num_labels_optimized", 0) for r in recs])))
+        tot_n = int(round(np.mean([r.get("num_labels_total", 0) for r in recs])))
+        all_d = float(np.mean([r["dice_sym"] for r in recs]))
+        seen_vals = [r["dice_sym_seen"] for r in recs if r.get("dice_sym_seen") is not None]
+        unseen_vals = [r["dice_sym_unseen"] for r in recs if r.get("dice_sym_unseen") is not None]
+        seen_s = f"{np.mean(seen_vals):.4f}" if seen_vals else "—"
+        unseen_s = f"{np.mean(unseen_vals):.4f}" if unseen_vals else "—"
+        t_def = float(np.mean([r["_deformable_seconds"] for r in recs]))
+        rows.append(f"| {reg} | {len(recs)} | {opt_n} / {tot_n} | {all_d:.4f} | {seen_s} | {unseen_s} | {t_def:.1f} |")
+    if not rows:
+        return []
+    return [
+        "### Détail supervisé : labels optimisés (`seen`) vs. tenus à l'écart (`unseen` / held-out)",
+        "",
+        "| Modèle | n | Labels opt. / total | Dice global (sym) | Dice seen (sym) | Dice unseen / held-out (sym) | t déf. (s) |",
+        "|---|---|---|---|---|---|---|",
+        *rows,
+    ]
+
+
 def _fmt_dice(rec):
     """'dice_sym=… dice_fixed=… dice_moving=…' for a successful record (nan when a library does not report a value)."""
     g = lambda k: float(rec.get(k, float("nan")))  # noqa: E731
-    return f"dice_sym={g('dice_sym'):.4f} dice_fixed={g('dice_fixed'):.4f} dice_moving={g('dice_moving'):.4f}"
+    base = f"dice_sym={g('dice_sym'):.4f} dice_fixed={g('dice_fixed'):.4f} dice_moving={g('dice_moving'):.4f}"
+    if rec.get("dice_sym_seen") is not None:
+        base += f" seen={float(rec['dice_sym_seen']):.4f}"
+        if rec.get("dice_sym_unseen") is not None:
+            base += f" unseen={float(rec['dice_sym_unseen']):.4f}"
+    return base
 
 
 def _aggregate3(results, models, pairs):
@@ -1176,7 +1224,7 @@ def _fireants_pair_table(results, pairs, models):
 
 
 def main():
-    global FAIR, KEEP_FIELDS, SCRATCH_BASE, LABEL_WEIGHT
+    global FAIR, KEEP_FIELDS, SCRATCH_BASE, LABEL_WEIGHT, LABEL_MAX_COUNT, LABEL_SUBSET
     global FIREANTS_PRESET, FIREANTS_TOLERANCE, FIREANTS_OVERRIDES, SWEEP_SET, FIREANTS_NORMALIZE, FIREANTS_VERBOSE, ANTS_MODEL
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pairs", type=int, nargs="+", default=PAIR_INDICES_DEFAULT)
@@ -1190,8 +1238,13 @@ def main():
                          "navier / div_curl: syntx 6.44's continuum regularizers (navier = both libraries' canonical default). "
                          "greedy = navier + cfl (6.44 defaults), greedy_gaussian = the former gaussian + adam greedy.")
     ap.add_argument("--label-weight", type=float, default=1.0,
-                    help="Per-label MSQ weight for the label_* arms (default 1). "
-                         "These supervised arms optimize the same DKT31 labels used for Dice scoring.")
+                    help="Per-label MSQ weight for the label_* arms (default 1).")
+    ap.add_argument("--max-labels", type=int, default=16,
+                    help="Maximum number of DKT31 labels optimized by label_* arms via deterministic bilateral "
+                         "selection (default 16 = 8 L/R pairs; 0 uses all common labels). Global Dice is still "
+                         "evaluated over all 62 DKT31 labels, plus separate seen/unseen (held-out) Dice.")
+    ap.add_argument("--label-subset", type=int, nargs="+", default=None,
+                    help="Explicit DKT31 label IDs to optimize in label_* arms (overrides --max-labels).")
     ap.add_argument("--device", default=None,
                     help="cuda / mps / cpu. Default: auto-detect (cuda, then mps, then cpu), passed identically to both libraries.")
     ap.add_argument("--inverse-schedule", choices=["refresh", "per_iteration", "end_of_level"], default=None,
@@ -1305,6 +1358,10 @@ def main():
     LABEL_WEIGHT = args.label_weight
     if not math.isfinite(LABEL_WEIGHT) or LABEL_WEIGHT <= 0:
         ap.error("--label-weight must be finite and positive")
+    LABEL_MAX_COUNT = args.max_labels
+    if LABEL_MAX_COUNT < 0:
+        ap.error("--max-labels must be >= 0 (0 = all common labels)")
+    LABEL_SUBSET = list(args.label_subset) if args.label_subset is not None else None
     args.models = [m for m in args.models if m not in ANTSTORCH_ONLY_MODELS] + [m for m in args.models if m in ANTSTORCH_ONLY_MODELS]
     if args.fireants:
         import torch  # (local: main() imports torch locally elsewhere, which makes the name local to this function)
@@ -1459,18 +1516,28 @@ f"antstorch inverse_schedule : {_eff_schedule}"
     md_lines.append("## Résumé apparié (paires où les deux bibliothèques ont réussi ; temps = partie déformable seule)")
     md_lines.append("")
     if any(model in LABEL_MODELS for model in args.models):
+        subset_desc = (
+            f"explicit subset ({len(LABEL_SUBSET)} IDs: {LABEL_SUBSET})"
+            if LABEL_SUBSET is not None
+            else ("all common DKT31 labels" if LABEL_MAX_COUNT == 0
+                  else f"deterministic bilateral subset of up to {LABEL_MAX_COUNT} DKT31 labels")
+        )
         md_lines.extend([
             "", "**Supervised label-guided arms:** `label_syn` (labels only) and `label_intensity_syn` (labels + T1), "
             "Gaussian SyN; `label_navier_syn` / `label_intensity_navier_syn` and `label_sobolev_syn` / "
-            "`label_intensity_sobolev_syn`, the same with the navier / sobolev regularizer; "
-            "optimize the same DKT31 labels used for Dice scoring. Their Dice measures fit to supplied anatomy, "
-            "not held-out accuracy, and is not a like-for-like comparison with intensity-only arms. "
+            "`label_intensity_sobolev_syn`, the same with the navier / sobolev regularizer. "
+            f"Label selection: {subset_desc}. Global `dice_sym` is evaluated on all 62 DKT31 labels, while "
+            "`dice_sym_seen` and `dice_sym_unseen` separate optimized vs. held-out labels. "
             f"Per-label MSQ weight: {LABEL_WEIGHT}. Both start from the cached canonical affine "
             "(see each record’s `_affine_source`), levels 4/2/1 and iterations 100/100/20; "
             "the T1 term uses CC radius 2 with weight 1. Label arms keep native ANTsTorch optimizer settings "
             "unless explicitly overridden; fair-mode syntx loop overrides do not apply.", "",
         ])
     md_lines.extend(_aggregate(results, args.models, args.skip_syntx))
+    label_split_lines = _aggregate_label_split(results, args.models)
+    if label_split_lines:
+        md_lines.append("")
+        md_lines.extend(label_split_lines)
     md_lines.append("")
     md_lines.append("## Détail par paire")
     md_lines.append("")

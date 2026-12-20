@@ -147,3 +147,104 @@ def test_greedy_arms_do_not_force_adam_on_navier(tmp_path, monkeypatch):
     from antstorch.syn.core.optimizers import validate_regularizer_optimizer_pair
     for kw in comparison.GREEDY_ARM_KWARGS.values():
         validate_regularizer_optimizer_pair(kw.get('regularizer', 'navier'), kw.get('optimizer'))
+
+
+def test_select_label_subset_bilateral_dkt31():
+    """On a 62-label bilateral DKT31 map, select_label_subset picks matched L/R pairs."""
+    import ants
+    import numpy as np
+    from antstorch.benchmark.evaluate import select_label_subset
+
+    left_ids = [1002, 1003, *range(1005, 1032), 1034, 1035]
+    right_ids = [i + 1000 for i in left_ids]
+    all_ids = left_ids + right_ids
+    assert len(all_ids) == 62
+
+    arr = np.zeros((16, 16, 16), dtype=np.float32)
+    for idx, lid in enumerate(all_ids):
+        arr[idx % 16, (idx // 16) % 16, 1] = float(lid)
+    img = ants.from_numpy(arr)
+
+    fl_opt, ml_opt, sel, held = select_label_subset(img, img, max_labels=16)
+    assert len(sel) == 16
+    assert len(held) == 46
+    assert set(sel).isdisjoint(held)
+    assert sorted(sel + held) == sorted(all_ids)
+    sel_left = [i for i in sel if i < 2000]
+    sel_right = [i for i in sel if i >= 2000]
+    assert len(sel_left) == len(sel_right) == 8
+    assert [i + 1000 for i in sel_left] == sel_right
+    # Filtered images contain only selected IDs + background 0; original untouched
+    assert sorted(int(v) for v in np.unique(fl_opt.numpy()) if v > 0) == sel
+    assert len(np.unique(img.numpy())) == 63
+
+    # max_labels=0 keeps all 62 labels
+    _, _, sel_all, held_all = select_label_subset(img, img, max_labels=0)
+    assert len(sel_all) == 62 and held_all == []
+
+    # Explicit subset overrides max_labels
+    explicit = [1002, 2002, 1028, 2028]
+    _, _, sel_exp, held_exp = select_label_subset(img, img, max_labels=16, label_ids=explicit)
+    assert sel_exp == sorted(explicit)
+    assert len(held_exp) == 58
+
+
+def test_label_cli_forwards_max_labels_and_label_subset(tmp_path, monkeypatch):
+    from antstorch.benchmark import evaluate
+    comparison = load_script('compare_syntx_antstorch_mindboggle')
+    monkeypatch.setattr(comparison, 'LABEL_MAX_COUNT', 20)
+    monkeypatch.setattr(comparison, 'LABEL_SUBSET', [1002, 2002])
+    captured = {}
+
+    def evaluate_stub(**kwargs):
+        captured.update(kwargs)
+        return dict(runtime_seconds=2., affine_seconds=1.)
+
+    monkeypatch.setattr(evaluate, 'evaluate_mindboggle_pair', evaluate_stub)
+    result = comparison._run_antstorch('label_syn', 0, 'cpu', str(tmp_path))
+    assert result['_status'] == 'SUCCESS'
+    assert captured['label_max_count'] == 20
+    assert captured['label_subset'] == [1002, 2002]
+
+
+def test_label_only_cli_with_max_labels_reports_seen_and_unseen_dice(mock_mindboggle_dataset, tmp_path, monkeypatch):
+    import torch
+    from antstorch.ants_transform_io import write_affine_transform
+    from antstorch.benchmark import evaluate
+
+    pairs_csv, data_dir = mock_mindboggle_dataset
+    comparison = load_script('compare_syntx_antstorch_mindboggle')
+    out = tmp_path / 'comparison_partial'
+    affines = out / 'antstorch_canonical_affines'
+    affines.mkdir(parents=True)
+    write_affine_transform(torch.eye(3), torch.zeros(3), 3, str(affines / 'pair_000_0GenericAffine.mat'))
+    (affines / 'pair_000_affine_info.json').write_text(json.dumps({'source': 'syntx', 'runtime_seconds': 0.}))
+    from antstorch.benchmark.data import load_mindboggle_pair
+    fixed = load_mindboggle_pair(0, pairs_csv=pairs_csv, data_dir=data_dir, use_n4=False)['fixed']
+    monkeypatch.setattr(comparison, '_JAC_LAST', (0, fixed))
+    real_evaluate = evaluate.evaluate_mindboggle_pair
+
+    def tiny_evaluate(**kwargs):
+        kwargs.update(pairs_csv=pairs_csv, data_dir=data_dir, use_n4=False,
+                      levels=(1,), reg_iterations=(1,))
+        return real_evaluate(**kwargs)
+
+    monkeypatch.setattr(evaluate, 'evaluate_mindboggle_pair', tiny_evaluate)
+    monkeypatch.setattr(comparison.sys, 'argv', [
+        'benchmark', '--pairs', '0', '--models', 'label_syn', '--max-labels', '2',
+        '--skip-syntx', '--no-warmup', '--device', 'cpu', '--out-dir', str(out),
+    ])
+    comparison.main()
+    records = json.loads((out / 'comparison_results.json').read_text())
+    assert len(records) == 1
+    rec = records[0]
+    assert rec['_status'] == 'SUCCESS'
+    assert rec['label_supervision_mode'] == 'partial'
+    assert rec['num_labels_total'] == 3
+    assert rec['num_labels_optimized'] == 2
+    assert rec['num_labels_heldout'] == 1
+    assert 0.0 <= rec['dice_sym_seen'] <= 1.0
+    assert 0.0 <= rec['dice_sym_unseen'] <= 1.0
+    summary = (out / 'comparison_summary.md').read_text()
+    assert 'Dice seen (sym)' in summary
+    assert 'Dice unseen / held-out (sym)' in summary

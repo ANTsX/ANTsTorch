@@ -54,9 +54,17 @@ import torch
 import ants
 
 from antstorch.benchmark.data import load_mindboggle_pair
-from antstorch.benchmark.metrics import compute_bidirectional_dice, compute_jacobian_metrics
+from antstorch.benchmark.metrics import (
+    compute_bidirectional_dice,
+    compute_bidirectional_dice_split,
+    compute_jacobian_metrics,
+)
 from antstorch.ants_transform_io import read_affine_transform
 from antstorch.syn import syn_registration, label_image_registration
+
+# Default number of labels optimized by supervised label_* arms (8 L/R DKT31
+# bilateral pairs out of 62 -> ~1/4 of the cortical labels; 0/None keeps all).
+DEFAULT_LABEL_MAX_COUNT = 16
 
 # The '_syn' suffix on every key here is deliberate, not decorative: it
 # disambiguates these dense-SyN-stage model names from _BSPLINE_SVF_MODELS
@@ -151,6 +159,93 @@ _SYN_FORWARDED_KWARGS = (
     "optimizer", "optimizer_lr", "adam_betas", "adam_eps",
     "smoothing_sigmas",
 )
+
+
+def select_label_subset(fixed_labels, moving_labels, *, max_labels=DEFAULT_LABEL_MAX_COUNT, label_ids=None):
+    """Select a deterministic bilateral subset of common nonzero labels for guided registration.
+
+    Parameters
+    ----------
+    fixed_labels, moving_labels : ants.ANTsImage
+        Full integer label maps (e.g. 62 bilateral DKT31 cortical labels).
+    max_labels : int or None, default 16
+        Maximum number of labels to retain for optimization. ``None`` or ``0``
+        retains all common nonzero labels. When DKT31 left/right pairs
+        (``1000..1999`` paired with ``id + 1000``) are present, matched
+        bilateral pairs are spaced evenly across the sorted IDs.
+    label_ids : sequence of int, optional
+        Explicit label IDs to retain (overrides ``max_labels``).
+
+    Returns
+    -------
+    fixed_opt, moving_opt : ants.ANTsImage
+        Filtered copies containing only the selected labels (all other voxels 0).
+    selected_ids : list of int
+        Sorted label IDs kept for optimization.
+    heldout_ids : list of int
+        Sorted common nonzero label IDs excluded from optimization (held-out).
+    """
+    fa = fixed_labels.numpy()
+    ma = moving_labels.numpy()
+    common = np.intersect1d(np.unique(fa), np.unique(ma))
+    common_ids = [int(round(v)) for v in common if np.isfinite(v) and v > 0]
+    if not common_ids:
+        raise ValueError("No common nonzero labels found between fixed and moving label maps")
+
+    if label_ids is not None:
+        requested = {int(v) for v in label_ids}
+        selected_ids = [lid for lid in common_ids if lid in requested]
+        if not selected_ids:
+            raise ValueError(
+                f"None of the requested label_subset IDs {sorted(requested)} are present in common labels"
+            )
+    elif max_labels is None or int(max_labels) <= 0 or int(max_labels) >= len(common_ids):
+        selected_ids = list(common_ids)
+    else:
+        target = int(max_labels)
+        common_set = set(common_ids)
+        # Group DKT-style bilateral pairs (1xxx left <-> 2xxx right) first so
+        # subsets stay hemispherically balanced across the cortex.
+        bilateral_pairs = [
+            (lid, lid + 1000)
+            for lid in common_ids
+            if 1000 <= lid < 2000 and (lid + 1000) in common_set
+        ]
+        paired_ids = {x for pair in bilateral_pairs for x in pair}
+        chosen = []
+        if bilateral_pairs and target >= 2:
+            n_pairs = min(len(bilateral_pairs), target // 2)
+            pair_indices = sorted(
+                set(int(i) for i in np.round(np.linspace(0, len(bilateral_pairs) - 1, n_pairs)))
+            )
+            for idx in pair_indices:
+                chosen.extend(bilateral_pairs[idx])
+        remaining_slots = target - len(chosen)
+        if remaining_slots > 0:
+            chosen_set = set(chosen)
+            pool = [lid for lid in common_ids if lid not in paired_ids and lid not in chosen_set]
+            if len(pool) < remaining_slots:
+                pool.extend(lid for lid in common_ids if lid not in chosen_set and lid not in set(pool))
+            if pool:
+                take = min(len(pool), remaining_slots)
+                pick_indices = sorted(
+                    set(int(i) for i in np.round(np.linspace(0, len(pool) - 1, take)))
+                )
+                chosen.extend(pool[i] for i in pick_indices)
+        selected_ids = sorted(set(chosen))
+
+    selected_set = set(selected_ids)
+    heldout_ids = [lid for lid in common_ids if lid not in selected_set]
+
+    if not heldout_ids:
+        return fixed_labels, moving_labels, selected_ids, heldout_ids
+
+    sel_arr = np.asarray(selected_ids, dtype=fa.dtype)
+    fa_filt = np.where(np.isin(fa, sel_arr), fa, 0).astype(fa.dtype, copy=False)
+    ma_filt = np.where(np.isin(ma, sel_arr), ma, 0).astype(ma.dtype, copy=False)
+    fixed_opt = fixed_labels.new_image_like(fa_filt)
+    moving_opt = moving_labels.new_image_like(ma_filt)
+    return fixed_opt, moving_opt, selected_ids, heldout_ids
 
 
 def _is_deformable_only_ants_transform(type_of_transform: str) -> bool:
@@ -837,9 +932,15 @@ def evaluate_mindboggle_pair(
         label_kwargs.setdefault("levels", (4, 2, 1))
         label_kwargs.setdefault("reg_iterations", (100, 100, 20))
         label_kwargs.setdefault("regularizer", _LABEL_MODEL_REGULARIZER[model_lower])
+        fl_opt, ml_opt, optimized_label_ids, heldout_label_ids = select_label_subset(
+            fl,
+            ml,
+            max_labels=kwargs.get("label_max_count", DEFAULT_LABEL_MAX_COUNT),
+            label_ids=kwargs.get("label_subset", None),
+        )
         with_intensity = model_lower.startswith("label_intensity")
         res_reg = label_image_registration(
-            fixed_label_images=fl, moving_label_images=ml,
+            fixed_label_images=fl_opt, moving_label_images=ml_opt,
             fixed_intensity_images=fi if with_intensity else None,
             moving_intensity_images=mi if with_intensity else None,
             initial_transforms=[affine_path],
@@ -955,7 +1056,15 @@ def evaluate_mindboggle_pair(
                 indent=2,
             )
 
-    df_fixed, df_moving, dice_sym = compute_bidirectional_dice(fl, ml, fi, mi, fwd_tx, inv_tx, which_inv)
+    if model_lower in _LABEL_MODELS:
+        dice_split = compute_bidirectional_dice_split(
+            fl, ml, fi, mi, fwd_tx, inv_tx, optimized_label_ids, which_inv
+        )
+        df_fixed, df_moving, dice_sym = dice_split["all"]
+        seen_fixed, seen_moving, seen_sym = dice_split["seen"]
+        unseen_fixed, unseen_moving, unseen_sym = dice_split["unseen"]
+    else:
+        df_fixed, df_moving, dice_sym = compute_bidirectional_dice(fl, ml, fi, mi, fwd_tx, inv_tx, which_inv)
 
     fwd_warp_file = next(x for x in fwd_tx if isinstance(x, str) and x.endswith(".nii.gz"))
     jac = compute_jacobian_metrics(fi, fwd_warp_file)
@@ -990,9 +1099,21 @@ def evaluate_mindboggle_pair(
     if model_lower in _LABEL_MODELS:
         record.update(
             supervision="evaluation_labels",
+            label_supervision_mode="partial" if heldout_label_ids else "full",
             labels_used_for_optimization=True,
             intensity_images_used_for_deformation=model_lower.startswith("label_intensity"),
             label_image_weighting=kwargs.get("label_image_weighting", 1.0),
+            num_labels_total=len(optimized_label_ids) + len(heldout_label_ids),
+            num_labels_optimized=len(optimized_label_ids),
+            num_labels_heldout=len(heldout_label_ids),
+            optimized_label_ids=optimized_label_ids,
+            heldout_label_ids=heldout_label_ids,
+            dice_sym_seen=seen_sym,
+            dice_fixed_seen=seen_fixed,
+            dice_moving_seen=seen_moving,
+            dice_sym_unseen=unseen_sym,
+            dice_fixed_unseen=unseen_fixed,
+            dice_moving_unseen=unseen_moving,
             registration_provenance=res_reg.get("provenance", {}),
         )
     clean_device_cache()
