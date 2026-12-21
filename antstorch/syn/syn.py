@@ -495,6 +495,8 @@ def _fit_syn_level(
     inverse_method: str,
     in_loop_inverse_steps: int,
     verbose: bool,
+    check_interval: int = 1,
+    check_after: Optional[int] = None,
     level_index: int,
     num_levels: int,
     gaussian_sigma_mode: str = "physical",
@@ -830,10 +832,12 @@ def _fit_syn_level(
             warp_l2r_inv = update_inverse_field_nd(
                 warp_l2r, warp_l2r_inv, steps=in_loop_inverse_steps, method=inverse_method,
                 spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+                check_interval=check_interval, check_after=check_after,
             )
             warp_r2l_inv = update_inverse_field_nd(
                 warp_r2l, warp_r2l_inv, steps=in_loop_inverse_steps, method=inverse_method,
                 spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+                check_interval=check_interval, check_after=check_after,
             )
         elif inverse_schedule == "refresh" and ((iteration + 1) % inv_refresh_every == 0 or iteration == iterations - 1):
             # syntx >= 6.35 ("Option A"): the warm-started in-loop inverses are refreshed every
@@ -843,11 +847,13 @@ def _fit_syn_level(
                 warp_l2r, warp_l2r_inv, steps=in_loop_inverse_steps, method=inverse_method,
                 max_error_threshold=inv_tolerance, mean_error_threshold=inv_tolerance * 0.01,
                 spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+                check_interval=check_interval, check_after=check_after,
             )
             warp_r2l_inv = update_inverse_field_nd(
                 warp_r2l, warp_r2l_inv, steps=in_loop_inverse_steps, method=inverse_method,
                 max_error_threshold=inv_tolerance, mean_error_threshold=inv_tolerance * 0.01,
                 spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+                check_interval=check_interval, check_after=check_after,
             )
 
         history.append(current)
@@ -881,11 +887,13 @@ def _fit_syn_level(
             warp_l2r, warp_l2r_inv, steps=polish_steps, method=inverse_method,
             max_error_threshold=polish_inv_tol, mean_error_threshold=polish_inv_tol * 0.01,
             spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+            check_interval=check_interval, check_after=check_after,
         )
         warp_r2l_inv = update_inverse_field_nd(
             warp_r2l, warp_r2l_inv, steps=polish_steps, method=inverse_method,
             max_error_threshold=polish_inv_tol, mean_error_threshold=polish_inv_tol * 0.01,
             spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+            check_interval=check_interval, check_after=check_after,
         )
 
     if inverse_schedule == "end_of_level" and level_index == num_levels - 1:
@@ -896,10 +904,12 @@ def _fit_syn_level(
         warp_l2r_inv = update_inverse_field_nd(
             warp_l2r, -warp_l2r, steps=end_of_level_inverse_steps, method=inverse_method,
             spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+            check_interval=check_interval, check_after=check_after,
         )
         warp_r2l_inv = update_inverse_field_nd(
             warp_r2l, -warp_r2l, steps=end_of_level_inverse_steps, method=inverse_method,
             spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
+            check_interval=check_interval, check_after=check_after,
         )
 
     return tuple(None if field is None else field.detach()
@@ -1086,6 +1096,8 @@ def syn_registration(
     total_field_spline_distance: Optional[Union[float, Sequence[float]]] = None,
     bspline_enforce_stationary_boundary: bool = True,
     inverse_method: str = "hybrid_lm",
+    check_interval: int = 1,
+    check_after: Optional[int] = None,
     in_loop_inverse_steps: Optional[int] = None,
     inverse_schedule: Optional[str] = None,
     end_of_level_inverse_steps: int = 30,
@@ -1397,6 +1409,13 @@ def syn_registration(
     default (bit-identical to pre-2026-12-20 behavior); a throttled
     ``'anderson'`` closing part of this gap without changing algorithms is
     a possible follow-up, not yet implemented.
+
+    ``check_interval``/``check_after`` (``'anderson'`` only, ignored
+    otherwise; defaults ``1``/``None`` check every solver iteration,
+    bit-identical to pre-2026-12-20 behavior) throttle that early-exit
+    check the same way syntx's own Anderson does -- see
+    :func:`antstorch.syn.core.inverse.update_inverse_field_nd_anderson`'s
+    docstring for the mechanics and why it's safe to check late.
 
     ``inverse_schedule`` chooses *when* those inverses are maintained.
     ``'refresh'`` (the syntx-aligned default, syntx >= 6.35.0 "Option A",
@@ -2040,6 +2059,8 @@ def syn_registration(
             shrink_factor=factor,
             antisymmetric=antisymmetric,
             inverse_method=inverse_method,
+            check_interval=check_interval,
+            check_after=check_after,
             in_loop_inverse_steps=in_loop_inverse_steps,
             inverse_schedule=inverse_schedule,
             end_of_level_inverse_steps=end_of_level_inverse_steps,
@@ -2222,6 +2243,8 @@ def syn_registration(
             "bspline_enforce_stationary_boundary": bspline_enforce_stationary_boundary,
             "antisymmetric": antisymmetric,
             "inverse_method": inverse_method,
+            "check_interval": check_interval,
+            "check_after": check_after,
             "metric_chunks": metric_chunks,
             "inverse_schedule": inverse_schedule,
             "pyramid": pyramid,

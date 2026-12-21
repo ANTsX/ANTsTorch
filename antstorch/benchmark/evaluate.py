@@ -152,7 +152,7 @@ _SYN_FORWARDED_KWARGS = (
     "update_field_mesh_size_at_base_level", "total_field_mesh_size_at_base_level",
     "update_field_spline_distance", "total_field_spline_distance",
     "bspline_enforce_stationary_boundary", "syn_metric", "neighborhood_radius",
-    "antisymmetric", "inverse_method", "in_loop_inverse_steps", "padding_mode",
+    "antisymmetric", "inverse_method", "check_interval", "check_after", "in_loop_inverse_steps", "padding_mode",
     "inverse_schedule", "end_of_level_inverse_steps", "inv_refresh_every", "polish_inv_steps", "polish_inv_tol",
     "compose_polish_tol", "compose_polish_steps", "inv_tolerance", "pyramid", "stationary_boundary", "syntx_parity", "use_analytical_gradients", "sobolev_alpha",
     "gaussian_sigma_mode", "conservative_smooth", "syntx_defaults",
