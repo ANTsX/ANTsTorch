@@ -125,6 +125,23 @@ def separable_gaussian_filter(grid: torch.Tensor, sigma, spacing=None, sigma_mod
     if all(s <= 0.0 for s in sigma_list):
         return grid
 
+    if num_spatial == 3 and grid.dtype == torch.float32 and not (grid.requires_grad and torch.is_grad_enabled()):
+        # syntx's separable Gaussian kernels (core._gauss_fused_kernels: 3-D thread grid, 32-bit
+        # indexing), fed the same 1-D weights as every other path below: same sums, much faster on MPS
+        # than the DiReCT kernel's 1-D grid. ANTSTORCH_DISABLE_FUSED_SYN_KERNELS=1 skips them.
+        from ._fused_kernels import has_runtime_kernel_backend
+
+        if has_runtime_kernel_backend(device):
+            from ._gauss_fused_kernels import fused_separable_gaussian_3d
+
+            weights_zyx = [
+                get_cached_gaussian_kernel_1d(s, device, dtype, maximum_error=maximum_error).reshape(-1) if s > 0.0 else None
+                for s in sigma_list
+            ]
+            fused_out = fused_separable_gaussian_3d(grid, weights_zyx, channels_last=True, mode="replicate")
+            if fused_out is not None:
+                return fused_out
+
     if num_spatial == 3 and grid.dtype == torch.float32:
         from ...direct import _kernels
 
