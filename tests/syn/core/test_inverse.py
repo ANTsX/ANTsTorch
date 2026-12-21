@@ -233,3 +233,47 @@ def test_hybrid_lm_polish_reduces_inverse_error_and_never_increases_it_per_voxel
     assert float(e1.max()) < float(e0.max())
     assert float(e1.mean()) < float(e0.mean())
     assert bool((e1 <= e0 + 1e-9).all())
+
+
+# --- fused GPU Anderson (core._inv_fused_kernels, ported from syntx) --------------------------------
+
+_GPU = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else None)
+
+
+def _smooth_disp(amplitude, seed, shape=(30, 34, 28)):
+    from antstorch.syn.core.smoothing import get_boundary_mask
+
+    gen = torch.Generator().manual_seed(seed)
+    coarse = torch.randn((1, 3, 5, 5, 5), generator=gen, dtype=torch.float32)
+    field = amplitude * torch.nn.functional.interpolate(coarse, size=shape, mode="trilinear", align_corners=True)
+    field = field.movedim(1, -1).contiguous()
+    return field * get_boundary_mask(shape, field.device, field.dtype)
+
+
+@pytest.mark.skipif(_GPU is None, reason="needs CUDA or MPS")
+@pytest.mark.parametrize("batch", [1, 2])
+def test_fused_gpu_anderson_matches_the_pytorch_path(monkeypatch, batch):
+    import numpy as np
+    from antstorch.syn.core import _inv_fused_kernels
+    from antstorch.syn.core.inverse import update_inverse_field_nd_anderson
+
+    meta = dict(spacing=(1.0, 1.1, 0.9), origin=(2.0, -1.0, 0.5), direction=np.eye(3).flatten())
+    W = torch.cat([_smooth_disp(2.0, seed) for seed in range(batch)]).to(_GPU)
+
+    used = []
+    for name in ("fused_inverse_residual_3d", "fused_inverse_fp_step_3d", "fused_anderson_step_m5"):
+        real = getattr(_inv_fused_kernels, name)
+        monkeypatch.setattr(_inv_fused_kernels, name,
+                            lambda *a, _real=real, _name=name, **k: used.append(_name) or _real(*a, **k))
+    stats_fused = {}
+    fused = update_inverse_field_nd_anderson(W, None, steps=15, check_interval=3, check_after=3,
+                                             stats=stats_fused, **meta)
+    assert {"fused_inverse_residual_3d", "fused_inverse_fp_step_3d", "fused_anderson_step_m5"} <= set(used)
+
+    monkeypatch.setenv("ANTSTORCH_DISABLE_FUSED_SYN_KERNELS", "1")
+    stats_ref = {}
+    ref = update_inverse_field_nd_anderson(W, None, steps=15, check_interval=3, check_after=3,
+                                           stats=stats_ref, **meta)
+    # float32 on both paths, different reduction orders: compare at a fraction of a voxel's 1e-3.
+    torch.testing.assert_close(fused.cpu(), ref.cpu(), rtol=0, atol=2e-3)
+    assert abs(stats_fused["steps"] - stats_ref["steps"]) <= 3

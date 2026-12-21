@@ -770,6 +770,44 @@ def _fit_syn_level(
         metric_chunks=metric_chunks, use_analytical_gradients=use_analytical_gradients,
     )
 
+    # Half-warp inverse pairs (syntx's _inverse_pair). With method='anderson' and the default convergence
+    # checks, both half-warps are inverted in ONE batched call on levels under 4,194,304 voxels (two calls
+    # above), and the stopping test -- one host sync each time it runs -- first runs at the iteration the
+    # same call site needed last time (else 3), then every 3 (4 above 16,777,216 voxels). Anderson freezes
+    # an element once it converges, so neither batching nor test timing changes the result, only the syncs.
+    inv_step_hint: Dict[object, int] = {}
+    lvl_vox = int(np.prod(fixed_meta["torch_shape"]))
+    adaptive_inv_checks = inverse_method == "anderson" and int(check_interval) == 1 and check_after is None
+    inv_geom = dict(spacing=fixed_meta["spacing"], origin=fixed_meta["origin"],
+                    direction=fixed_meta["direction"], X_phys=X_phys)
+
+    def _invert_pair(fwd_l, fwd_r, init_l, init_r, key, steps, **thresholds):
+        common = dict(steps=steps, method=inverse_method, **inv_geom, **thresholds)
+        if not adaptive_inv_checks:
+            return (update_inverse_field_nd(fwd_l, init_l, check_interval=check_interval, check_after=check_after, **common),
+                    update_inverse_field_nd(fwd_r, init_r, check_interval=check_interval, check_after=check_after, **common))
+        init_l = -fwd_l if init_l is None else init_l
+        init_r = -fwd_r if init_r is None else init_r
+        if lvl_vox >= 4_194_304:
+            out = []
+            for side, fwd, init in (("l", fwd_l, init_l), ("r", fwd_r, init_r)):
+                stats = {}
+                hint = inv_step_hint.get((key, side))
+                out.append(update_inverse_field_nd(
+                    fwd, init, check_after=hint if hint is not None else min(3, steps),
+                    check_interval=4 if lvl_vox > 16_777_216 else 3, stats=stats, **common))
+                if "steps" in stats:
+                    inv_step_hint[(key, side)] = stats["steps"]
+            return out[0], out[1]
+        stats = {}
+        hint = inv_step_hint.get(key)
+        out = update_inverse_field_nd(
+            torch.cat([fwd_l, fwd_r]), torch.cat([init_l, init_r]),
+            check_after=hint if hint is not None else min(3, steps), check_interval=3, stats=stats, **common)
+        if "steps" in stats:
+            inv_step_hint[key] = stats["steps"]
+        return out[0:1], out[1:2]
+
     history = []
     for iteration in range(iterations):
         if fused_cc is not None:
@@ -946,32 +984,15 @@ def _fit_syn_level(
         # 'end_of_level' skips it here and inverts once after the last level's
         # iterations (see below).
         if inverse_schedule == "per_iteration":
-            warp_l2r_inv = update_inverse_field_nd(
-                warp_l2r, warp_l2r_inv, steps=in_loop_inverse_steps, method=inverse_method,
-                spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
-                check_interval=check_interval, check_after=check_after,
-            )
-            warp_r2l_inv = update_inverse_field_nd(
-                warp_r2l, warp_r2l_inv, steps=in_loop_inverse_steps, method=inverse_method,
-                spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
-                check_interval=check_interval, check_after=check_after,
-            )
+            warp_l2r_inv, warp_r2l_inv = _invert_pair(
+                warp_l2r, warp_r2l, warp_l2r_inv, warp_r2l_inv, "inv", in_loop_inverse_steps)
         elif inverse_schedule == "refresh" and ((iteration + 1) % inv_refresh_every == 0 or iteration == iterations - 1):
             # syntx >= 6.35 ("Option A"): the warm-started in-loop inverses are refreshed every
             # inv_refresh_every iterations of this level (and at its last scheduled iteration),
             # with syntx's tolerance (max inv_tolerance, mean inv_tolerance / 100, in voxels).
-            warp_l2r_inv = update_inverse_field_nd(
-                warp_l2r, warp_l2r_inv, steps=in_loop_inverse_steps, method=inverse_method,
-                max_error_threshold=inv_tolerance, mean_error_threshold=inv_tolerance * 0.01,
-                spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
-                check_interval=check_interval, check_after=check_after,
-            )
-            warp_r2l_inv = update_inverse_field_nd(
-                warp_r2l, warp_r2l_inv, steps=in_loop_inverse_steps, method=inverse_method,
-                max_error_threshold=inv_tolerance, mean_error_threshold=inv_tolerance * 0.01,
-                spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
-                check_interval=check_interval, check_after=check_after,
-            )
+            warp_l2r_inv, warp_r2l_inv = _invert_pair(
+                warp_l2r, warp_r2l, warp_l2r_inv, warp_r2l_inv, "inv", in_loop_inverse_steps,
+                max_error_threshold=inv_tolerance, mean_error_threshold=inv_tolerance * 0.01)
 
         history.append(current)
         if verbose:
@@ -1003,18 +1024,9 @@ def _fit_syn_level(
         # after the best-state restore. With polish_inv_steps=0 and a refresh cadence > 1, syntx
         # still polishes, with max(in_loop_inverse_steps, 10) steps.
         polish_steps = polish_inv_steps if polish_inv_steps > 0 else max(int(in_loop_inverse_steps), 10)
-        warp_l2r_inv = update_inverse_field_nd(
-            warp_l2r, warp_l2r_inv, steps=polish_steps, method=inverse_method,
-            max_error_threshold=polish_inv_tol, mean_error_threshold=polish_inv_tol * 0.01,
-            spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
-            check_interval=check_interval, check_after=check_after,
-        )
-        warp_r2l_inv = update_inverse_field_nd(
-            warp_r2l, warp_r2l_inv, steps=polish_steps, method=inverse_method,
-            max_error_threshold=polish_inv_tol, mean_error_threshold=polish_inv_tol * 0.01,
-            spacing=fixed_meta["spacing"], origin=fixed_meta["origin"], direction=fixed_meta["direction"], X_phys=X_phys,
-            check_interval=check_interval, check_after=check_after,
-        )
+        warp_l2r_inv, warp_r2l_inv = _invert_pair(
+            warp_l2r, warp_r2l, warp_l2r_inv, warp_r2l_inv, "polish", polish_steps,
+            max_error_threshold=polish_inv_tol, mean_error_threshold=polish_inv_tol * 0.01)
 
     if inverse_schedule == "end_of_level" and level_index == num_levels - 1:
         # Only the final level's inverse is consumed (by the final composition

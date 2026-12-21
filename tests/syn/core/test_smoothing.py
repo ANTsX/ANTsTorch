@@ -86,3 +86,34 @@ def test_get_boundary_mask_zero_at_rim_one_in_interior():
     assert mask[0, :, 0, 0].sum().item() == 0
     assert mask[0, :, -1, 0].sum().item() == 0
     assert mask[0, 2, 3, 0].item() == 1.0
+
+
+# --- syntx's fused separable Gaussian (core._gauss_fused_kernels) ------------------------------------
+
+_GPU = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else None)
+
+
+@pytest.mark.skipif(_GPU is None, reason="needs CUDA or MPS")
+@pytest.mark.parametrize("sigma, spacing, sigma_mode", [(1.5, None, "voxel"), (3.0, (1.0, 1.2, 0.9), "physical"),
+                                                         ((0.0, 2.0, 1.0), None, "voxel")])
+def test_fused_gpu_gaussian_matches_the_direct_kernel_and_cpu(monkeypatch, sigma, spacing, sigma_mode):
+    from antstorch.syn.core import _gauss_fused_kernels
+    from antstorch.syn.core.smoothing import separable_gaussian_filter
+
+    gen = torch.Generator().manual_seed(0)
+    field = torch.randn((1, 23, 27, 25, 3), generator=gen, dtype=torch.float32)
+    ref_cpu = separable_gaussian_filter(field.double(), sigma, spacing=spacing, sigma_mode=sigma_mode).float()
+
+    used = []
+    real = _gauss_fused_kernels.fused_separable_gaussian_3d
+    monkeypatch.setattr(_gauss_fused_kernels, "fused_separable_gaussian_3d",
+                        lambda *a, **k: used.append(1) or real(*a, **k))
+    fused = separable_gaussian_filter(field.to(_GPU), sigma, spacing=spacing, sigma_mode=sigma_mode)
+    assert used, "the syntx kernel was not used"
+    monkeypatch.setenv("ANTSTORCH_DISABLE_FUSED_SYN_KERNELS", "1")
+    used.clear()
+    direct_kernel = separable_gaussian_filter(field.to(_GPU), sigma, spacing=spacing, sigma_mode=sigma_mode)
+    assert not used
+
+    torch.testing.assert_close(fused.cpu(), direct_kernel.cpu(), rtol=0, atol=1e-6)  # same sums, same order
+    torch.testing.assert_close(fused.cpu(), ref_cpu, rtol=1e-5, atol=1e-6)

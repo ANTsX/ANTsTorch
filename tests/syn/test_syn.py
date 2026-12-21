@@ -1233,3 +1233,40 @@ def test_syn_registration_analytical_sampler_does_not_probe_backward(monkeypatch
         raise
     except Exception:
         pass
+
+
+# --- Anderson inverse call site (syntx's _inverse_pair port, 2026-12-21) ----------------------------
+
+
+@pytest.mark.parametrize("inverse_schedule", ["refresh", "per_iteration"])
+def test_adaptive_anderson_inverse_checks_do_not_change_the_registration(monkeypatch, inverse_schedule):
+    """Batched half-warp pair + stopping test at the previous call's convergence step then every 3
+    iterations (the default) against two separate calls tested every iteration (check_after=1).
+    Anderson freezes converged elements, so the test timing changes nothing: the optimization loop is
+    bitwise identical. The final inverses can still differ at float32 rounding level where a batch of
+    2 is computed by a different code path than a batch of 1 (e.g. antstorch._C on macOS), and the
+    final digital-diffeomorphism projection (threshold decisions per voxel) amplifies that slightly."""
+    import antstorch.syn.syn as syn_module
+
+    calls = []
+    real = syn_module.update_inverse_field_nd
+
+    def spy(W, *args, **kwargs):
+        calls.append((int(W.shape[0]), kwargs.get("check_interval"), kwargs.get("check_after")))
+        return real(W, *args, **kwargs)
+
+    monkeypatch.setattr(syn_module, "update_inverse_field_nd", spy)
+    fixed, moving = _ants_pair_3d()
+    kwargs = dict(type_of_transform="SyNOnly", syn_metric="cc2", levels=(2, 1), reg_iterations=(6, 4),
+                  inverse_method="anderson", inverse_schedule=inverse_schedule, in_loop_inverse_steps=10,
+                  syntx_parity=True, use_analytical_gradients=False, device="cpu")
+    adaptive = syn_registration(fixed, moving, **kwargs)
+    adaptive_calls, calls[:] = list(calls), []
+    every_iteration = syn_registration(fixed, moving, check_after=1, **kwargs)
+
+    assert adaptive_calls and all(batch == 2 and ci == 3 for batch, ci, _ in adaptive_calls)  # small levels: batched
+    assert calls and all(batch == 1 and ci == 1 and ca == 1 for batch, ci, ca in calls)
+    assert adaptive["loss_history"] == every_iteration["loss_history"]
+    for key in ("warpedmovout", "warpedfixout"):
+        a, b = adaptive[key].numpy(), every_iteration[key].numpy()
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-2 * float(np.abs(b).max()))

@@ -9,6 +9,7 @@ velocity fields (used by TVF/SyNGS-style transforms, not the stationary
 B-spline SVF already implemented in ``antstorch.bspline_flows``).
 """
 
+import math
 from typing import Optional
 
 import numpy as np
@@ -19,9 +20,12 @@ from ..._torch_compat import grid_sample
 from .smoothing import separable_gaussian_filter, get_boundary_mask
 from .grid import (
     get_physical_grid_torch,
+    get_physical_to_normalized_affine,
+    physical_disp_to_normalized_fast,
     physical_to_normalized_torch,
     physical_to_normalized_torch_cached,
-    grid_sample_nd
+    grid_sample_nd,
+    sample_field_cf,
 )
 
 
@@ -38,6 +42,50 @@ def _scaled_sq_sum(error: torch.Tensor, scale: torch.Tensor, divide: bool) -> to
         for c in range(1, dim):
             sq.add_((error[..., c:c + 1] * scale[c]).square_())
     return sq
+
+
+def _batch_reduce_amax(x: torch.Tensor) -> torch.Tensor:
+    """Per-batch-item max over all spatial and channel axes.
+
+    Uses a 2-stage 1-axis reduction on 5-D+ tensors so PyTorch MPS never dispatches a
+    4-axis reduction kernel on large 3-D volumes (which corrupts outputs above ~16M elements).
+    """
+    b = x.shape[0]
+    if x.dim() >= 5:
+        return x.reshape(b, x.shape[1], -1).amax(dim=2).amax(dim=1)
+    return x.reshape(b, -1).amax(dim=1)
+
+
+def _batch_reduce_mean(x: torch.Tensor) -> torch.Tensor:
+    """Per-batch-item mean over all spatial and channel axes (2-stage safe on 5-D+ MPS)."""
+    b = x.shape[0]
+    if x.dim() >= 5:
+        return x.reshape(b, x.shape[1], -1).mean(dim=2).mean(dim=1)
+    return x.reshape(b, -1).mean(dim=1)
+
+
+def _batch_reduce_sum(x: torch.Tensor) -> torch.Tensor:
+    """Per-batch-item sum over all spatial and channel axes (2-stage safe on 5-D+ MPS)."""
+    b = x.shape[0]
+    if x.dim() >= 5:
+        return x.reshape(b, x.shape[1], -1).sum(dim=2).sum(dim=1)
+    return x.reshape(b, -1).sum(dim=1)
+
+
+
+def _dot_1d(a: torch.Tensor, b: torch.Tensor, block_size: int = 4_194_304) -> torch.Tensor:
+    """1-D inner product preserving exact ``torch.dot`` for ``n <= block_size`` while blocking
+    very large vectors (>4M elements) to avoid MPS large-inner-dim kernel bugs and float32
+    mantissa swamping."""
+    n = a.numel()
+    if n <= block_size:
+        return torch.dot(a, b)
+    acc = torch.zeros((), device=a.device, dtype=a.dtype)
+    for start in range(0, n, block_size):
+        end = min(start + block_size, n)
+        acc = acc + torch.dot(a[start:end], b[start:end])
+    return acc
+
 
 
 def _multilinear_val_and_jac_torch(
@@ -636,6 +684,68 @@ def integrate_time_varying_velocity_field(
         return phi
 
 
+def _solve_small_spd(A: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """
+    Solve ``A x = b`` for a batch of small symmetric positive-definite systems, A (B, n, n),
+    b (B, n, 1), returning x as (B, 1, n). Jacobi-equilibrated Gauss-Jordan elimination
+    without pivoting using only elementwise kernels: valid for SPD matrices (all pivots
+    positive) and several times cheaper than ``torch.linalg.solve`` for n <= 8 on MPS and
+    CUDA, where the library solve pays a fixed per-call cost far above the arithmetic.
+    """
+    n = A.shape[-1]
+    # Jacobi equilibration D A D y = D b, x = D y with D = diag(A)^-1/2: unit diagonal keeps
+    # the unpivoted elimination accurate on the ill-conditioned Gram matrices Anderson
+    # produces (measured 3.8e-7 against torch.linalg.solve on a 32x32 ripple field, 3.3e-6
+    # without equilibration).
+    d_inv = torch.rsqrt(torch.diagonal(A, dim1=1, dim2=2))          # (B, n)
+    A = A * d_inv.unsqueeze(1) * d_inv.unsqueeze(2)
+    b = b * d_inv.unsqueeze(2)
+    M = torch.cat([A, b], dim=-1)                       # (B, n, n+1)
+    for i in range(n):
+        row = M[:, i:i + 1, :] / M[:, i:i + 1, i:i + 1]  # normalised pivot row (B, 1, n+1)
+        fac = M[:, :, i:i + 1]                           # column i (B, n, 1)
+        M = M - fac * row
+        M = torch.cat([M[:, :i], row, M[:, i + 1:]], dim=1)
+    return (M[:, :, -1] * d_inv).unsqueeze(1)
+
+
+_INV_PHYS_META_CACHE: dict = {}
+
+
+def _get_cached_phys_inv_meta(spatial, spacing, origin, direction, device, dtype):
+    dim = len(spatial)
+    dev_obj = device if isinstance(device, torch.device) else torch.device(device)
+    sh_tup = tuple(int(s) for s in spatial)
+    sp_rev = tuple(float(x) for x in reversed(spacing))
+    or_rev = tuple(float(x) for x in reversed(origin))
+    dir_arr = np.asarray(direction, dtype=np.float64)
+    if dir_arr.ndim == 1:
+        dir_arr = dir_arr.reshape(dim, dim)
+    dir_rev = dir_arr[::-1, ::-1].copy()
+    key = (sh_tup, sp_rev, or_rev, dir_rev.tobytes(), str(dev_obj), dtype)
+    cached = _INV_PHYS_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+    np_dt = np.float64 if dtype == torch.float64 else (np.float16 if dtype == torch.float16 else np.float32)
+    packed = torch.as_tensor(
+        np.vstack([
+            np.asarray(sh_tup, dtype=np_dt)[None, :],
+            np.asarray(sp_rev, dtype=np_dt)[None, :],
+            np.asarray(or_rev, dtype=np_dt)[None, :],
+            dir_rev.astype(np_dt, copy=False),
+        ]),
+        device=dev_obj,
+        dtype=dtype,
+    )
+    shape_t, spacing_t, origin_t, direction_t = packed[0], packed[1], packed[2], packed[3:]
+    M_norm, b_norm = get_physical_to_normalized_affine(shape_t, spacing_t, origin_t, direction_t)
+    res = (shape_t, spacing_t, origin_t, direction_t, M_norm, b_norm)
+    if len(_INV_PHYS_META_CACHE) >= 64:
+        _INV_PHYS_META_CACHE.pop(next(iter(_INV_PHYS_META_CACHE)))
+    _INV_PHYS_META_CACHE[key] = res
+    return res
+
+
 def update_inverse_field_nd_anderson(
     W_disp: torch.Tensor,
     W_inv_disp: torch.Tensor = None,
@@ -651,71 +761,43 @@ def update_inverse_field_nd_anderson(
     stationary_boundary: bool = True,
     check_interval: int = 1,
     check_after: Optional[int] = None,
+    stats: Optional[dict] = None,
 ) -> torch.Tensor:
-    """Anderson-accelerated fixed-point inversion of a displacement field.
+    """
+    Inverse of a displacement field: the fixed-point iteration of ``update_inverse_field_nd``
+    with Anderson acceleration over the last ``m`` iterates.
 
-    Wraps ITK's standard fixed-point iteration ``g(v)`` with Type-I Anderson
-    acceleration (window size ``m``): at each step, a small
-    ``(m_k + 1)``-dimensional least-squares problem is solved over the
-    sliding window of recent residuals to find an extrapolated iterate,
-    typically converging superlinearly rather than the plain fixed point's
-    linear rate.
+    Each accelerated iterate is a least-squares combination of the recent fixed-point
+    iterates. It is kept only if its residual is below that of the plain fixed-point step;
+    otherwise the plain step is used. The run stops when both the max and the mean error are
+    at or below their thresholds.
 
-    Parameters
-    ----------
-    W_disp : torch.Tensor
-        Forward displacement field of shape ``(B, *spatial, dim)``.
-    W_inv_disp : torch.Tensor, optional
-        Initial guess for the inverse field; defaults to ``-W_disp``.
-    steps : int
-        Maximum number of solver iterations.
-    m : int
-        Anderson acceleration window size.
-    smoothing_sigma : float
-        Smoothing sigma applied to each candidate update; ``0`` disables it.
-    max_error_threshold, mean_error_threshold : float
-        Convergence thresholds on the fixed-point residual's max/mean norm.
-    spacing, origin, direction : sequence/array-like, optional
-        Physical-space metadata; falls back to normalized ``[-1, 1]``
-        coordinate space if any is missing.
-    X_phys : torch.Tensor, optional
-        Precomputed physical-coordinate grid.
-    stationary_boundary : bool, default True
-        Keep the inverse at zero on every face of the domain (ITK). ``False`` (syntx >= 6.45.1, used by
-        :func:`antstorch.greedy.greedy_registration`) leaves the outermost voxel layer free.
-    check_interval : int, default 1
-    check_after : int, optional
-        Throttle the early-exit convergence check, matching syntx's own
-        Anderson (``check_interval``/``check_after``, 2026-12-20 port): the
-        defaults (``check_interval=1``, ``check_after=None``) check every
-        iteration, bit-identical to this function's pre-2026-12-20 behavior.
-        Passing e.g. ``check_after=3, check_interval=3`` (syntx's own typical
-        values) skips the check on most iterations, reading ``max_err``/
-        ``mean_err`` off the device (one combined sync) only when it runs,
-        instead of every iteration -- the main source of the host<->device
-        sync overhead this solver has on MPS (see ``antstorch/syn/syn.py``'s
-        ``inverse_method`` docstring). Checking late never changes the final
-        ``v_k``: the fixed-point map is idempotent at convergence (syntx >=
-        6.35.4), so a few extra iterations past the true convergence point
-        are wasted compute, not a different answer -- only the iteration
-        count at which the loop exits can differ. The per-iteration
-        Anderson-candidate acceptance test below has no such flag because it
-        was never gated on throttling in the first place: it's now always
-        evaluated and selected entirely on-device (``torch.where``,
-        syntx's own pattern), so it costs no host sync regardless of
-        ``check_interval``.
+    Every batch element is solved independently: the clip threshold, the Anderson
+    least-squares system and the stopping test are per element, and an element that has met
+    the thresholds is frozen (its value no longer changes) while the others continue. A call on
+    a batch of fields therefore returns exactly what the same calls on each field alone return.
 
-    Returns
-    -------
-    torch.Tensor
-        The estimated inverse displacement field, same shape as ``W_disp``.
+    Host-device synchronisation happens only at the stopping tests. ``check_interval`` is how
+    often (in iterations) the test runs; ``check_after`` moves the first test to that
+    iteration (clamped to ``[1, steps]``), so a caller that knows from the previous call how
+    many iterations were needed can run them unchecked and pay one synchronisation. Freezing
+    makes the result independent of when the test runs. When ``stats`` is a dict, it receives
+    ``'steps'`` (the largest number of iterations any element needed to converge, or the
+    number run when not converged) and ``'converged'``.
+    Other parameters and the return value: see ``update_inverse_field_nd``.
+
+    Ported from ``syntx.core.inverse`` (syntx v6.52, 2026-12-21) with its fused GPU kernels
+    (``core._inv_fused_kernels``: residual, clipped fixed-point step and Anderson least-squares
+    step, used for 3-D ``float32`` fields on CUDA / MPS; ``ANTSTORCH_DISABLE_FUSED_SYN_KERNELS=1``
+    keeps the PyTorch path). ANTsTorch difference: with physical metadata, ``smoothing_sigma`` is
+    in physical units (spacing-aware), as before this port; syntx's is in voxels.
     """
     channels_first = False
-    if W_disp.dim() >= 3 and W_disp.shape[1] in (2, 3) and W_disp.shape[-1] not in (2, 3):
+    if W_disp.dim() >= 3 and W_disp.shape[1] in [2, 3] and W_disp.shape[-1] not in [2, 3]:
         channels_first = True
         perm = (0,) + tuple(range(2, W_disp.dim())) + (1,)
         W_disp = W_disp.permute(perm)
-        if W_inv_disp is not None and W_inv_disp.dim() >= 3 and W_inv_disp.shape[1] in (2, 3):
+        if W_inv_disp is not None and W_inv_disp.dim() >= 3 and W_inv_disp.shape[1] in [2, 3]:
             W_inv_disp = W_inv_disp.permute(perm)
 
     B = W_disp.shape[0]
@@ -735,71 +817,136 @@ def update_inverse_field_nd_anderson(
     if use_physical:
         if X_phys is None:
             X_phys = get_physical_grid_torch(spatial, spacing, origin, direction, device=device, dtype=dtype)
-        boundary_mask = get_boundary_mask(spatial, device, dtype) if stationary_boundary else None
-        spacing_rev = tuple(reversed(spacing))
-        origin_rev = tuple(reversed(origin))
-        dir_arr = np.asarray(direction)
-        if dir_arr.ndim == 1:
-            dir_arr = dir_arr.reshape(dim, dim)
-        direction_rev = dir_arr[::-1, ::-1].copy()
-        spacing_t = torch.tensor(spacing_rev, device=device, dtype=dtype)
-        shape_t = torch.tensor(list(spatial), device=device, dtype=dtype)
-        origin_t = torch.tensor(origin_rev, device=device, dtype=dtype)
-        direction_t = torch.tensor(direction_rev, device=device, dtype=dtype)
-        W_disp_cf = torch.movedim(W_disp, -1, 1)
+        _, spacing_t, _, _, M_norm, b_norm = _get_cached_phys_inv_meta(
+            spatial, spacing, origin, direction, device, dtype
+        )
+        inv_scale_vec3 = 1.0 / spacing_t
     else:
         grids = [torch.linspace(-1, 1, size, device=device, dtype=dtype) for size in spatial]
         meshgrid = torch.meshgrid(*grids, indexing='ij')
         identity = torch.stack(list(reversed(meshgrid)), dim=-1).unsqueeze(0).expand(B, *([-1] * (dim + 1)))
-        boundary_mask = get_boundary_mask(spatial, device, dtype) if stationary_boundary else None
         voxel_scale = torch.tensor(
             [float((s - 1) / 2.0) for s in reversed(spatial)],
             device=device, dtype=dtype
         )
+        inv_scale_vec3 = voxel_scale
+
+    from ._fused_kernels import has_runtime_kernel_backend as has_gpu_kernel_backend
+    from ._inv_fused_kernels import (
+        fused_anderson_step_m5,
+        fused_inverse_fp_step_3d,
+        fused_inverse_residual_3d,
+    )
+
+    use_gpu_inv3d = (
+        dim == 3
+        and dtype == torch.float32
+        and not (W_disp.requires_grad and torch.is_grad_enabled())
+        and has_gpu_kernel_backend(device)
+    )
+    W_disp_c = (W_disp if W_disp.is_contiguous() else W_disp.contiguous()) if use_gpu_inv3d else None
+    W_disp_cf = None
+    if not use_gpu_inv3d:
         W_disp_cf = torch.movedim(W_disp, -1, 1)
+        if not (W_disp.requires_grad and torch.is_grad_enabled()):
+            W_disp_cf = W_disp_cf.contiguous()
+    boundary_mask = (
+        get_boundary_mask(spatial, device, dtype)
+        if (stationary_boundary and (not use_gpu_inv3d or smoothing_sigma > 0.0))
+        else None
+    )
 
-    if W_inv_disp is None:
-        W_inv_disp = -W_disp.clone()
+    def _zero_rim_3d_inplace(field_5d: torch.Tensor) -> None:
+        field_5d[:, 0, :, :, :] = 0.0
+        field_5d[:, -1, :, :, :] = 0.0
+        field_5d[:, :, 0, :, :] = 0.0
+        field_5d[:, :, -1, :, :] = 0.0
+        field_5d[:, :, :, 0, :] = 0.0
+        field_5d[:, :, :, -1, :] = 0.0
 
-    def itk_fixed_point_step(v_curr, iteration):
-        if use_physical:
-            coords_phys = X_phys + v_curr
-            coords_norm = physical_to_normalized_torch_cached(coords_phys, shape_t, spacing_t, origin_t, direction_t)
-            forward_at_inv = torch.movedim(
-                grid_sample(W_disp_cf, coords_norm, padding_mode='border', align_corners=True), 1, -1
+    bshape = (B,) + (1,) * (W_disp.dim() - 1)
+    ones_b = None if (use_gpu_inv3d and smoothing_sigma <= 0.0) else torch.ones(bshape, device=device, dtype=dtype)
+
+    can_converge = (float(max_error_threshold) >= 0.0 and float(mean_error_threshold) >= 0.0)
+    need_mean = can_converge and math.isfinite(float(mean_error_threshold))
+    x_base_3d = X_phys if use_physical else (identity if not use_physical else None)
+    err_scratch = torch.empty_like(W_disp_c) if (use_gpu_inv3d and steps > 0) else None
+    sn_scratch = (
+        torch.empty((B, *spatial, 1), device=device, dtype=torch.float32)
+        if (use_gpu_inv3d and steps > 0)
+        else None
+    )
+
+    def _eval_fp_residual(v_curr, compute_mean: bool = True):
+        nonlocal W_disp_cf
+        if use_gpu_inv3d:
+            res_3d = fused_inverse_residual_3d(
+                W_disp_c,
+                v_curr,
+                x_base_3d,
+                inv_scale_vec3,
+                m_norm=M_norm if use_physical else None,
+                b_norm=b_norm if use_physical else None,
+                use_physical=use_physical,
+                write_err=True,
+                need_mean=bool(compute_mean and need_mean),
+                err_buf=err_scratch,
+                sn_buf=sn_scratch,
             )
-            error = v_curr + forward_at_inv
-            scaled_norm = torch.sqrt(torch.sum((error / spacing_t) ** 2, dim=-1, keepdim=True))
+            if res_3d is not None:
+                e_o, sn_o, st_o = res_3d
+                return e_o, sn_o, st_o[:, 1], (st_o[:, 2] if (compute_mean and need_mean) else None), st_o[:, 0], st_o
+
+        if W_disp_cf is None:
+            W_disp_cf = torch.movedim(W_disp_c, -1, 1).contiguous()
+
+        if use_physical:
+            coords_norm = physical_disp_to_normalized_fast(X_phys, v_curr, M_norm, b_norm)
+            forward_at_inv = sample_field_cf(W_disp_cf, coords_norm)
+            del coords_norm
+            error = forward_at_inv.add_(v_curr)
+            sq_sum = _scaled_sq_sum(error, spacing_t, divide=True)
         else:
             coords = identity + v_curr
-            forward_at_inv = torch.movedim(
-                grid_sample(W_disp_cf, coords, padding_mode='border', align_corners=True), 1, -1
-            )
-            error = v_curr + forward_at_inv
-            scaled_norm = torch.sqrt(torch.sum((error * voxel_scale) ** 2, dim=-1, keepdim=True))
+            forward_at_inv = sample_field_cf(W_disp_cf, coords)
+            del coords
+            error = forward_at_inv.add_(v_curr)
+            sq_sum = _scaled_sq_sum(error, voxel_scale, divide=False)
 
-        # Kept as 0-dim tensors, not Python floats: reading them with float()/.item() here would
-        # force a host sync on every solver iteration, draining whatever this iteration's
-        # grid_sample/regularizer kernels had queued asynchronously -- the actual MPS overhead this
-        # function had (see antstorch/syn/syn.py's inverse_method docstring). They are only
-        # converted to a Python bool below, and only when the (throttled) early-exit check runs.
-        max_error_norm = scaled_norm.max()
-        mean_error_norm = scaled_norm.mean()
-        # Squared scaled residual norm at v_curr (syntx >= 6.35.4: the reference the Anderson
-        # candidate is compared with) -- stays a tensor; compared via torch.where below, never
-        # read off the device.
-        residual_fp_sq = torch.sum(scaled_norm ** 2)
+        residual_fp = _batch_reduce_sum(sq_sum)
+        scaled_norm = sq_sum.sqrt_()
+        max_err = _batch_reduce_amax(scaled_norm)
+        mean_err = _batch_reduce_mean(scaled_norm) if (compute_mean and need_mean) else None
+        return error, scaled_norm, max_err, mean_err, residual_fp, None
 
+    def _finish_fp_step(v_curr, error, scaled_norm, max_err, iteration, stats_3d=None, r_diff_buf=None):
         epsilon = 0.75 if iteration == 0 else 0.5
-        update = -error
-        clip_threshold = epsilon * max_error_norm
+        if use_gpu_inv3d and stats_3d is not None and smoothing_sigma <= 0.0:
+            fp_res = fused_inverse_fp_step_3d(
+                v_curr,
+                error,
+                scaled_norm,
+                stats_3d,
+                epsilon=epsilon,
+                relaxation=1.0,
+                stationary_boundary=stationary_boundary,
+                r_diff_out=r_diff_buf,
+            )
+            if fp_res is not None:
+                return fp_res[0], True
+        clip_threshold = (epsilon * max_err).reshape(bshape)
         clip_scale = torch.where(
             scaled_norm > clip_threshold,
             clip_threshold / scaled_norm.clamp(min=1e-10),
-            torch.ones_like(scaled_norm)
+            ones_b,
         )
-        update = update * clip_scale
-        v_new = v_curr + update * epsilon
+        del scaled_norm
+        error.neg_()
+        error.mul_(clip_scale)
+        del clip_scale
+        error.mul_(epsilon)
+        v_new = error.add_(v_curr)
+        del error
 
         if smoothing_sigma > 0.0:
             if use_physical:
@@ -808,122 +955,207 @@ def update_inverse_field_nd_anderson(
                 v_new = separable_gaussian_filter(v_new, smoothing_sigma)
 
         if boundary_mask is not None:
-            v_new = v_new * boundary_mask
-        return v_new, max_error_norm, mean_error_norm, residual_fp_sq
+            v_new.mul_(boundary_mask)
+        return v_new, False
 
-    v_k = W_inv_disp.clone()
-    # Residual / fixed-point histories live in two contiguous (window, N)
-    # buffers used as a ring (``order`` lists their rows oldest -> newest).
-    # The difference columns r_newest - r_j and g_newest - g_j are formed
-    # one at a time when needed instead of being materialized together, so
-    # beyond the 2 * (m + 1) history rows at most two extra full-size
-    # vectors are alive. Same arithmetic, in the same order, as building
-    # the columns up front.
-    window = max(1, min(int(steps), m + 1))
-    R_buf = G_buf = None
-    order = []
+    v_k = -W_disp.clone() if W_inv_disp is None else W_inv_disp.clone()
+    R_history: list[torch.Tensor] = []
+    G_history: list[torch.Tensor] = []
+    done = torch.zeros(B, dtype=torch.bool, device=device)         # element has met the thresholds
+    conv_step = torch.full((B,), steps, dtype=torch.int64, device=device)   # 0-based iteration it converged at
+    eye_reg = None if use_gpu_inv3d else (1e-10 * torch.eye(max(m, 1), device=device, dtype=dtype))
+    first_check = int(min(max(check_after, 1), steps)) if check_after is not None else None
+    steps_taken = steps
+    converged = False
+    n_vox_total = int(math.prod(spatial))
+    cached_next = None
 
     for iteration in range(steps):
-        g_k, max_err, mean_err, residual_fp_sq = itk_fixed_point_step(v_k, iteration)
-
-        # Throttled early-exit check (syntx's check_interval/check_after pattern, 2026-12-20 port):
-        # defaults (check_interval=1, check_after=None) check every iteration, same as before this
-        # port. Idempotent exit (syntx >= 6.35.4): when v_k already meets the thresholds it is
-        # returned unchanged (no extra, unverified fixed-point step) -- so checking late (a larger
-        # check_interval/check_after) never changes the final v_k, only how many iterations run
-        # before the loop notices convergence.
-        if check_after is not None:
-            should_check = (
-                (iteration + 1 >= check_after and (iteration + 1 - check_after) % check_interval == 0)
-                or iteration == steps - 1
-            )
+        checks_on = can_converge and (check_interval is not None and check_interval > 0)
+        if not can_converge:
+            should_check = False
+        elif first_check is None:
+            should_check = checks_on and ((iteration + 1) % check_interval == 0 or iteration == steps - 1)
         else:
-            should_check = ((iteration + 1) % check_interval == 0) or iteration == steps - 1
+            should_check = (iteration + 1 == first_check
+                            or (checks_on and iteration + 1 > first_check
+                                and (iteration + 1 - first_check) % check_interval == 0)
+                            or iteration == steps - 1)
+        if cached_next is not None:
+            err_buf, s_norm_buf, max_err, mean_err, residual_fp, stats_3d = cached_next
+            cached_next = None
+        else:
+            err_buf, s_norm_buf, max_err, mean_err, residual_fp, stats_3d = _eval_fp_residual(v_k, compute_mean=can_converge)
+        if can_converge:
+            conv_now = (max_err <= max_error_threshold) if mean_err is None else (
+                (max_err <= max_error_threshold) & (mean_err <= mean_error_threshold)
+            )
+            conv_step = torch.where(conv_now & ~done, torch.full_like(conv_step, iteration), conv_step)
+            done_next = done | conv_now
+        else:
+            done_next = done
+
         if should_check:
-            # One combined sync (.item()) instead of comparing two already-synced Python floats --
-            # matches syntx's own `torch.stack([...]).tolist()  # one sync`.
-            conv_now = torch.stack([max_err <= max_error_threshold, mean_err <= mean_error_threshold]).all()
-            if bool(conv_now.item()):
+            flag = torch.stack([done_next.all().to(torch.int64), conv_step.max()]).tolist()   # one sync
+            if flag[0]:
+                del err_buf, s_norm_buf
+                converged = True
+                steps_taken = int(flag[1])
                 break
 
-        if R_buf is None:
-            R_buf = torch.empty((window, g_k.numel()), device=g_k.device, dtype=g_k.dtype)
-            G_buf = torch.empty_like(R_buf)
-        slot = order.pop(0) if len(order) == window else len(order)
-        order.append(slot)
-        r_k = R_buf[slot]
-        torch.sub(g_k.reshape(-1), v_k.reshape(-1), out=r_k)
-        G_buf[slot].copy_(g_k.reshape(-1))
+        if len(R_history) == m + 1:
+            r_k_buf = R_history.pop(0)
+            G_history.pop(0)
+        else:
+            r_k_buf = torch.empty((B, v_k[0].numel()), device=device, dtype=dtype) if (use_gpu_inv3d and smoothing_sigma <= 0.0) else None
 
-        m_k = len(order)
+        g_k, wrote_rk = _finish_fp_step(v_k, err_buf, s_norm_buf, max_err, iteration, stats_3d=stats_3d, r_diff_buf=r_k_buf)
+        del err_buf, s_norm_buf
+
+        g_k_flat = g_k.reshape(B, -1)
+        if wrote_rk:
+            r_k = r_k_buf
+        elif r_k_buf is not None:
+            torch.sub(g_k_flat, v_k.reshape(B, -1), out=r_k_buf)
+            r_k = r_k_buf
+        else:
+            r_k = g_k_flat - v_k.reshape(B, -1)
+        R_history.append(r_k)
+        G_history.append(g_k_flat)
+
+        m_k = len(R_history)
 
         if m_k < 2:
-            v_k = g_k
-        else:
-            n_cols = m_k - 1
-            r_newest = R_buf[order[-1]]
-            g_newest = G_buf[order[-1]]
-
-            gram = torch.zeros(n_cols, n_cols, device=device, dtype=dtype)
-            rhs = torch.zeros(n_cols, device=device, dtype=dtype)
-            for i_col in range(n_cols):
-                dR_i = r_newest - R_buf[order[i_col]]
-                rhs[i_col] = torch.dot(dR_i, r_newest)
-                gram[i_col, i_col] = torch.dot(dR_i, dR_i)
-                for j_col in range(i_col + 1, n_cols):
-                    dR_j = r_newest - R_buf[order[j_col]]
-                    val = torch.dot(dR_i, dR_j)
-                    gram[i_col, j_col] = val
-                    gram[j_col, i_col] = val
-                    del dR_j
-                del dR_i
-
-            gram += 1e-10 * torch.eye(n_cols, device=device, dtype=dtype)
-
-            try:
-                gamma = torch.linalg.solve(gram, rhs)
-            except torch.linalg.LinAlgError:
-                v_k = g_k
-                continue
-
-            v_new_flat = g_newest.clone()
-            for j in range(n_cols):
-                column = g_newest - G_buf[order[j]]
-                column += r_newest - R_buf[order[j]]
-                v_new_flat.sub_(gamma[j] * column)
-                del column
-
-            v_candidate = v_new_flat.reshape(W_inv_disp.shape)
-            if boundary_mask is not None:
-                v_candidate = v_candidate * boundary_mask
-            del v_new_flat
-
-            if use_physical:
-                coords_norm_c = physical_to_normalized_torch_cached(X_phys + v_candidate, shape_t, spacing_t, origin_t, direction_t)
-                error_c = torch.movedim(
-                    grid_sample(W_disp_cf, coords_norm_c, padding_mode='border', align_corners=True), 1, -1
-                )
-                del coords_norm_c
-                error_c += v_candidate
-                residual_aa_sq = torch.sum((error_c / spacing_t) ** 2)
+            if B == 1 and (should_check or not can_converge):
+                v_k.copy_(g_k)
             else:
-                error_c = torch.movedim(
-                    grid_sample(W_disp_cf, identity + v_candidate, padding_mode='border', align_corners=True), 1, -1
-                )
-                error_c += v_candidate
-                residual_aa_sq = torch.sum((error_c * voxel_scale) ** 2)
-            del error_c
+                torch.where(done_next.reshape(bshape), v_k, g_k, out=v_k)
+        else:
+            v_new_flat = fused_anderson_step_m5(
+                r_newest=R_history[-1],
+                g_newest=G_history[-1],
+                r_hist=R_history,
+                g_hist=G_history,
+                eye_reg=eye_reg,
+                solve_spd_fn=None if use_gpu_inv3d else _solve_small_spd,
+            )
+            if v_new_flat is None:
+                if eye_reg is None:
+                    eye_reg = 1e-10 * torch.eye(max(m, 1), device=device, dtype=dtype)
+                n_cols = m_k - 1
+                r_newest = R_history[-1]
+                g_newest = G_history[-1]
+                diff_i = torch.empty_like(r_newest)
+                diff_j = torch.empty_like(r_newest) if n_cols > 1 else None
+                gram = torch.zeros(B, n_cols, n_cols, device=device, dtype=dtype)
+                rhs = torch.zeros(B, n_cols, 1, device=device, dtype=dtype)
+                for i_col in range(n_cols):
+                    torch.sub(r_newest, R_history[i_col], out=diff_i)
+                    for b_idx in range(B):
+                        rhs[b_idx, i_col, 0] = _dot_1d(diff_i[b_idx], r_newest[b_idx])
+                        gram[b_idx, i_col, i_col] = _dot_1d(diff_i[b_idx], diff_i[b_idx])
+                    for j_col in range(i_col + 1, n_cols):
+                        torch.sub(r_newest, R_history[j_col], out=diff_j)
+                        for b_idx in range(B):
+                            val = _dot_1d(diff_i[b_idx], diff_j[b_idx])
+                            gram[b_idx, i_col, j_col] = val
+                            gram[b_idx, j_col, i_col] = val
+                del diff_j
+                gram = gram + eye_reg[:n_cols, :n_cols]
+                gamma = _solve_small_spd(gram, rhs).squeeze(1)                    # (B, n)
+                v_new_flat = g_newest.clone()
+                tmp_flat = torch.empty_like(r_newest)
+                for j in range(n_cols):
+                    torch.sub(r_newest, R_history[j], out=diff_i)
+                    torch.sub(g_newest, G_history[j], out=tmp_flat)
+                    tmp_flat.add_(diff_i)
+                    tmp_flat.mul_(gamma[:, j:j + 1])
+                    v_new_flat.sub_(tmp_flat)
+                del diff_i, tmp_flat
 
-            # Accept the Anderson-extrapolated candidate unless its scaled residual is more than
-            # 1.1x that of the current iterate v_k (syntx: squared norms, factor 1.1**2). Earlier
-            # versions compared with the unscaled fixed-point step norm ||g_k - v_k||. Decided and
-            # selected entirely on-device (torch.where, syntx's own pattern, 2026-12-20 port): unlike
-            # the early-exit check above, this test ran every iteration regardless of
-            # check_interval, so removing its sync (two tensors compared, no .item()/float() at
-            # all) is unconditional and always safe -- same result, just never read off the device.
-            accept = residual_aa_sq <= residual_fp_sq * 1.21
-            v_k = torch.where(accept, v_candidate, g_k)
+            v_candidate = v_new_flat.reshape(W_disp.shape)
+            del v_new_flat
+            if stationary_boundary:
+                if boundary_mask is not None:
+                    v_candidate.mul_(boundary_mask)
+                else:
+                    _zero_rim_3d_inplace(v_candidate)
+
+            if use_gpu_inv3d:
+                try_reuse = (
+                    (iteration + 1 < steps)
+                    and n_vox_total >= 4_194_304
+                    and B == 1
+                    and (should_check or not can_converge)
+                )
+                c_res = fused_inverse_residual_3d(
+                    W_disp_c,
+                    v_candidate,
+                    x_base_3d,
+                    inv_scale_vec3,
+                    m_norm=M_norm if use_physical else None,
+                    b_norm=b_norm if use_physical else None,
+                    use_physical=use_physical,
+                    write_err=try_reuse,
+                    need_mean=bool(try_reuse and can_converge and need_mean),
+                    err_buf=err_scratch if try_reuse else None,
+                    sn_buf=sn_scratch if try_reuse else None,
+                )
+                assert c_res is not None
+                e_c, sn_c, st_c = c_res
+                residual_aa = st_c[:, 0]
+                if try_reuse:
+                    if bool((residual_aa <= residual_fp * 1.21).item()):
+                        v_k = v_candidate
+                        cached_next = (
+                            e_c,
+                            sn_c,
+                            st_c[:, 1],
+                            (st_c[:, 2] if (can_converge and need_mean) else None),
+                            residual_aa,
+                            st_c,
+                        )
+                    else:
+                        v_k.copy_(g_k)
+                    del v_candidate, g_k
+                    done = done_next
+                    continue
+            elif use_physical:
+                coords_norm_c = physical_disp_to_normalized_fast(X_phys, v_candidate, M_norm, b_norm)
+                fwd_at_c = sample_field_cf(W_disp_cf, coords_norm_c)
+                del coords_norm_c
+                error_c = fwd_at_c.add_(v_candidate)
+                del fwd_at_c
+                sq_c = _scaled_sq_sum(error_c, spacing_t, divide=True)
+                del error_c
+                residual_aa = _batch_reduce_sum(sq_c)
+                del sq_c
+            else:
+                coords_c = identity + v_candidate
+                fwd_at_c = sample_field_cf(W_disp_cf, coords_c)
+                del coords_c
+                error_c = fwd_at_c.add_(v_candidate)
+                del fwd_at_c
+                sq_c = _scaled_sq_sum(error_c, voxel_scale, divide=False)
+                del error_c
+                residual_aa = _batch_reduce_sum(sq_c)
+                del sq_c
+
+            accept = (residual_aa <= residual_fp * 1.21).reshape(bshape)      # squared norms: 1.1**2
+            torch.where(accept, v_candidate, g_k, out=v_candidate)
+            if B == 1 and (should_check or not can_converge):
+                v_k = v_candidate
+            else:
+                torch.where(done_next.reshape(bshape), v_k, v_candidate, out=v_k)
             del v_candidate
+
+        del g_k
+        done = done_next
+
+    del R_history, G_history, err_scratch, sn_scratch
+    if stats is not None:
+        stats['steps'] = steps_taken
+        stats['converged'] = converged
 
     return torch.movedim(v_k, -1, 1) if channels_first else v_k
 
@@ -997,11 +1229,12 @@ def update_inverse_field_nd(
         in one iteration gate the next and the step that measured convergence
         is still applied (used by :mod:`antstorch.direct` to match ANTs).
     **kwargs
-        ``method='anderson'`` only: ``check_interval``/``check_after``,
+        ``method='anderson'`` only: ``check_interval``/``check_after``/``stats``,
         forwarded to :func:`update_inverse_field_nd_anderson` (see its
-        docstring) -- throttles that solver's early-exit convergence check
-        to reduce host<->device syncs on MPS, matching syntx's own Anderson.
-        Ignored (silently) for every other ``method``.
+        docstring) -- when the convergence test runs (each run is one host
+        sync; converged elements are frozen, so the result does not depend on
+        it) and the iterations it needed. Ignored (silently) for every other
+        ``method``.
 
     Returns
     -------
@@ -1045,7 +1278,7 @@ def update_inverse_field_nd(
             smoothing_sigma=smoothing_sigma, max_error_threshold=max_error_threshold,
             mean_error_threshold=mean_error_threshold, spacing=spacing,
             origin=origin, direction=direction, X_phys=X_phys,
-            **{k: v for k, v in kwargs.items() if k in ('check_interval', 'check_after')}
+            **{k: v for k, v in kwargs.items() if k in ('check_interval', 'check_after', 'stats')}
         )
         return torch.movedim(res, -1, 1) if channels_first else res
 
