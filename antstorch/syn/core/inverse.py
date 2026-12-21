@@ -9,6 +9,8 @@ velocity fields (used by TVF/SyNGS-style transforms, not the stationary
 B-spline SVF already implemented in ``antstorch.bspline_flows``).
 """
 
+from typing import Optional
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -647,6 +649,8 @@ def update_inverse_field_nd_anderson(
     direction=None,
     X_phys=None,
     stationary_boundary: bool = True,
+    check_interval: int = 1,
+    check_after: Optional[int] = None,
 ) -> torch.Tensor:
     """Anderson-accelerated fixed-point inversion of a displacement field.
 
@@ -679,6 +683,27 @@ def update_inverse_field_nd_anderson(
     stationary_boundary : bool, default True
         Keep the inverse at zero on every face of the domain (ITK). ``False`` (syntx >= 6.45.1, used by
         :func:`antstorch.greedy.greedy_registration`) leaves the outermost voxel layer free.
+    check_interval : int, default 1
+    check_after : int, optional
+        Throttle the early-exit convergence check, matching syntx's own
+        Anderson (``check_interval``/``check_after``, 2026-12-20 port): the
+        defaults (``check_interval=1``, ``check_after=None``) check every
+        iteration, bit-identical to this function's pre-2026-12-20 behavior.
+        Passing e.g. ``check_after=3, check_interval=3`` (syntx's own typical
+        values) skips the check on most iterations, reading ``max_err``/
+        ``mean_err`` off the device (one combined sync) only when it runs,
+        instead of every iteration -- the main source of the host<->device
+        sync overhead this solver has on MPS (see ``antstorch/syn/syn.py``'s
+        ``inverse_method`` docstring). Checking late never changes the final
+        ``v_k``: the fixed-point map is idempotent at convergence (syntx >=
+        6.35.4), so a few extra iterations past the true convergence point
+        are wasted compute, not a different answer -- only the iteration
+        count at which the loop exits can differ. The per-iteration
+        Anderson-candidate acceptance test below has no such flag because it
+        was never gated on throttling in the first place: it's now always
+        evaluated and selected entirely on-device (``torch.where``,
+        syntx's own pattern), so it costs no host sync regardless of
+        ``check_interval``.
 
     Returns
     -------
@@ -753,11 +778,17 @@ def update_inverse_field_nd_anderson(
             error = v_curr + forward_at_inv
             scaled_norm = torch.sqrt(torch.sum((error * voxel_scale) ** 2, dim=-1, keepdim=True))
 
-        max_error_norm = float(scaled_norm.max())
-        mean_error_norm = float(scaled_norm.mean())
+        # Kept as 0-dim tensors, not Python floats: reading them with float()/.item() here would
+        # force a host sync on every solver iteration, draining whatever this iteration's
+        # grid_sample/regularizer kernels had queued asynchronously -- the actual MPS overhead this
+        # function had (see antstorch/syn/syn.py's inverse_method docstring). They are only
+        # converted to a Python bool below, and only when the (throttled) early-exit check runs.
+        max_error_norm = scaled_norm.max()
+        mean_error_norm = scaled_norm.mean()
         # Squared scaled residual norm at v_curr (syntx >= 6.35.4: the reference the Anderson
-        # candidate is compared with).
-        residual_fp_sq = float(torch.sum(scaled_norm ** 2))
+        # candidate is compared with) -- stays a tensor; compared via torch.where below, never
+        # read off the device.
+        residual_fp_sq = torch.sum(scaled_norm ** 2)
 
         epsilon = 0.75 if iteration == 0 else 0.5
         update = -error
@@ -795,10 +826,25 @@ def update_inverse_field_nd_anderson(
     for iteration in range(steps):
         g_k, max_err, mean_err, residual_fp_sq = itk_fixed_point_step(v_k, iteration)
 
-        # Idempotent exit (syntx >= 6.35.4): when v_k already meets the thresholds it is
-        # returned unchanged (no extra, unverified fixed-point step).
-        if max_err <= max_error_threshold and mean_err <= mean_error_threshold:
-            break
+        # Throttled early-exit check (syntx's check_interval/check_after pattern, 2026-12-20 port):
+        # defaults (check_interval=1, check_after=None) check every iteration, same as before this
+        # port. Idempotent exit (syntx >= 6.35.4): when v_k already meets the thresholds it is
+        # returned unchanged (no extra, unverified fixed-point step) -- so checking late (a larger
+        # check_interval/check_after) never changes the final v_k, only how many iterations run
+        # before the loop notices convergence.
+        if check_after is not None:
+            should_check = (
+                (iteration + 1 >= check_after and (iteration + 1 - check_after) % check_interval == 0)
+                or iteration == steps - 1
+            )
+        else:
+            should_check = ((iteration + 1) % check_interval == 0) or iteration == steps - 1
+        if should_check:
+            # One combined sync (.item()) instead of comparing two already-synced Python floats --
+            # matches syntx's own `torch.stack([...]).tolist()  # one sync`.
+            conv_now = torch.stack([max_err <= max_error_threshold, mean_err <= mean_error_threshold]).all()
+            if bool(conv_now.item()):
+                break
 
         if R_buf is None:
             R_buf = torch.empty((window, g_k.numel()), device=g_k.device, dtype=g_k.dtype)
@@ -859,22 +905,24 @@ def update_inverse_field_nd_anderson(
                 )
                 del coords_norm_c
                 error_c += v_candidate
-                residual_aa_sq = float(torch.sum((error_c / spacing_t) ** 2))
+                residual_aa_sq = torch.sum((error_c / spacing_t) ** 2)
             else:
                 error_c = torch.movedim(
                     grid_sample(W_disp_cf, identity + v_candidate, padding_mode='border', align_corners=True), 1, -1
                 )
                 error_c += v_candidate
-                residual_aa_sq = float(torch.sum((error_c * voxel_scale) ** 2))
+                residual_aa_sq = torch.sum((error_c * voxel_scale) ** 2)
             del error_c
 
             # Accept the Anderson-extrapolated candidate unless its scaled residual is more than
             # 1.1x that of the current iterate v_k (syntx: squared norms, factor 1.1**2). Earlier
-            # versions compared with the unscaled fixed-point step norm ||g_k - v_k||.
-            if residual_aa_sq <= residual_fp_sq * 1.21:
-                v_k = v_candidate
-            else:
-                v_k = g_k
+            # versions compared with the unscaled fixed-point step norm ||g_k - v_k||. Decided and
+            # selected entirely on-device (torch.where, syntx's own pattern, 2026-12-20 port): unlike
+            # the early-exit check above, this test ran every iteration regardless of
+            # check_interval, so removing its sync (two tensors compared, no .item()/float() at
+            # all) is unconditional and always safe -- same result, just never read off the device.
+            accept = residual_aa_sq <= residual_fp_sq * 1.21
+            v_k = torch.where(accept, v_candidate, g_k)
             del v_candidate
 
     return torch.movedim(v_k, -1, 1) if channels_first else v_k
@@ -948,6 +996,12 @@ def update_inverse_field_nd(
         ``InvertDisplacementFieldImageFilter`` order, where the norms measured
         in one iteration gate the next and the step that measured convergence
         is still applied (used by :mod:`antstorch.direct` to match ANTs).
+    **kwargs
+        ``method='anderson'`` only: ``check_interval``/``check_after``,
+        forwarded to :func:`update_inverse_field_nd_anderson` (see its
+        docstring) -- throttles that solver's early-exit convergence check
+        to reduce host<->device syncs on MPS, matching syntx's own Anderson.
+        Ignored (silently) for every other ``method``.
 
     Returns
     -------
@@ -990,7 +1044,8 @@ def update_inverse_field_nd(
             W_disp, W_inv_disp, steps=steps,
             smoothing_sigma=smoothing_sigma, max_error_threshold=max_error_threshold,
             mean_error_threshold=mean_error_threshold, spacing=spacing,
-            origin=origin, direction=direction, X_phys=X_phys
+            origin=origin, direction=direction, X_phys=X_phys,
+            **{k: v for k, v in kwargs.items() if k in ('check_interval', 'check_after')}
         )
         return torch.movedim(res, -1, 1) if channels_first else res
 

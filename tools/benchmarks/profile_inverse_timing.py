@@ -99,11 +99,25 @@ def main():
              "this flag -- it is a separate, hardcoded call in syn.py, not routed through "
              "inverse_method.",
     )
+    ap.add_argument(
+        "--check-interval", type=int, default=None,
+        help="anderson only: throttle the early-exit check every N iterations (syntx's own "
+             "pattern, 2026-12-20 port). Ignored unless --inverse-method anderson.",
+    )
+    ap.add_argument(
+        "--check-after", type=int, default=None,
+        help="anderson only: first early-exit check after this many iterations, then every "
+             "--check-interval. Ignored unless --inverse-method anderson.",
+    )
     args = ap.parse_args()
 
     extra_kwargs = {}
     if args.inverse_method is not None:
         extra_kwargs["inverse_method"] = args.inverse_method
+    if args.check_interval is not None:
+        extra_kwargs["check_interval"] = args.check_interval
+    if args.check_after is not None:
+        extra_kwargs["check_after"] = args.check_after
 
     t0 = time.perf_counter()
     result = evaluate_mindboggle_pair(
@@ -119,7 +133,8 @@ def main():
     deform_s = result.get("deformable_seconds")
 
     print(f"\n=== profil d'inversion -- pair {args.pair}, modele {args.model}, device {args.device}, "
-          f"inverse_method={args.inverse_method or '(defaut)'} ===")
+          f"inverse_method={args.inverse_method or '(defaut)'} "
+          f"check_interval={args.check_interval} check_after={args.check_after} ===")
     print(f"temps total evaluate_mindboggle_pair (I/O + N4 + affine + deformable) : {wall_total:.1f}s")
     if deform_s is not None:
         print(f"temps deformable rapporte par le harnais (deformable_seconds)      : {deform_s:.1f}s")
