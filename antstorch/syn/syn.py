@@ -54,7 +54,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ..ants_transform_io import build_transform_lists, default_outprefix, write_affine_transform
+from ..ants_transform_io import build_transform_lists, default_outprefix, write_affine_transform, write_ants_images_fast
 from ..registration import reg_adam_direction
 from .robust_affine import _mps_grid_sample_backward_available
 from .core.regularizers import (
@@ -74,9 +74,11 @@ from .bridge import (
     tensor_to_ants_image,
 )
 from .._torch_compat import grid_sample, grid_sample_for_probe
+from .core import _fused_kernels
 from .core.grid import (
     grid_sample_nd,
     get_physical_grid_torch,
+    physical_disp_to_normalized_fast,
     physical_to_normalized_torch_cached,
     prepare_mid_images_and_gradients_torch,
 )
@@ -314,6 +316,100 @@ def _similarity_loss(name: str, I: Tensor, J: Tensor, mask: Optional[Tensor], wi
     if name in ("mattes", "mi"):
         return mattes_mi_loss_nd(I, J, mask=mask, num_bins=num_bins)
     raise ValueError(f"Unknown similarity metric: {name!r}")
+
+
+def _fused_syn_path_available(device) -> bool:
+    """Whether the runtime-compiled fused SyN kernels (core._fused_kernels) can run on ``device``."""
+    return _fused_kernels.has_runtime_kernel_backend(device)
+
+
+def _normalizing_affine(meta_t: Dict[str, Tensor]) -> Tuple[Tensor, Tensor]:
+    """``(M, b)`` with ``x @ M + b == physical_to_normalized_torch_cached(x, **meta_t)`` (the flip folded in)."""
+    scale_t = 2.0 / (meta_t["spacing_t"] * (meta_t["shape_t"] - 1.0))
+    M = meta_t["direction_t"] * scale_t.unsqueeze(0)
+    b = -(meta_t["origin_t"] @ M) - 1.0
+    return torch.flip(M, dims=[-1]).contiguous(), torch.flip(b, dims=[-1]).contiguous()
+
+
+def _make_fused_cc_objective(
+    I_curr: Tensor,
+    J_curr: Tensor,
+    fixed_meta: Dict[str, tuple],
+    fixed_meta_t: Dict[str, Tensor],
+    moving_meta_t: Dict[str, Tensor],
+    X_phys: Tensor,
+    M_phys: Tensor,
+    t_phys: Tensor,
+    *,
+    similarity: str,
+    window_size: int,
+    metric_terms,
+    metric_chunks: int,
+    use_analytical_gradients: bool,
+):
+    """Return ``f(warp_l2r, warp_r2l) -> (loss, grad_l2r, grad_r2l)`` on the fused path, or ``None``.
+
+    The fused path (``core._fused_kernels``, ported from syntx's GPU kernels) evaluates the
+    single-metric CC/CC^2 SyN objective and its exact gradients with respect to both half-warps
+    without an autograd graph: the same loss and gradients as ``objective(..., backward=True)``
+    followed by ``loss.backward()`` with ``use_analytical_gradients=False``, from fused sampling
+    and box-mean kernels. It applies under the same conditions as syntx's fused path: a single CC
+    metric, ``use_analytical_gradients=False``, 3-D single-channel ``float32`` images, and a Metal
+    or CUDA NVRTC backend on the images' device. ``ANTSTORCH_DISABLE_FUSED_SYN_KERNELS=1`` turns
+    it off. Chunked CC (``metric_chunks > 1``, a memory option) keeps the autograd path.
+    """
+    if (
+        metric_terms is not None
+        or similarity not in _CC_METRICS
+        or use_analytical_gradients
+        or metric_chunks > 1
+        or I_curr.dim() != 5
+        or I_curr.shape[0] != 1 or I_curr.shape[1] != 1
+        or J_curr.shape[0] != 1 or J_curr.shape[1] != 1
+        or I_curr.dtype != torch.float32 or J_curr.dtype != torch.float32
+        or X_phys.dtype != torch.float32
+        or J_curr.device != I_curr.device
+        or not _fused_syn_path_available(I_curr.device)
+    ):
+        return None
+    # local_ncc_loss_nd's small-image rule, on the midpoint (fixed-level) grid.
+    window = int(window_size)
+    min_spatial = min(int(s) for s in fixed_meta["torch_shape"])
+    if window > min_spatial:
+        window = min_spatial
+        if window % 2 == 0:
+            window = max(1, window - 1)
+    if window % 2 == 0 or window > _fused_kernels.MAX_FUSED_WINDOW:
+        return None
+    squared = similarity in ("cc2", "lncc2")
+
+    with torch.no_grad():
+        M_fixed, b_fixed = _normalizing_affine(fixed_meta_t)
+        M_mov, b_mov = _normalizing_affine(moving_meta_t)
+        M_phys_f = M_phys.to(device=I_curr.device, dtype=torch.float32)
+        t_phys_f = t_phys.to(device=I_curr.device, dtype=torch.float32).reshape(-1)
+        # moving grid = ((X + right) @ M_phys^T + t_phys) @ M_mov + b_mov = (X + right) @ A + c
+        A_mov = (M_phys_f.t() @ M_mov).contiguous()
+        c_mov = (t_phys_f @ M_mov + b_mov).contiguous()
+        M_fixed_T = M_fixed.t().contiguous()
+        A_mov_T = A_mov.t().contiguous()
+
+    def fused_objective(left: Tensor, right: Tensor):
+        with torch.no_grad():
+            c_norm = physical_disp_to_normalized_fast(X_phys, left, M_fixed, b_fixed)
+            y_norm = physical_disp_to_normalized_fast(X_phys, right, A_mov, c_mov)
+            in_bounds = _fused_kernels.fused_in_bounds_pair_3d(c_norm, y_norm)
+            loss, g_c, g_y = _fused_kernels.exact_lncc_2sided_loss_and_grad_3d(
+                I_curr, c_norm, J_curr, y_norm, window,
+                squared=squared, in_bounds_mask=in_bounds, padding_mode="border",
+            )
+            del c_norm, y_norm, in_bounds
+            # Chain rule through the (affine) physical -> normalized maps.
+            grad_l = (g_c.reshape(-1, 3) @ M_fixed_T).view(left.shape)
+            grad_r = (g_y.reshape(-1, 3) @ A_mov_T).view(right.shape)
+        return loss, grad_l, grad_r
+
+    return fused_objective
 
 
 def _mesh_size_active(mesh_size: Union[int, Sequence[int]]) -> bool:
@@ -666,29 +762,50 @@ def _fit_syn_level(
             torch.autograd.backward((fixed_grid, moving_grid), (sample_fixed.grad, sample_moving.grad))
         return loss
 
+    # Fused GPU path for the single-metric CC/CC^2 objective (same loss and gradients, no autograd
+    # graph); None keeps the autograd path. See _make_fused_cc_objective.
+    fused_cc = _make_fused_cc_objective(
+        I_curr, J_curr, fixed_meta, fixed_meta_t, moving_meta_t, X_phys, M_phys, t_phys,
+        similarity=similarity, window_size=window_size, metric_terms=metric_terms,
+        metric_chunks=metric_chunks, use_analytical_gradients=use_analytical_gradients,
+    )
+
     history = []
     for iteration in range(iterations):
-        warp_l2r_leaf = warp_l2r.detach().requires_grad_(True)
-        warp_r2l_leaf = warp_r2l.detach().requires_grad_(True)
-
-        loss = objective(warp_l2r_leaf, warp_r2l_leaf, warp_l2r_inv, warp_r2l_inv, backward=True)
-        if not torch.isfinite(loss):
+        if fused_cc is not None:
+            warp_l2r_leaf, warp_r2l_leaf = warp_l2r.detach(), warp_r2l.detach()
+            loss_value, grad_l, grad_r = fused_cc(warp_l2r_leaf, warp_r2l_leaf)
+        else:
+            warp_l2r_leaf = warp_l2r.detach().requires_grad_(True)
+            warp_r2l_leaf = warp_r2l.detach().requires_grad_(True)
+            loss = objective(warp_l2r_leaf, warp_r2l_leaf, warp_l2r_inv, warp_r2l_inv, backward=True)
+            loss.backward()
+            loss_value = loss.detach()
+            # Drop the loss (and with it the autograd graph, whose AccumulateGrad
+            # nodes would otherwise keep this iteration's leaves alive into the
+            # next one) and detach the gradients from their leaves.
+            del loss
+            grad_l, warp_l2r_leaf.grad = warp_l2r_leaf.grad, None
+            grad_r, warp_r2l_leaf.grad = warp_r2l_leaf.grad, None
+        if grad_l is None or grad_r is None:
+            raise FloatingPointError(f"non-finite SyN half-warp gradient at resolution level {level_index + 1}")
+        # One host read per iteration for the loss and both finiteness checks (each separate
+        # .item() / bool(tensor) would block until every queued GPU kernel has finished).
+        loss_value = loss_value.detach().reshape(())
+        current, grads_finite = torch.stack([
+            loss_value,
+            (torch.isfinite(grad_l).all() & torch.isfinite(grad_r).all()).to(loss_value.dtype),
+        ]).tolist()
+        if not math.isfinite(current):
             raise FloatingPointError(f"non-finite SyN loss at resolution level {level_index + 1}")
-        if syntx_parity and float(loss.detach().item()) < best_loss:
+        if not grads_finite:
+            raise FloatingPointError(f"non-finite SyN half-warp gradient at resolution level {level_index + 1}")
+        loss_value = None
+        if syntx_parity and current < best_loss:
             # syntx keeps the (pre-update) warps of the best loss seen.
-            best_loss = float(loss.detach().item())
+            best_loss = current
             best_state = tuple(None if field is None else field.detach().clone()
                                for field in (warp_l2r, warp_r2l, warp_l2r_inv, warp_r2l_inv))
-        loss.backward()
-        current = float(loss.detach().item())
-        # Drop the loss (and with it the autograd graph, whose AccumulateGrad
-        # nodes would otherwise keep this iteration's leaves alive into the
-        # next one) and detach the gradients from their leaves.
-        del loss
-        grad_l, warp_l2r_leaf.grad = warp_l2r_leaf.grad, None
-        grad_r, warp_r2l_leaf.grad = warp_r2l_leaf.grad, None
-        if grad_l is None or grad_r is None or not torch.isfinite(grad_l).all() or not torch.isfinite(grad_r).all():
-            raise FloatingPointError(f"non-finite SyN half-warp gradient at resolution level {level_index + 1}")
 
         if use_reg_adam:
             # Ported from syntx's greedy.py GreedyRegistration._fit_scale,
@@ -872,7 +989,10 @@ def _fit_syn_level(
 
     if syntx_parity and best_state is not None and len(history) > 0:
         with torch.no_grad():
-            final_loss = float(objective(warp_l2r, warp_r2l, warp_l2r_inv, warp_r2l_inv).item())
+            if fused_cc is not None:
+                final_loss = float(fused_cc(warp_l2r, warp_r2l)[0].item())
+            else:
+                final_loss = float(objective(warp_l2r, warp_r2l, warp_l2r_inv, warp_r2l_inv).item())
         if final_loss >= best_loss:
             warp_l2r, warp_r2l, warp_l2r_inv, warp_r2l_inv = best_state
 
@@ -1282,7 +1402,12 @@ def syn_registration(
     ``grid_sample`` *forward* kernel, so 3-D SyN runs on MPS); ``False`` differentiates the
     bilinear interpolation itself through autograd (needs ``grid_sampler_*d_backward``; on an MPS
     build without it the call falls back to CPU with a ``RuntimeWarning``). The similarity metric
-    is always differentiated by autograd. **This is not syntx's option of the same name**: in
+    is otherwise differentiated by autograd. With ``False``, a single CC/CC^2 metric and 3-D
+    ``float32`` images on CUDA or MPS, the whole objective -- sampling, LNCC and their exact
+    derivatives -- runs instead on fused runtime-compiled kernels (``core._fused_kernels``,
+    ported from syntx's GPU kernels; same loss and gradients, no autograd graph, and no native
+    ``grid_sample`` backward needed on MPS); ``ANTSTORCH_DISABLE_FUSED_SYN_KERNELS=1`` restores
+    the autograd path. **This is not syntx's option of the same name**: in
     ``syntx.syn`` (default ``False``) ``True`` additionally replaces the LNCC gradient with the
     ITK/ANTs pseudo-gradient (``ANTsPseudoLNCC``), which this function never does -- so
     ``False`` here does not reproduce syntx's default any more than ``True`` does (both differ
@@ -1672,6 +1797,14 @@ def syn_registration(
     needs_sampler_backward = (
         not use_analytical_gradients and type_of_transform in _SYN_TRANSFORM_TYPES and sum(reg_iterations) > 0
     )
+    if (needs_sampler_backward and resolved_device.type == "mps" and dimension == 3 and dtype == torch.float32
+            and syn_metric in _CC_METRICS and metric_chunks <= 1
+            and 2 * int(neighborhood_radius) + 1 <= _fused_kernels.MAX_FUSED_WINDOW
+            and multivariate_extras is None and mask is None and moving_mask is None and primary_metric_weight == 1
+            and _fused_syn_path_available(resolved_device)):
+        # The fused Metal path of _fit_syn_level (core._fused_kernels) computes the exact sampler
+        # derivative itself, so the native grid_sample backward is never called.
+        needs_sampler_backward = False
     if (resolved_device.type == "mps" and needs_sampler_backward
             and not _mps_grid_sample_backward_available(dimension)):
         warnings.warn(
@@ -2193,8 +2326,13 @@ def syn_registration(
     # "1InverseWarp.nii.gz", with no recomputation or decomposition needed.
     warp_path = f"{resolved_outprefix}1Warp.nii.gz"
     inverse_warp_path = f"{resolved_outprefix}1InverseWarp.nii.gz"
-    ants.image_write(displacement_zyx_to_ants_image(syn_forward, fixed), warp_path)
-    ants.image_write(displacement_zyx_to_ants_image(syn_inverse, fixed), inverse_warp_path)
+    # Parallel zlib (syntx's _write_ants_images_fast) instead of ITK's single-threaded level-6 gzip:
+    # level 1 for temporary transforms, 4 when the caller asked for an outprefix (syntx's choice).
+    write_ants_images_fast(
+        [(displacement_zyx_to_ants_image(syn_forward, fixed), warp_path),
+         (displacement_zyx_to_ants_image(syn_inverse, fixed), inverse_warp_path)],
+        compresslevel=4 if outprefix else 1,
+    )
 
     has_affine = initial_affine is not None or affine_result is not None
     affine_path = None

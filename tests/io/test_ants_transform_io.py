@@ -5,6 +5,8 @@ robust_affine() .mat file) can be fed to antstorch.syn.syn_registration()'s
 and antstorch.bspline_flows.bspline_svf_registration.bspline_svf_registration()'s
 initial_affine parameter.
 """
+import os
+
 import numpy as np
 import pytest
 
@@ -60,3 +62,55 @@ def test_read_affine_transform_rejects_non_affine_transform_type(tmp_path):
     ants.write_transform(displacement_field_transform, path)
     with pytest.raises(ValueError, match="AffineTransform"):
         read_affine_transform(path, 3)
+
+
+# --- write_ants_images_fast (port of syntx's parallel-zlib writer) ---------------------------------
+
+
+def _displacement_image(shape=(70, 64, 60), seed=0):
+    from antstorch.ants_transform_io import write_ants_images_fast  # noqa: F401  (import check)
+
+    rng = np.random.default_rng(seed)
+    arr = rng.standard_normal(shape + (3,)).astype(np.float32)
+    img = ants.from_numpy(arr, origin=(1.5, -2.0, 3.25), spacing=(1.0, 1.2, 0.9), has_components=True)
+    direction = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    img.set_direction(direction)
+    return img
+
+
+@pytest.mark.parametrize("n_images", [1, 2])
+@pytest.mark.parametrize("compresslevel", [1, 4])
+def test_write_ants_images_fast_round_trips_exactly(tmp_path, n_images, compresslevel):
+    import gzip
+
+    from antstorch.ants_transform_io import write_ants_images_fast
+
+    # 70*64*60*3 float32 = 3.2 MB per image; the single-image case below uses a > 8 MiB image so the
+    # parallel multi-member chunk path runs.
+    shapes = [(110, 100, 90)] if n_images == 1 else [(70, 64, 60), (60, 64, 70)]
+    images = [_displacement_image(shape, seed=i) for i, shape in enumerate(shapes)]
+    paths = [str(tmp_path / f"w{i}.nii.gz") for i in range(n_images)]
+    write_ants_images_fast(list(zip(images, paths)), compresslevel=compresslevel)
+
+    for img, path in zip(images, paths):
+        with open(path, "rb") as fh:
+            assert fh.read(2) == b"\x1f\x8b"  # gzip
+        with gzip.open(path, "rb") as fh:
+            fh.read()  # the (possibly multi-member) stream decompresses with the standard library
+        back = ants.image_read(path)
+        assert back.components == 3
+        np.testing.assert_array_equal(back.numpy(), img.numpy())
+        np.testing.assert_allclose(back.spacing, img.spacing)
+        np.testing.assert_allclose(back.origin, img.origin)
+        np.testing.assert_allclose(back.direction, img.direction)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(os.path.basename(p) for p in paths)  # no temp files left
+
+
+def test_write_ants_images_fast_small_or_non_gz_images_use_image_write(tmp_path):
+    from antstorch.ants_transform_io import write_ants_images_fast
+
+    small = _displacement_image((20, 20, 20))  # 8,000 voxels < 65,536
+    big = _displacement_image((70, 64, 60))
+    write_ants_images_fast([(small, str(tmp_path / "s.nii.gz")), (big, str(tmp_path / "b.nii")), (None, "x")])
+    np.testing.assert_array_equal(ants.image_read(str(tmp_path / "s.nii.gz")).numpy(), small.numpy())
+    np.testing.assert_array_equal(ants.image_read(str(tmp_path / "b.nii")).numpy(), big.numpy())

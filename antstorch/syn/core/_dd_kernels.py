@@ -15,9 +15,16 @@ from ..._aot import get_aot_op
 
 
 def has_gpu_kernel_backend(device) -> bool:
-    """Fused sparse-row autograd classes remain disabled; individual kernels dispatch via AOT ops below."""
-    _ = device
-    return False
+    """True when the runtime-compiled Metal / CUDA NVRTC kernels of ``_dd_fused_kernels`` (the fused
+    sparse-row, chord and hinge autograd functions, ported from syntx) can run on ``device``.
+
+    ``ANTSTORCH_DISABLE_FUSED_SYN_KERNELS=1`` (or ``ANTSTORCH_DISABLE_CUSTOM_KERNELS=1``) turns them off,
+    restoring the PyTorch paths of ``digital_diffeomorphism``. The individual kernels below dispatch via
+    AOT ops independently of this switch.
+    """
+    from ._fused_kernels import has_runtime_kernel_backend
+
+    return has_runtime_kernel_backend(device)
 
 
 def fused_deterministic_scatter_add_f32(
@@ -169,17 +176,10 @@ def _cached_zero_vec3(device) -> torch.Tensor:
     return z
 
 
-class _Unavailable:
-    """Fused autograd functions: only reached behind ``has_gpu_kernel_backend``, which is always False."""
-
-    @staticmethod
-    def apply(*args, **kwargs):
-        raise RuntimeError(
-            "antstorch has no fused digital-diffeomorphism sparse-row autograd kernels; this path should not be taken"
-        )
-
-
-FusedDDSparseRowStep3D = _Unavailable
-FusedDDHingeLSE1D = _Unavailable
-FusedDDChordMov3D = _Unavailable
-FusedDDChordSA3D = _Unavailable
+# The fused autograd functions used behind has_gpu_kernel_backend (ported from syntx, runtime-compiled).
+from ._dd_fused_kernels import (  # noqa: E402,F401  (re-exported)
+    FusedDDChordMov3D,
+    FusedDDChordSA3D,
+    FusedDDHingeLSE1D,
+    FusedDDSparseRowStep3D,
+)

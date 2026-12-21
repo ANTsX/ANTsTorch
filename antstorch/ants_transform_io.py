@@ -204,3 +204,99 @@ def build_transform_lists(
         # A pure deformable stage with no affine component at all.
         return [warp_path], [inverse_warp_path]
     return [warp_path, affine_path], [affine_path, inverse_warp_path]
+
+
+def write_ants_images_fast(items, compresslevel: int = 1) -> None:
+    """Write ``(ants_image, path)`` pairs, compressing ``.nii.gz`` with parallel zlib instead of ITK's gzip.
+
+    Port of ``syntx.transforms._write_ants_images_fast`` (syntx v6.52, Apache-2.0). ``ants.image_write``
+    compresses ``.nii.gz`` with ITK's single-threaded level-6 gzip (~1.5 s per 3-D displacement field of a
+    Mindboggle-sized image). Here each large image is written as uncompressed NIfTI by ``ants.image_write``
+    -- so the header and direction cosines are exactly ITK's -- and then compressed into a standard gzip
+    file at ``compresslevel`` with C-level ``zlib`` in threads (which release the GIL): one file per thread
+    for several images, or, for a single image, consecutive 8 MiB chunks in parallel, each a gzip member.
+    A multi-member gzip file is valid gzip (RFC 1952), read transparently by ITK/``ants.image_read``,
+    ``gzip`` and ``nibabel``. Images under 65,536 voxels and non-``.nii.gz`` paths use ``ants.image_write``.
+
+    Parameters
+    ----------
+    items : sequence of ``(ants.ANTsImage, str)``
+        Images and destination paths (``None`` entries are skipped).
+    compresslevel : int
+        zlib level, 1 (fastest; syntx's choice for temporary transforms) to 9.
+    """
+    import zlib
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    valid = [(img, str(p)) for img, p in items if img is not None and p]
+    if not valid:
+        return
+
+    gz_jobs = []
+    for img, p in valid:
+        n_vox = int(np.prod(getattr(img, "shape", (1,))))
+        if p.endswith(".nii.gz") and n_vox >= 65_536:
+            tmp_nii = f"{p[:-7]}.tmp_{os.getpid()}_{id(img)}.nii"
+            ants.image_write(img, tmp_nii)
+            gz_jobs.append((tmp_nii, p))
+        else:
+            ants.image_write(img, p)
+    if not gz_jobs:
+        return
+
+    lvl = max(1, min(9, int(compresslevel)))
+    chunk_size = 8 * 1024 * 1024
+
+    def _gz_chunk(chunk: bytes) -> bytes:
+        comp = zlib.compressobj(lvl, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+        return comp.compress(chunk) + comp.flush()
+
+    def _compress_one(job, max_chunk_workers: int = 1) -> None:
+        src_nii, dst_gz = job
+        tmp_gz = f"{dst_gz}.tmp_{os.getpid()}"
+        try:
+            if max_chunk_workers > 1 and os.path.getsize(src_nii) >= chunk_size:
+                max_inflight = max(2, max_chunk_workers * 2)
+                with open(src_nii, "rb") as fin, open(tmp_gz, "wb") as fout, \
+                        ThreadPoolExecutor(max_workers=max_chunk_workers) as ex:
+                    inflight = deque()
+                    while True:
+                        chunk = fin.read(chunk_size)
+                        if not chunk:
+                            break
+                        inflight.append(ex.submit(_gz_chunk, chunk))
+                        del chunk
+                        if len(inflight) >= max_inflight:
+                            fout.write(inflight.popleft().result())
+                    while inflight:
+                        fout.write(inflight.popleft().result())
+            else:
+                comp = zlib.compressobj(lvl, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+                with open(src_nii, "rb") as fin, open(tmp_gz, "wb") as fout:
+                    while True:
+                        chunk = fin.read(chunk_size)
+                        if not chunk:
+                            break
+                        data = comp.compress(chunk)
+                        if data:
+                            fout.write(data)
+                    tail = comp.flush()
+                    if tail:
+                        fout.write(tail)
+            os.replace(tmp_gz, dst_gz)
+        finally:
+            for stale in (src_nii, tmp_gz):
+                if os.path.exists(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+
+    n_cpus = min(os.cpu_count() or 4, 8)
+    if len(gz_jobs) == 1:
+        _compress_one(gz_jobs[0], max_chunk_workers=n_cpus)
+    else:
+        per_job_workers = max(1, n_cpus // len(gz_jobs))
+        with ThreadPoolExecutor(max_workers=min(len(gz_jobs), 4)) as ex:
+            list(ex.map(lambda job: _compress_one(job, max_chunk_workers=per_job_workers), gz_jobs))

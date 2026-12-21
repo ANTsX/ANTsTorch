@@ -1192,12 +1192,32 @@ def test_syn_registration_autograd_sampler_on_mps_without_backward_falls_back_to
     monkeypatch.setattr("antstorch.syn.syn._mps_grid_sample_backward_available",
                         lambda d: probed.append(d) or False)
     monkeypatch.setattr("antstorch.syn.syn.mps_grid_sample_3d_forward_available", lambda: True)
+    # Without the fused Metal kernels (see the next test for the case with them).
+    monkeypatch.setattr("antstorch.syn.syn._fused_syn_path_available", lambda device: False)
     fixed, moving = _ants_pair_2d() if dim == 2 else _ants_pair_3d()
     res = syn_registration(fixed, moving, type_of_transform="SyNOnly", levels=(1,), reg_iterations=(1,),
                            device="mps", use_analytical_gradients=False)
     assert probed == [dim]
     assert res["provenance"]["device"] == "cpu"
     assert any("use_analytical_gradients=False" in str(w.message) for w in recwarn.list)
+
+
+def test_syn_registration_fused_metal_path_needs_no_sampler_backward_on_mps(monkeypatch):
+    """With the fused Metal kernels (core._fused_kernels), a 3-D single-CC SyN with
+    use_analytical_gradients=False never calls grid_sample's backward, so it must not fall back to CPU."""
+    def _fail(d):
+        raise AssertionError("the backward probe must not be consulted when the fused Metal path applies")
+    monkeypatch.setattr("antstorch.syn.syn._mps_grid_sample_backward_available", _fail)
+    monkeypatch.setattr("antstorch.syn.syn.mps_grid_sample_3d_forward_available", lambda: True)
+    monkeypatch.setattr("antstorch.syn.syn._fused_syn_path_available", lambda device: True)
+    fixed, moving = _ants_pair_3d()
+    try:  # MPS may not be available here: only the probe dispatch is under test
+        syn_registration(fixed, moving, type_of_transform="SyNOnly", syn_metric="cc2", levels=(1,),
+                         reg_iterations=(1,), device="mps", use_analytical_gradients=False)
+    except AssertionError:
+        raise
+    except Exception:
+        pass
 
 
 def test_syn_registration_analytical_sampler_does_not_probe_backward(monkeypatch):
