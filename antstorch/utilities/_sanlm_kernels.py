@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import Optional, Tuple
 
 import torch
@@ -10,6 +11,7 @@ from torch import Tensor
 
 from .._aot import get_aot_op
 
+_CACHE_LOCK = threading.Lock()
 _MSL_CACHE: dict[str, object] = {}
 _CUDA_CACHE: dict[Tuple[int, str], object] = {}
 _BLOCK_SIZE = 256
@@ -742,34 +744,36 @@ def has_cuda_nvrtc_backend(device: torch.device) -> bool:
 
 
 def _get_msl_library():
-    if "sanlm_3d" in _MSL_CACHE:
-        return _MSL_CACHE["sanlm_3d"]
-    if not hasattr(torch.mps, "compile_shader"):
-        _MSL_CACHE["sanlm_3d"] = None
-        return None
-    try:
-        lib = torch.mps.compile_shader(_MSL_SANLM_3D)
-    except Exception:
-        lib = None
-    _MSL_CACHE["sanlm_3d"] = lib
-    return lib
+    with _CACHE_LOCK:
+        if "sanlm_3d" in _MSL_CACHE:
+            return _MSL_CACHE["sanlm_3d"]
+        if not hasattr(torch.mps, "compile_shader"):
+            _MSL_CACHE["sanlm_3d"] = None
+            return None
+        try:
+            lib = torch.mps.compile_shader(_MSL_SANLM_3D)
+        except Exception:
+            lib = None
+        _MSL_CACHE["sanlm_3d"] = lib
+        return lib
 
 
 def _get_cuda_kernel(device: torch.device, kernel_name: str):
     dev_idx = 0 if device.index is None else int(device.index)
     key = (dev_idx, kernel_name)
-    if key in _CUDA_CACHE:
-        return _CUDA_CACHE[key]
-    if not hasattr(torch.cuda, "_compile_kernel"):
-        _CUDA_CACHE[key] = None
-        return None
-    try:
-        with torch.cuda.device(dev_idx):
-            kern = torch.cuda._compile_kernel(_CUDA_SANLM_3D, kernel_name)
-    except Exception:
-        kern = None
-    _CUDA_CACHE[key] = kern
-    return kern
+    with _CACHE_LOCK:
+        if key in _CUDA_CACHE:
+            return _CUDA_CACHE[key]
+        if not hasattr(torch.cuda, "_compile_kernel"):
+            _CUDA_CACHE[key] = None
+            return None
+        try:
+            with torch.cuda.device(dev_idx):
+                kern = torch.cuda._compile_kernel(_CUDA_SANLM_3D, kernel_name)
+        except Exception:
+            kern = None
+        _CUDA_CACHE[key] = kern
+        return kern
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -933,8 +937,11 @@ def sanlm_denoise_core_3d(
         cz1 = min(nz, oz1 + pz)
         cz_len = cz1 - cz0
 
-        est_view = est_slab_buf[:, :, :cz_len]
-        sw_view = sw_slab_buf[:, :cz_len]
+        # Zero-copy contiguous prefix views matching the raw-pointer layout of the GPU kernels.
+        est_view = est_slab_buf.reshape(-1)[: b_sz * num_patch * cz_len * plane].reshape(
+            b_sz, num_patch, cz_len, ny, nx
+        )
+        sw_view = sw_slab_buf.reshape(-1)[: b_sz * cz_len * plane].reshape(b_sz, cz_len, ny, nx)
 
         ce_elems = b_sz * cz_len * plane
         ga_elems = b_sz * oz_len * plane
