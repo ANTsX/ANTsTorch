@@ -266,6 +266,8 @@ def fused_separable_gaussian_3d(
     *,
     channels_last: bool = True,
     mode: str = "replicate",
+    out: Optional[torch.Tensor] = None,
+    scratch: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Zero-transpose, zero-``F.pad`` separable 1-D discrete Gaussian filter for 3-D ``float32``
     tensors on Apple MPS (MSL) and NVIDIA CUDA (NVRTC).
@@ -297,6 +299,9 @@ def fused_separable_gaussian_3d(
         nc = 1
 
     if nb == 0 or nz == 0 or ny == 0 or nx == 0 or nc == 0:
+        if out is not None:
+            out.copy_(grid_cl)
+            return out
         return grid_cl if grid_cl.is_contiguous() else grid_cl.contiguous()
 
     dev = grid_cl.device
@@ -311,6 +316,9 @@ def fused_separable_gaussian_3d(
         active_passes.append((ax_idx, k1d.to(device=dev, dtype=torch.float32).contiguous(), klen))
 
     if not active_passes:
+        if out is not None:
+            out.copy_(grid_cl)
+            return out
         return grid_cl if grid_cl.is_contiguous() else grid_cl.contiguous()
 
     cuda_fns: dict[int, object] = {}
@@ -330,16 +338,42 @@ def fused_separable_gaussian_3d(
     lib_msl = _get_msl_lib("sep_gauss_3d", _MSL_SEP_GAUSS_3D) if use_mps else None
     if use_mps and lib_msl is None:
         return None
-    buf1 = torch.empty_like(src_c)
-    buf2 = torch.empty_like(src_c) if len(active_passes) >= 2 else None
+
+    n_passes = len(active_passes)
+    dst_final = (
+        out
+        if (out is not None and out.is_contiguous() and out.shape == src_c.shape and out.device == dev and out.dtype == torch.float32)
+        else torch.empty_like(src_c)
+    )
+    if n_passes >= 2:
+        tmp = (
+            scratch
+            if (
+                scratch is not None
+                and scratch.is_contiguous()
+                and scratch.shape == src_c.shape
+                and scratch.device == dev
+                and scratch.dtype == torch.float32
+                and scratch.data_ptr() != dst_final.data_ptr()
+                and scratch.data_ptr() != src_c.data_ptr()
+            )
+            else torch.empty_like(src_c)
+        )
+    else:
+        tmp = dst_final
+
+    # Odd pass count writes pass 0 directly to dst_final; avoid read/write aliasing.
+    if (n_passes % 2 == 1) and src_c.data_ptr() == dst_final.data_ptr():
+        src_c = src_c.clone()
 
     gx = _ceil_div(nxc, 32)
     gy = min(_ceil_div(ny, 8), 65535)
     gz = min(n_planes, 65535)
 
     cur_in = src_c
-    cur_out = buf1
     for step_idx, (ax_idx, w_t, klen) in enumerate(active_passes):
+        remaining = n_passes - 1 - step_idx
+        cur_out = dst_final if (remaining % 2 == 0) else tmp
         if use_mps:
             if ax_idx == 0:
                 dims_t = _cached_int4(dev, nxc, ny, nz, nb)
@@ -373,12 +407,9 @@ def fused_separable_gaussian_3d(
                     block=(32, 8, 1),
                     args=[cur_in, cur_out, w_t, int(nxc), int(ny), int(n_planes), int(nx), int(nc), int(klen), int(pad_zero)],
                 )
-        if step_idx + 1 < len(active_passes):
-            cur_in = cur_out
-            cur_out = buf2 if cur_in is buf1 else buf1
+        cur_in = cur_out
 
-    if cur_out is buf1 and buf2 is not None:
-        del buf2
-    elif buf2 is not None and cur_out is buf2:
-        del buf1
-    return cur_out
+    if out is not None and out.data_ptr() != dst_final.data_ptr():
+        out.copy_(dst_final)
+        return out
+    return dst_final

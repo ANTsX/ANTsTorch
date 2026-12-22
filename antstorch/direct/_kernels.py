@@ -3071,6 +3071,27 @@ def fused_separable_gaussian_cf_3d(
         return x
 
     dev = x.device
+    if dev.type in ("mps", "cuda"):
+        from ..syn.core._fused_kernels import has_cuda_nvrtc_backend, has_mps_shader_backend
+
+        if (dev.type == "mps" and has_mps_shader_backend(dev)) or (
+            dev.type == "cuda" and has_cuda_nvrtc_backend(dev)
+        ):
+            from ..syn.core._gauss_fused_kernels import fused_separable_gaussian_3d
+            from ..syn.core.smoothing import get_cached_gaussian_kernel_1d
+
+            kernels_zyx = tuple(
+                get_cached_gaussian_kernel_1d(s, dev, torch.float32, maximum_error=maximum_error)
+                if s > 0.0
+                else None
+                for s in sigma_list
+            )
+            fast = fused_separable_gaussian_3d(
+                x, kernels_zyx, channels_last=False, mode="replicate", out=out, scratch=scratch
+            )
+            if fast is not None:
+                return fast
+
     cpu_ext = _get_cpu_extension() if dev.type == "cpu" else None
     aot_gpu_conv = get_aot_op(dev, "conv1d_3d_cf") if dev.type in ("mps", "cuda") else None
     lib = None
@@ -3209,6 +3230,27 @@ def fused_separable_gaussian_cl_3d(
         return grid
 
     dev = grid.device
+    if dev.type in ("mps", "cuda"):
+        from ..syn.core._fused_kernels import has_cuda_nvrtc_backend, has_mps_shader_backend
+
+        if (dev.type == "mps" and has_mps_shader_backend(dev)) or (
+            dev.type == "cuda" and has_cuda_nvrtc_backend(dev)
+        ):
+            from ..syn.core._gauss_fused_kernels import fused_separable_gaussian_3d
+            from ..syn.core.smoothing import get_cached_gaussian_kernel_1d
+
+            kernels_zyx = tuple(
+                get_cached_gaussian_kernel_1d(s, dev, torch.float32, maximum_error=maximum_error)
+                if s > 0.0
+                else None
+                for s in sigma_list
+            )
+            fast = fused_separable_gaussian_3d(
+                grid, kernels_zyx, channels_last=True, mode="replicate", out=out, scratch=scratch
+            )
+            if fast is not None:
+                return fast
+
     cpu_ext = _get_cpu_extension() if dev.type == "cpu" else None
     lib = None
     kern = None
