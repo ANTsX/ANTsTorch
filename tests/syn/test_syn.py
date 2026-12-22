@@ -1270,3 +1270,10 @@ def test_adaptive_anderson_inverse_checks_do_not_change_the_registration(monkeyp
     for key in ("warpedmovout", "warpedfixout"):
         a, b = adaptive[key].numpy(), every_iteration[key].numpy()
         np.testing.assert_allclose(a, b, rtol=0, atol=1e-2 * float(np.abs(b).max()))
+
+
+def test_syn_registration_default_inverse_method_is_anderson():
+    # syntx's own default; restored 2026-12-22 (was 'hybrid_lm' from 2026-12-20), see syn_registration's docstring.
+    import inspect
+
+    assert inspect.signature(syn_registration).parameters["inverse_method"].default == "anderson"

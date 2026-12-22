@@ -75,7 +75,9 @@ from .bridge import (
 )
 from .._torch_compat import grid_sample, grid_sample_for_probe
 from .core import _fused_kernels
+from .core._multi_mse_fused_kernels import FusedMultiMSE3D, fused_multi_mse_backend_available
 from .core.grid import (
+    _image_spatial_gradient,
     grid_sample_nd,
     get_physical_grid_torch,
     physical_disp_to_normalized_fast,
@@ -321,6 +323,59 @@ def _similarity_loss(name: str, I: Tensor, J: Tensor, mask: Optional[Tensor], wi
 def _fused_syn_path_available(device) -> bool:
     """Whether the runtime-compiled fused SyN kernels (core._fused_kernels) can run on ``device``."""
     return _fused_kernels.has_runtime_kernel_backend(device)
+
+
+def _group_fused_mse_terms(metric_terms, use_analytical_gradients: bool) -> list:
+    """Move the mean-squares terms of ``metric_terms`` (in place) into fused groups.
+
+    Returns a list of ``(src_a, src_b, label_values, weights, label_mode)`` groups for
+    :class:`~antstorch.syn.core._multi_mse_fused_kernels.FusedMultiMSE3D`: one ``label`` group per
+    pair of label maps of the ``'label_msq'`` terms (full resolution; masks are built in the
+    kernel), and one ``channel`` group stacking the ``'mse'`` terms (the downsampled label masks of
+    the coarser levels, or plain MSE images). The grouped terms are removed from ``metric_terms``,
+    so the stacked copy replaces them rather than doubling the memory. Nothing is grouped -- and
+    the per-term path runs unchanged -- off GPU, without the runtime kernel backend, for
+    non-``float32``/non-3-D/multi-channel images, or when ``use_analytical_gradients`` is False
+    (the fused gradient is the analytical one of
+    :class:`~antstorch.syn.core.grid.AnalyticalGridSample`).
+    """
+    if not metric_terms or not use_analytical_gradients:
+        return []
+    device = metric_terms[0][1].device
+    if not fused_multi_mse_backend_available(device):
+        return []
+
+    def eligible(a, b):
+        return (a.dim() == 5 and b.dim() == 5 and a.shape[:2] == (1, 1) and b.shape[:2] == (1, 1)
+                and a.dtype == torch.float32 and b.dtype == torch.float32)
+
+    label_groups = {}
+    channel_a, channel_b, channel_weights = [], [], []
+    rest = []
+    for term in metric_terms:
+        name, a, b, weight, parameter = term
+        if name == "label_msq" and eligible(a, b):
+            group = label_groups.setdefault((id(a), id(b)), (a, b, [], []))
+            group[2].append(float(parameter))
+            group[3].append(float(weight))
+        elif (name == "mse" and eligible(a, b)
+              and (not channel_a or (a.shape == channel_a[0].shape and b.shape == channel_b[0].shape))):
+            channel_a.append(a)
+            channel_b.append(b)
+            channel_weights.append(float(weight))
+        else:
+            rest.append(term)
+    groups = []
+    for a, b, values, weights in label_groups.values():
+        groups.append((a, b, torch.tensor(values, device=device, dtype=torch.float32),
+                       torch.tensor(weights, device=device, dtype=torch.float32), True))
+    if channel_a:
+        src_a = torch.cat(channel_a, dim=1)
+        src_b = torch.cat(channel_b, dim=1)
+        groups.append((src_a, src_b, torch.zeros(len(channel_weights), device=device, dtype=torch.float32),
+                       torch.tensor(channel_weights, device=device, dtype=torch.float32), False))
+    metric_terms[:] = rest
+    return groups
 
 
 def _normalizing_affine(meta_t: Dict[str, Tensor]) -> Tuple[Tensor, Tensor]:
@@ -697,6 +752,22 @@ def _fit_syn_level(
             return left.sum() * 0 + right.sum() * 0 + value
         return value
 
+    # Multi-metric objective: the mean-squares terms ('label_msq' and the coarser levels' 'mse'
+    # label masks) run as fused GPU groups (core._multi_mse_fused_kernels; metric_terms keeps the
+    # rest), and the analytical backward of each remaining term reuses its images' central-
+    # difference gradients, computed once per level instead of in every backward. Neither changes
+    # the objective: the fused groups agree with the per-term path to float32 rounding, and the
+    # cached gradients are the ones AnalyticalGridSample would recompute.
+    fused_mse_groups = _group_fused_mse_terms(metric_terms, use_analytical_gradients)
+    term_gradients = []
+    if metric_terms is not None:
+        with torch.no_grad():
+            for name, a, b, _, _ in metric_terms:
+                if use_analytical_gradients and name not in ("label_msq", "mse"):
+                    term_gradients.append((_image_spatial_gradient(a), _image_spatial_gradient(b)))
+                else:
+                    term_gradients.append((None, None))
+
     def objective(left, right, left_inv, right_inv, backward=False):
         # With metric_terms and backward=True, each term is backpropagated as
         # soon as it is evaluated (into detached copies of the two sampling
@@ -740,11 +811,21 @@ def _fit_syn_level(
         else:
             sample_fixed, sample_moving = fixed_grid, moving_grid
         loss = left.sum() * 0 + right.sum() * 0
-        for name, a, b, weight, parameter in metric_terms:
+        for src_a, src_b, label_values, weights, label_mode in fused_mse_groups:
+            term = FusedMultiMSE3D.apply(sample_fixed, sample_moving, valid, src_a, src_b,
+                                         label_values, weights, label_mode)
+            if per_term and term.requires_grad:
+                term.backward()
+                term = term.detach()
+            loss = loss + term
+            term = None
+        for (name, a, b, weight, parameter), (grad_a, grad_b) in zip(metric_terms, term_gradients):
             if name == "label_msq":
                 a, b, name = (a == parameter).to(dtype), (b == parameter).to(dtype), "mse"
-            a_mid = grid_sample_nd(a, sample_fixed, use_analytical_gradients=use_analytical_gradients)
-            b_mid = grid_sample_nd(b, sample_moving, use_analytical_gradients=use_analytical_gradients)
+            a_mid = grid_sample_nd(a, sample_fixed, use_analytical_gradients=use_analytical_gradients,
+                                   input_gradient=grad_a)
+            b_mid = grid_sample_nd(b, sample_moving, use_analytical_gradients=use_analytical_gradients,
+                                   input_gradient=grad_b)
             a = b = None
             radius = int(parameter) if name in ("cc", "lncc", "cc2", "lncc2", "box_cc2") else 0
             bins = int(parameter) if name in ("mi", "mattes") else num_bins
@@ -1227,7 +1308,7 @@ def syn_registration(
     update_field_spline_distance: Optional[Union[float, Sequence[float]]] = None,
     total_field_spline_distance: Optional[Union[float, Sequence[float]]] = None,
     bspline_enforce_stationary_boundary: bool = True,
-    inverse_method: str = "hybrid_lm",
+    inverse_method: str = "anderson",
     check_interval: int = 1,
     check_after: Optional[int] = None,
     in_loop_inverse_steps: Optional[int] = None,
@@ -1524,19 +1605,13 @@ def syn_registration(
     ``fwdtransforms``/``invtransforms`` are built from algebraically (a
     half-warp-inverse swap), not from any generic post-hoc field inversion.
 
-    ``inverse_method`` defaults to ``'hybrid_lm'`` (2026-12-20; previously
-    ``'anderson'``, still syntx's own default -- this is a deliberate,
-    measured divergence, not a syntx-parity knob and not covered by
-    ``syntx_defaults``). On Mindboggle pairs (MPS), switching the in-loop
-    refresh/polish solver from the earlier unthrottled ``'anderson'`` to
-    ``'hybrid_lm'`` cut deformable wall time by 24% (``gaussian_regadam``)
-    to 77% (``navier_regadam``, pair 0, matched iteration counts), with
-    ``dice_sym`` flat-to-better and ``folding_pct`` lower in both cases.
-    Commit #123/#124 subsequently added ``check_interval``/``check_after``
-    throttling, batched half-warp inversion (``_invert_pair``), and fused
-    GPU Anderson kernels (``core._inv_fused_kernels``); pass
-    ``inverse_method='anderson'`` explicitly to use that accelerated
-    syntx-aligned solver.
+    ``inverse_method`` defaults to ``'anderson'``, syntx's own default (restored 2026-12-22). It was
+    ``'hybrid_lm'`` from 2026-12-20, chosen on MPS against the earlier, unthrottled Anderson (one
+    host sync per iteration, two separate calls, no fused kernels). With syntx's solver, fused GPU
+    kernels and batched, adaptively checked half-warp pairs (``_invert_pair``), Anderson gives the
+    same Dice (|Δ| <= 0.0004) and folding as ``'hybrid_lm'`` and is 1.07x-1.64x faster on CUDA
+    (Mindboggle-101, 8 pairs x 12 SyN models, RTX A6000). The MPS comparison of the two solvers is
+    still to be redone. ``'hybrid_lm'`` remains available.
 
     ``check_interval``/``check_after`` (``'anderson'`` only, ignored
     otherwise; defaults ``1``/``None`` trigger adaptive pair-batched checks

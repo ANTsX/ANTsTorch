@@ -162,18 +162,22 @@ class AnalyticalGridSample(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, input, grid, mode='bilinear', padding_mode='border', align_corners=True):
+    def forward(ctx, input, grid, mode='bilinear', padding_mode='border', align_corners=True, input_gradient=None):
+        # input_gradient: optional precomputed _image_spatial_gradient(input),
+        # viewed as (B, C * dim, *spatial). Callers that sample the same image
+        # many times (one pyramid level of SyN) pass it to skip recomputing it
+        # in every backward; the result is identical.
         ctx.mode = mode
         ctx.padding_mode = padding_mode
         ctx.align_corners = align_corners
-        ctx.save_for_backward(input, grid)
+        ctx.save_for_backward(input, grid, input_gradient)
         if input.dtype != grid.dtype:
             input = input.to(grid.dtype)
         return grid_sample(input, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
 
     @staticmethod
     def backward(ctx, grad_output):
-        input, grid = ctx.saved_tensors
+        input, grid, input_gradient = ctx.saved_tensors
         mode = ctx.mode
         padding_mode = ctx.padding_mode
         align_corners = ctx.align_corners
@@ -183,30 +187,41 @@ class AnalyticalGridSample(torch.autograd.Function):
         B, C = input.shape[:2]
 
         # 1. Spatial gradients of the source image: dI/dx, dI/dy, dI/dz.
-        grad_I = _image_spatial_gradient(input)  # (B, C, dim, *spatial_shape)
+        if input_gradient is None:
+            input_gradient = _image_spatial_gradient(input)  # (B, C, dim, *spatial_shape)
 
         # 2. Sample source gradients at the grid lookup coordinates.
-        grad_I_flat = grad_I.view(B, C * dim, *spatial_shape).to(dtype=grid.dtype)
+        grad_I_flat = input_gradient.reshape(B, C * dim, *spatial_shape).to(dtype=grid.dtype)
         grad_I_sampled = grid_sample(grad_I_flat, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
         grad_I_sampled = grad_I_sampled.view(B, C, dim, *grid.shape[1:-1])  # (B, C, dim, *spatial_grid)
 
-        # 3. Inner product with the incoming loss gradient.
+        # 3. Inner product with the incoming loss gradient, summed over channels.
+        # The channel sum is written as explicit adds rather than
+        # torch.sum(grad_output.unsqueeze(2) * grad_I_sampled, dim=1): on MPS
+        # that reduction over the (usually size-1) channel axis of a 6-D
+        # tensor took ~240 ms for a 182x218x182 volume (vs ~3 ms for the
+        # multiply), and it dominated the multi-metric (label_*) objective.
+        # For C == 1 the result is bitwise identical.
         grad_out_cast = grad_output.to(dtype=grid.dtype)
-        grad_grid = torch.sum(grad_out_cast.unsqueeze(2) * grad_I_sampled, dim=1).movedim(1, -1)  # (B, *spatial_grid, dim)
+        grad_cf = grad_out_cast[:, 0].unsqueeze(1) * grad_I_sampled[:, 0]  # (B, dim, *spatial_grid)
+        for c in range(1, C):
+            grad_cf = grad_cf + grad_out_cast[:, c].unsqueeze(1) * grad_I_sampled[:, c]
 
-        # 4. Voxel-to-normalized grid coordinate scaling.
+        # 4. Voxel-to-normalized grid coordinate scaling (applied channel-first,
+        # before moving the component axis last).
         scales = []
         for d in range(dim):
             size = spatial_shape[dim - 1 - d]  # X is dim - 1, Y is dim - 2, Z is dim - 3.
             s = (size - 1) / 2.0 if align_corners else size / 2.0
             scales.append(s)
-        scale_t = torch.tensor(scales, dtype=grad_grid.dtype, device=grad_grid.device)
-        grad_grid = grad_grid * scale_t
+        scale_t = torch.tensor(scales, dtype=grad_cf.dtype, device=grad_cf.device)
+        grad_grid = (grad_cf * scale_t.view(1, dim, *([1] * dim))).movedim(1, -1)  # (B, *spatial_grid, dim)
 
-        return None, grad_grid, None, None, None
+        return None, grad_grid, None, None, None, None
 
 
-def grid_sample_nd(input, grid, mode='bilinear', padding_mode='border', align_corners=True, interpolator='linear', use_analytical_gradients=True):
+def grid_sample_nd(input, grid, mode='bilinear', padding_mode='border', align_corners=True, interpolator='linear', use_analytical_gradients=True,
+                   input_gradient=None):
     """Dispatching wrapper around ``grid_sample``/:func:`grid_sample_bspline_torch`/:class:`AnalyticalGridSample`.
 
     Parameters
@@ -234,6 +249,10 @@ def grid_sample_nd(input, grid, mode='bilinear', padding_mode='border', align_co
         used, which matters on MPS). Ignored for the B-spline/nearest
         backends. Unlike syntx's ``use_analytical_gradients``, this never
         changes the similarity metric's own gradient.
+    input_gradient : torch.Tensor, optional
+        Precomputed central-difference gradient of ``input``
+        (``_image_spatial_gradient(input)``) for the analytical backward;
+        computed on the fly when omitted. Ignored by the other backends.
 
     Returns
     -------
@@ -247,7 +266,7 @@ def grid_sample_nd(input, grid, mode='bilinear', padding_mode='border', align_co
     if input.dtype != grid.dtype:
         input = input.to(grid.dtype)
     if use_analytical_gradients and grid.requires_grad and not input.requires_grad:
-        return AnalyticalGridSample.apply(input, grid, mode, padding_mode, align_corners)
+        return AnalyticalGridSample.apply(input, grid, mode, padding_mode, align_corners, input_gradient)
     return grid_sample(input, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
 
 
