@@ -280,3 +280,29 @@ def test_default_spline_param_runs_and_is_finite():
     )
     assert corrected.shape == image.shape
     assert torch.isfinite(corrected).all()
+
+
+@pytest.mark.parametrize("size", [(16, 14), (10, 9, 8)])
+def test_n4_separable_fit_matches_legacy_reference_2d_and_3d(monkeypatch, size):
+    from antstorch.bspline_flows import n4_bias_field_correction as n4m
+
+    torch.manual_seed(31)
+    dim = len(size)
+    domain = ImageDomain(size)
+    image = torch.rand((2, 2) + domain.torch_size, dtype=torch.double) + 0.5
+    mask = (torch.rand((2, 1) + domain.torch_size) > 0.15).to(torch.double)
+    weights = torch.rand((2, 1) + domain.torch_size, dtype=torch.double) + 0.2
+    opts = dict(
+        mask=mask,
+        weight_mask=weights,
+        shrink_factor=1,
+        convergence={"iters": [3, 3], "tol": 1e-7},
+        spline_param=(1,) * dim,
+        number_of_histogram_bins=32,
+        return_bias_field=True,
+    )
+
+    bias_fast = n4_bias_field_correction_tensor(image, domain, **opts)
+    monkeypatch.setattr(n4m, "_MAX_SEPARABLE_LATTICE", 0)
+    bias_legacy = n4_bias_field_correction_tensor(image, domain, **opts)
+    torch.testing.assert_close(bias_fast, bias_legacy, rtol=1e-10, atol=1e-10)

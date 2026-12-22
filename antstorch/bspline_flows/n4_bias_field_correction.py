@@ -6,8 +6,9 @@ image tensors are ``(N, C, H, W)`` or ``(N, C, D, H, W)``. Bias fields are
 scalar and dimensionless in log-intensity space.
 """
 
+import contextlib
 import warnings
-from math import ceil, log2
+from math import ceil, log as math_log, log2, pi as math_pi, sqrt as math_sqrt
 from time import perf_counter
 from typing import Optional, Union
 
@@ -16,7 +17,9 @@ from torch import Tensor, nn
 
 from .._aot import get_aot_op
 from .bspline_domain import ImageDomain, mesh_size_for_spline_distance
+from .bspline_scattered_data import _get_separable_smoother
 from .bspline_synthesis import (
+    _MAX_SEPARABLE_LATTICE,
     _bspline_fit_context,
     _bspline_fit_geometry,
     _bspline_fit_solve,
@@ -56,13 +59,26 @@ def _expand_like_image(value: Optional[Tensor], image: Tensor, name: str, defaul
     return value.expand_as(image)
 
 
-def _masked_extrema(value: Tensor, included: Tensor):
+def _masked_extrema(
+    value: Tensor,
+    included: Tensor,
+    *,
+    nonempty: Optional[Tensor] = None,
+    pos_inf: Optional[Tensor] = None,
+    neg_inf: Optional[Tensor] = None,
+):
     axes = tuple(range(2, value.ndim))
-    minimum = torch.where(included, value, torch.full_like(value, float("inf"))).amin(axes, keepdim=True)
-    maximum = torch.where(included, value, torch.full_like(value, float("-inf"))).amax(axes, keepdim=True)
-    nonempty = included.any(dim=axes, keepdim=True)
-    minimum = torch.where(nonempty, minimum, torch.zeros_like(minimum))
-    maximum = torch.where(nonempty, maximum, torch.zeros_like(maximum))
+    if pos_inf is None:
+        pos_inf = value.new_tensor(float("inf"))
+    if neg_inf is None:
+        neg_inf = value.new_tensor(float("-inf"))
+    minimum = torch.where(included, value, pos_inf).amin(axes, keepdim=True)
+    maximum = torch.where(included, value, neg_inf).amax(axes, keepdim=True)
+    if nonempty is None:
+        nonempty = included.any(dim=axes, keepdim=True)
+    zero = value.new_zeros(())
+    minimum = torch.where(nonempty, minimum, zero)
+    maximum = torch.where(nonempty, maximum, zero)
     return minimum, maximum
 
 
@@ -75,26 +91,43 @@ def _histogram_sharpen(
     bias_field_fwhm: float,
     eps: float,
     stable_accumulation: bool,
+    precomputed: Optional[dict] = None,
 ) -> Tensor:
     """PyTorch translation of ITK N4 ``SharpenImage``."""
     bins = number_of_histogram_bins
-    minimum, maximum = _masked_extrema(log_image, included)
+    if precomputed is not None:
+        minimum, maximum = _masked_extrema(
+            log_image,
+            included,
+            nonempty=precomputed["nonempty"],
+            pos_inf=precomputed["pos_inf"],
+            neg_inf=precomputed["neg_inf"],
+        )
+    else:
+        minimum, maximum = _masked_extrema(log_image, included)
     histogram_range = maximum - minimum
     slope = (histogram_range / float(bins - 1)).clamp_min(eps)
     flat_shape = (log_image.shape[0] * log_image.shape[1], -1)
 
     grad_active = torch.is_grad_enabled() and log_image.requires_grad
-    aot_acc = (
-        get_aot_op(log_image.device, "n4_histogram_accumulate")
-        if (not grad_active and log_image.dtype == torch.float32 and bins <= 512)
-        else None
-    )
-    aot_lkp = get_aot_op(log_image.device, "n4_histogram_lookup") if aot_acc is not None else None
+    if precomputed is not None and not grad_active:
+        aot_acc = precomputed["aot_acc"]
+        aot_lkp = precomputed["aot_lkp"]
+    else:
+        aot_acc = (
+            get_aot_op(log_image.device, "n4_histogram_accumulate")
+            if (not grad_active and log_image.dtype == torch.float32 and bins <= 512)
+            else None
+        )
+        aot_lkp = get_aot_op(log_image.device, "n4_histogram_lookup") if aot_acc is not None else None
     use_aot_hist = aot_acc is not None and aot_lkp is not None
 
     if use_aot_hist:
         bc_shape = (log_image.shape[0], log_image.shape[1]) + (1,) * (log_image.ndim - 2)
-        included_u8 = included.expand_as(log_image).to(torch.uint8).contiguous()
+        if precomputed is not None and precomputed.get("included_u8") is not None:
+            included_u8 = precomputed["included_u8"]
+        else:
+            included_u8 = included.expand_as(log_image).to(torch.uint8).contiguous()
         min_1d = minimum.expand(bc_shape).reshape(flat_shape[0]).contiguous()
         slope_1d = slope.expand(bc_shape).reshape(flat_shape[0]).contiguous()
         range_1d = histogram_range.expand(bc_shape).reshape(flat_shape[0]).contiguous()
@@ -107,7 +140,11 @@ def _histogram_sharpen(
         lower = torch.floor(continuous).to(torch.long)
         fraction = continuous - lower.to(continuous.dtype)
         upper = (lower + 1).clamp_max(bins - 1)
-        valid_weight = included.to(log_image.dtype)
+        valid_weight = (
+            precomputed["selected"]
+            if (precomputed is not None and precomputed.get("selected") is not None)
+            else included.to(log_image.dtype)
+        )
 
         histogram = log_image.new_zeros((flat_shape[0], bins))
         flat_lower = lower.reshape(flat_shape)
@@ -118,7 +155,11 @@ def _histogram_sharpen(
             # MPS scatter reductions use unordered atomics. A chunked categorical
             # reduction costs more arithmetic but is repeatable and numerically
             # much closer to the ordered CPU implementation.
-            bin_axis = torch.arange(bins, device=log_image.device)
+            bin_axis = (
+                precomputed["bin_axis"]
+                if (precomputed is not None and precomputed.get("bin_axis") is not None)
+                else torch.arange(bins, device=log_image.device)
+            )
             sample_chunk = max(1, 8_000_000 // bins)
             for begin in range(0, flat_lower.shape[1], sample_chunk):
                 end = min(begin + sample_chunk, flat_lower.shape[1])
@@ -134,46 +175,48 @@ def _histogram_sharpen(
             histogram.scatter_add_(1, flat_lower, ((1.0 - flat_fraction) * flat_valid))
             histogram.scatter_add_(1, flat_upper, (flat_fraction * flat_valid))
 
-    padded_size = 2 ** (ceil(log2(bins)) + 1)
-    offset = (padded_size - bins) // 2
+    if precomputed is not None:
+        padded_size = precomputed["padded_size"]
+        offset = precomputed["offset"]
+        frequency_index_offset = precomputed["frequency_index_offset"]
+        distance_sq = precomputed["distance_sq"]
+    else:
+        padded_size = 2 ** (ceil(log2(bins)) + 1)
+        offset = (padded_size - bins) // 2
+        frequency_index = torch.arange(padded_size, dtype=log_image.dtype, device=log_image.device)
+        frequency_index_offset = frequency_index[None] - offset
+        distance_sq = torch.minimum(frequency_index, padded_size - frequency_index)[None].square()
+
     padded = log_image.new_zeros((flat_shape[0], padded_size))
     padded[:, offset : offset + bins] = histogram
 
-    # PyTorch's MPS backend allocates torch.fft.{fft,ifft}'s internal work
+    # PyTorch's MPS backend allocates torch.fft.{rfft,irfft}'s internal work
     # buffer with shape [] and resizes it in place on first use; that
     # resize itself is what triggers this UserWarning (see the "Triggered
     # internally at .../Resize.cpp" note), not anything this function
-    # passes (no out= argument is given to any fft/ifft call below). It is
-    # purely an MPS-backend implementation detail -- CPU/CUDA never warn
-    # here -- so it is suppressed locally rather than left to spam every
-    # caller's warning filters; a genuine future removal of that resize
-    # behavior would surface as a hard error from PyTorch itself, not
-    # silently.
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message=r".*was resized since it had shape.*",
-            category=UserWarning,
-        )
-        histogram_fft = torch.fft.fft(padded)
+    # passes. Only MPS emits it, so avoid catch_warnings overhead on CPU/CUDA.
+    warn_ctx = warnings.catch_warnings() if log_image.device.type == "mps" else contextlib.nullcontext()
+    with warn_ctx:
+        if log_image.device.type == "mps":
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*was resized since it had shape.*",
+                category=UserWarning,
+            )
+        histogram_fft = torch.fft.rfft(padded)
 
         flat_slope = slope.reshape(flat_shape[0], 1)
         scaled_fwhm = (bias_field_fwhm / flat_slope).clamp_min(eps)
-        frequency_index = torch.arange(padded_size, dtype=log_image.dtype, device=log_image.device)
-        distance = torch.minimum(frequency_index, padded_size - frequency_index)[None]
-        exponent = 4.0 * log_image.new_tensor(2.0).log() / scaled_fwhm.square()
-        scale = 2.0 * torch.sqrt(log_image.new_tensor(2.0).log() / log_image.new_tensor(torch.pi)) / scaled_fwhm
-        gaussian = scale * torch.exp(-distance.square() * exponent)
-        gaussian_fft = torch.fft.fft(gaussian)
+        exponent = (4.0 * math_log(2.0)) / scaled_fwhm.square()
+        scale = (2.0 * math_sqrt(math_log(2.0) / math_pi)) / scaled_fwhm
+        gaussian = scale * torch.exp(-distance_sq * exponent)
+        gaussian_fft = torch.fft.rfft(gaussian)
         wiener = gaussian_fft.conj() / (gaussian_fft.abs().square() + wiener_filter_noise)
-        deconvolved = torch.fft.ifft(histogram_fft * wiener.real).real.clamp_min(0.0)
+        deconvolved = torch.fft.irfft(histogram_fft * wiener.real, n=padded_size).clamp_min(0.0)
 
-        bin_coordinates = (
-            minimum.reshape(flat_shape[0], 1)
-            + (frequency_index[None] - offset) * flat_slope
-        )
-        numerator = torch.fft.ifft(torch.fft.fft(bin_coordinates * deconvolved) * gaussian_fft).real
-        denominator = torch.fft.ifft(torch.fft.fft(deconvolved) * gaussian_fft).real
+        bin_coordinates = minimum.reshape(flat_shape[0], 1) + frequency_index_offset * flat_slope
+        numerator = torch.fft.irfft(torch.fft.rfft(bin_coordinates * deconvolved) * gaussian_fft, n=padded_size)
+        denominator = torch.fft.irfft(torch.fft.rfft(deconvolved) * gaussian_fft, n=padded_size)
     mapping = torch.where(denominator.abs() > eps, numerator / denominator, torch.zeros_like(numerator))
     mapping = mapping[:, offset : offset + bins]
 
@@ -334,9 +377,7 @@ def n4_bias_field_correction_tensor(
     tolerance = float(convergence.get("tol", 1e-7))
 
     mask_value = _expand_like_image(mask, image, "mask", 1.0)
-    confidence = _expand_like_image(weight_mask, image, "weight_mask", 1.0).clamp_min(0.0)
-    included_full = (mask_value != 0) & (confidence > 0)
-    fit_weights_full = included_full.to(image.dtype) * confidence
+    confidence_raw = _expand_like_image(weight_mask, image, "weight_mask", 1.0)
     if stable_accumulation is None:
         stable_accumulation = image.device.type == "mps"
 
@@ -352,26 +393,68 @@ def n4_bias_field_correction_tensor(
     # accumulated coefficient lattice -- exactly where the ANTs driver does
     # it (via a single BSplineControlPointImageFilter after
     # ``correcter->Update()`` returns).
+    # Slice to shrunk resolution BEFORE .log() and fit-weight materialization
+    # so full-resolution intermediates are never allocated.
     fit_slices = (slice(None), slice(None)) + _shrink_slices(image.shape[2:], shrink_factor)
     shrunk_domain = _shrunk_domain(domain, shrink_factor)
-    positive_image = image.clamp_min(eps)
+    shrunk_image = image[fit_slices]
+    shrunk_mask = mask_value[fit_slices]
+    shrunk_confidence = confidence_raw[fit_slices].clamp_min(0.0)
+    included = (shrunk_mask != 0) & (shrunk_confidence > 0)
+    selected = included.to(image.dtype).contiguous()
+    fit_weights = (selected * shrunk_confidence).contiguous()
     # ITK's N4 filter takes the logarithm only for strictly positive
     # intensities; zero and negative pixels retain their original values.
     # In particular, mapping a zero-valued background to log(eps) would add
     # a large artificial mode to the histogram when that background is
     # included by the mask.
-    log_input = torch.where(image > 0, positive_image.log(), image)[fit_slices]
-    included = included_full[fit_slices]
-    fit_weights = fit_weights_full[fit_slices]
+    log_input = torch.where(
+        shrunk_image > 0, shrunk_image.clamp_min(eps).log(), shrunk_image
+    ).contiguous()
 
     log_bias = torch.zeros_like(log_input)
     lattice_itk = _initial_lattice_size(domain, spline_param)
 
-    # The shrunk fit weights and their flattened view never change across
-    # iterations or refinement levels (only the mesh resolution does), so
-    # they are sliced/flattened once and reused everywhere below.
+    # Hoist loop-invariant tensors and spectral tables out of the iterative loop.
+    spatial_axes = tuple(range(2, image.ndim))
     batch_channels = image.shape[0] * image.shape[1]
     weight_flat = fit_weights.reshape(batch_channels, -1)
+    count = selected.sum(dim=spatial_axes, keepdim=True).clamp_min(2.0)
+    inv_count = 1.0 / count
+    inv_count_m1 = 1.0 / (count - 1.0)
+    nonempty = included.any(dim=spatial_axes, keepdim=True)
+    padded_size = 2 ** (ceil(log2(number_of_histogram_bins)) + 1)
+    offset = (padded_size - number_of_histogram_bins) // 2
+    frequency_index = torch.arange(padded_size, dtype=image.dtype, device=image.device)
+    grad_active = torch.is_grad_enabled() and image.requires_grad
+    aot_acc = (
+        get_aot_op(image.device, "n4_histogram_accumulate")
+        if (not grad_active and image.dtype == torch.float32 and number_of_histogram_bins <= 512)
+        else None
+    )
+    aot_lkp = get_aot_op(image.device, "n4_histogram_lookup") if aot_acc is not None else None
+    hist_precomputed = {
+        "nonempty": nonempty,
+        "pos_inf": log_input.new_tensor(float("inf")),
+        "neg_inf": log_input.new_tensor(float("-inf")),
+        "selected": selected,
+        "included_u8": (
+            included.expand_as(log_input).to(torch.uint8).contiguous()
+            if (aot_acc is not None and aot_lkp is not None)
+            else None
+        ),
+        "bin_axis": (
+            torch.arange(number_of_histogram_bins, device=image.device)
+            if (stable_accumulation and (aot_acc is None or aot_lkp is None))
+            else None
+        ),
+        "aot_acc": aot_acc,
+        "aot_lkp": aot_lkp,
+        "padded_size": padded_size,
+        "offset": offset,
+        "frequency_index_offset": frequency_index[None] - offset,
+        "distance_sq": torch.minimum(frequency_index, padded_size - frequency_index)[None].square(),
+    }
 
     # Running log-bias coefficient lattice at the shrunk resolution --
     # ITK's ``m_LogBiasFieldControlPointLattice``. Accumulating fitted
@@ -413,15 +496,29 @@ def n4_bias_field_correction_tensor(
             dtype=image.dtype,
             device=image.device,
         )
-        # Geometry (support indices/weights) and omega (the residual-
-        # independent normal-equation term) depend only on the current
-        # lattice resolution, so both are computed once per level and
-        # reused for every convergence iteration at that level instead of
-        # being rebuilt on every one of ``maximum_iterations`` iterations.
-        geometry = _bspline_fit_geometry(
-            shrunk_domain.torch_size, lattice_itk, image.dtype, image.device, eps, separable_only=True
+        # Prefer the cached Kronecker-separable smoother (zero atomics, zero
+        # GPU->CPU syncs, 3 1-D SGEMMs for omega once per level and 3 1-D SGEMMs
+        # per iteration for delta) whenever the shrunk grid and lattice qualify.
+        use_separable_fit = (
+            all(s >= 2 for s in shrunk_domain.size)
+            and max(lattice_itk) <= _MAX_SEPARABLE_LATTICE
         )
-        fit_context = _bspline_fit_context(weight_flat, geometry, stable_accumulation)
+        if use_separable_fit:
+            smoother = _get_separable_smoother(
+                shrunk_domain, lattice_itk, False, eps, image.dtype, image.device
+            )
+            omega = smoother._contract_cf(fit_weights, smoother.b2_T)
+            inv_omega = torch.where(
+                omega > eps, 1.0 / omega.clamp_min(eps), torch.zeros_like(omega)
+            )
+            fit_context = None
+        else:
+            smoother = None
+            inv_omega = None
+            geometry = _bspline_fit_geometry(
+                shrunk_domain.torch_size, lattice_itk, image.dtype, image.device, eps, separable_only=True
+            )
+            fit_context = _bspline_fit_context(weight_flat, geometry, stable_accumulation)
         if verbose:
             _synchronize_device(image.device)
             print(
@@ -439,21 +536,24 @@ def n4_bias_field_correction_tensor(
                 bias_field_fwhm=bias_field_fwhm,
                 eps=eps,
                 stable_accumulation=stable_accumulation,
+                precomputed=hist_precomputed,
             )
             residual = uncorrected - sharpened
-            residual_flat = residual.reshape(batch_channels, -1)
-            coefficients = _bspline_fit_solve(residual_flat, weight_flat, fit_context, eps).reshape(
-                (image.shape[0], image.shape[1]) + tuple(reversed(lattice_itk))
-            )
+            if use_separable_fit:
+                coefficients = smoother._contract_cf(residual * fit_weights, smoother.b3_fit_T) * inv_omega
+            else:
+                residual_flat = residual.reshape(batch_channels, -1)
+                coefficients = _bspline_fit_solve(residual_flat, weight_flat, fit_context, eps).reshape(
+                    (image.shape[0], image.shape[1]) + tuple(reversed(lattice_itk))
+                )
             update = synthesize_bspline_velocity(coefficients, shrunk_domain)
-            new_log_bias = log_bias + active * update
-            difference = torch.exp(new_log_bias - log_bias)
-            selected = included.to(image.dtype)
-            count = selected.sum(dim=tuple(range(2, image.ndim)), keepdim=True).clamp_min(2.0)
-            mean = (difference * selected).sum(dim=tuple(range(2, image.ndim)), keepdim=True) / count
+            step_update = active * update
+            log_bias = log_bias + step_update
+            difference = torch.exp(step_update)
+            mean = (difference * selected).sum(dim=spatial_axes, keepdim=True) * inv_count
             variance = ((difference - mean).square() * selected).sum(
-                dim=tuple(range(2, image.ndim)), keepdim=True
-            ) / (count - 1.0)
+                dim=spatial_axes, keepdim=True
+            ) * inv_count_m1
             convergence_measurement = variance.sqrt() / mean.clamp_min(eps)
             if verbose:
                 maximum_convergence = float(
@@ -464,7 +564,6 @@ def n4_bias_field_correction_tensor(
                     f"iteration {iteration + 1}/{maximum_iterations}: "
                     f"convergence={maximum_convergence:.6g}"
                 )
-            log_bias = new_log_bias
             accumulated_coefficients = accumulated_coefficients + active * coefficients
             # Tensor gating honors convergence independently for every batch
             # item/channel without a device-to-host synchronization.
@@ -477,6 +576,7 @@ def n4_bias_field_correction_tensor(
     corrected = image / bias.clamp_min(eps)
     corrected = torch.where(mask_value != 0, corrected, image)
     if rescale_intensities:
+        included_full = (mask_value != 0) & (confidence_raw.clamp_min(0.0) > 0)
         original_min, original_max = _masked_extrema(image, included_full)
         corrected_min, corrected_max = _masked_extrema(corrected, included_full)
         corrected = (corrected - corrected_min) * (original_max - original_min) / (
