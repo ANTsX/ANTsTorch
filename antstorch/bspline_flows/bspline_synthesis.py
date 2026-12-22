@@ -2,6 +2,7 @@
 
 from itertools import product
 from math import prod
+import threading
 from typing import Optional, Sequence, Tuple, Union
 
 import torch
@@ -52,6 +53,7 @@ def _build_1d_bspline_table(
 
 _MAX_SEPARABLE_LATTICE = 64
 _SEPARABLE_SYNTHESIS_CACHE = {}
+_SEPARABLE_SYNTHESIS_LOCK = threading.Lock()
 
 
 def _build_1d_basis_matrix(
@@ -89,8 +91,10 @@ def _get_separable_synthesis_matrices(
     device: torch.device,
 ) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
     """Cached 1-D basis matrices ``(B_d, B_d.T)`` in PyTorch spatial order."""
-    key = (dense_torch, lattice_torch, closed_torch, bool(stationary_boundary), dtype, str(device))
-    cached = _SEPARABLE_SYNTHESIS_CACHE.get(key)
+    dev = torch.device(device)
+    key = (dense_torch, lattice_torch, closed_torch, bool(stationary_boundary), dtype, dev.type, dev.index)
+    with _SEPARABLE_SYNTHESIS_LOCK:
+        cached = _SEPARABLE_SYNTHESIS_CACHE.get(key)
     if cached is not None:
         return cached
     b_mats = []
@@ -103,9 +107,10 @@ def _get_separable_synthesis_matrices(
         b_mats.append(b_mat.contiguous())
     b_mats_t = tuple(b.t().contiguous() for b in b_mats)
     result = (tuple(b_mats), b_mats_t)
-    if len(_SEPARABLE_SYNTHESIS_CACHE) >= 64:
-        _SEPARABLE_SYNTHESIS_CACHE.clear()
-    _SEPARABLE_SYNTHESIS_CACHE[key] = result
+    with _SEPARABLE_SYNTHESIS_LOCK:
+        if len(_SEPARABLE_SYNTHESIS_CACHE) >= 64:
+            _SEPARABLE_SYNTHESIS_CACHE.clear()
+        _SEPARABLE_SYNTHESIS_CACHE[key] = result
     return result
 
 

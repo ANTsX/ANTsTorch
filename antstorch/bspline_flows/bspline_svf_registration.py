@@ -535,9 +535,10 @@ def bspline_svf_registration(
         need_loss_value = bool(return_loss_history or verbose or convergence_tolerance is not None)
         for _ in range(iteration_count):
             last_loss = None
+            last_grad_ok = None
 
             def closure():
-                nonlocal last_loss
+                nonlocal last_loss, last_grad_ok
                 if optimizer_impl is None:
                     coefficients.grad = None
                 else:
@@ -549,30 +550,69 @@ def bspline_svf_registration(
                     initial_affine_displacement=initial_affine_displacement_level,
                     compute_jacobian=False,
                 )["loss"]
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(
-                        f"non-finite registration loss at resolution level {level + 1}"
-                    )
                 loss.backward()
-                if coefficients.grad is None or not torch.isfinite(coefficients.grad).all():
+                if coefficients.grad is None:
                     raise FloatingPointError(
                         f"non-finite coefficient gradient at resolution level {level + 1}"
                     )
-                last_loss = loss.detach()
+                loss_det = loss.detach()
+                grad_ok = torch.isfinite(coefficients.grad).all()
+                if optimizer_name == "lbfgs":
+                    # Single combined host sync per closure call instead of
+                    # separate loss + gradient syncs before/after backward.
+                    if not bool((torch.isfinite(loss_det) & grad_ok).item()):
+                        if not bool(torch.isfinite(loss_det).item()):
+                            raise FloatingPointError(
+                                f"non-finite registration loss at resolution level {level + 1}"
+                            )
+                        raise FloatingPointError(
+                            f"non-finite coefficient gradient at resolution level {level + 1}"
+                        )
+                last_loss = loss_det
+                last_grad_ok = grad_ok
                 return loss
 
-            if optimizer_name == "physical_gradient_descent":
-                closure()
-                physical_optimizer.step(
-                    coefficients, model.synthesis, fixed_level_domain, closed=closed
-                )
-            elif optimizer_name == "lbfgs":
+            if optimizer_name == "lbfgs":
                 optimizer_impl.step(closure)
+                current = float(last_loss.item()) if need_loss_value else None
             else:
                 closure()
-                optimizer_impl.step()
+                if need_loss_value:
+                    # Combine loss scalar + finiteness check into one host sync
+                    # (replacing 3-4 separate per-iteration syncs).
+                    loss_val, grad_ok_val = torch.stack(
+                        (last_loss.reshape(()), last_grad_ok.to(last_loss.dtype))
+                    ).tolist()
+                    if not isfinite(loss_val):
+                        raise FloatingPointError(
+                            f"non-finite registration loss at resolution level {level + 1}"
+                        )
+                    if not grad_ok_val:
+                        raise FloatingPointError(
+                            f"non-finite coefficient gradient at resolution level {level + 1}"
+                        )
+                    current = float(loss_val)
+                else:
+                    if not bool((torch.isfinite(last_loss) & last_grad_ok).item()):
+                        if not bool(torch.isfinite(last_loss).item()):
+                            raise FloatingPointError(
+                                f"non-finite registration loss at resolution level {level + 1}"
+                            )
+                        raise FloatingPointError(
+                            f"non-finite coefficient gradient at resolution level {level + 1}"
+                        )
+                    current = None
+                if optimizer_name == "physical_gradient_descent":
+                    physical_optimizer.step(
+                        coefficients,
+                        model.synthesis,
+                        fixed_level_domain,
+                        closed=closed,
+                        check_finite=False,
+                    )
+                else:
+                    optimizer_impl.step()
             if need_loss_value:
-                current = float(last_loss.item())
                 current_level_history.append(current)
                 if verbose:
                     print(f"  iteration {len(current_level_history):04d}: loss={current:.8g}")

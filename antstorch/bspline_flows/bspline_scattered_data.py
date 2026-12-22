@@ -20,6 +20,7 @@ points with independent parametric locations.
 """
 
 from itertools import product
+import threading
 from typing import Optional, Sequence, Tuple, Union
 
 import torch
@@ -446,6 +447,7 @@ def _bspline_fit_dense_grid_chunked(
 
 
 _SEPARABLE_SMOOTHER_CACHE = {}
+_SEPARABLE_SMOOTHER_LOCK = threading.Lock()
 
 
 class SeparableBSplineSmoother:
@@ -477,6 +479,7 @@ class SeparableBSplineSmoother:
 
         b1_list = []
         b2_list = []
+        b3_full_list = []
         b3_fit_list = []
         b2_all_sum = []
         b2_int_sum = []
@@ -493,6 +496,7 @@ class SeparableBSplineSmoother:
 
             b1_list.append(b1.contiguous())
             b2_list.append(b2.contiguous())
+            b3_full_list.append(b3_scaled.contiguous())
             if self.enforce_stationary_boundary:
                 # Boundary voxels carry value 0, so zeroing boundary rows lets
                 # contraction consume the full contiguous input with zero copies.
@@ -536,35 +540,65 @@ class SeparableBSplineSmoother:
         self.b1 = tuple(b1_list)
         self.b1_T = tuple(b.t().contiguous() for b in b1_list)
         self.b2_T = tuple(b.t().contiguous() for b in b2_list)
+        self.b3_full_T = tuple(b.t().contiguous() for b in b3_full_list)
+        self.b3_bnd_T = tuple(
+            torch.stack((b[:, 0], b[:, -1]), dim=1).contiguous() for b in self.b3_full_T
+        )
+        self.b3_int_T = tuple(b[:, 1:-1].contiguous() for b in self.b3_full_T)
         self.b3_fit = tuple(b3_fit_list)
         self.b3_fit_T = tuple(b.t().contiguous() for b in b3_fit_list)
 
     def _contract_cf(self, x: Tensor, mats_t: Tuple[Tensor, ...]) -> Tensor:
-        """Contract ``(B, C, *dense_spatial)`` -> ``(B, C, *lattice_torch)`` via 1-D SGEMMs."""
+        """Contract ``(B, C, *spatial)`` -> ``(B, C, *lattice_torch)`` via 1-D SGEMMs."""
         x = x.contiguous()
         b, c = x.shape[:2]
         bc = b * c
         if self.dim == 3:
-            dz, dy, dx = self.domain.torch_size
-            kz, ky, kx = self.lattice_torch
-            out = torch.matmul(mats_t[0], x.reshape(bc, dz, dy * dx))
-            out = torch.matmul(mats_t[1], out.reshape(bc * kz, dy, dx))
-            out = torch.matmul(out.reshape(bc, kz, ky, dx), mats_t[2].t())
+            sz, sy, sx = x.shape[2:]
+            kz, ky, kx = mats_t[0].shape[0], mats_t[1].shape[0], mats_t[2].shape[0]
+            out = torch.matmul(mats_t[0], x.reshape(bc, sz, sy * sx))
+            out = torch.matmul(mats_t[1], out.reshape(bc * kz, sy, sx))
+            out = torch.matmul(out.reshape(bc, kz, ky, sx), mats_t[2].t())
             return out.reshape(b, c, kz, ky, kx)
-        dy, dx = self.domain.torch_size
-        ky, kx = self.lattice_torch
-        out = torch.matmul(mats_t[0], x.reshape(bc, dy, dx))
+        sy, sx = x.shape[2:]
+        ky, kx = mats_t[0].shape[0], mats_t[1].shape[0]
+        out = torch.matmul(mats_t[0], x.reshape(bc, sy, sx))
         out = torch.matmul(out, mats_t[1].t())
         return out.reshape(b, c, ky, kx)
+
+    def _contract_boundary_cf(self, x: Tensor) -> Tensor:
+        """Contract disjoint boundary faces of ``(B, C, *spatial)`` with full ``b3`` basis."""
+        if self.dim == 3:
+            dz, dy, _dx = x.shape[2:]
+            xz = torch.stack((x[:, :, 0, :, :], x[:, :, -1, :, :]), dim=2)
+            out = self._contract_cf(xz, (self.b3_bnd_T[0], self.b3_full_T[1], self.b3_full_T[2]))
+            if dz > 2:
+                xy = torch.stack((x[:, :, 1:-1, 0, :], x[:, :, 1:-1, -1, :]), dim=3)
+                out = out + self._contract_cf(xy, (self.b3_int_T[0], self.b3_bnd_T[1], self.b3_full_T[2]))
+                if dy > 2:
+                    xx = torch.stack((x[:, :, 1:-1, 1:-1, 0], x[:, :, 1:-1, 1:-1, -1]), dim=4)
+                    out = out + self._contract_cf(xx, (self.b3_int_T[0], self.b3_int_T[1], self.b3_bnd_T[2]))
+            return out
+        dy, _dx = x.shape[2:]
+        xy = torch.stack((x[:, :, 0, :], x[:, :, -1, :]), dim=2)
+        out = self._contract_cf(xy, (self.b3_bnd_T[0], self.b3_full_T[1]))
+        if dy > 2:
+            xx = torch.stack((x[:, :, 1:-1, 0], x[:, :, 1:-1, -1]), dim=3)
+            out = out + self._contract_cf(xx, (self.b3_int_T[0], self.b3_bnd_T[1]))
+        return out
 
     def fit_channel_first(
         self,
         displacement_field: Tensor,
         weight_field: Optional[Tensor] = None,
+        *,
+        boundary_values: Optional[Tensor] = None,
     ) -> Tensor:
         """Fit ``(B, D, *spatial)`` -> ``(B, D, *lattice_torch)`` (differentiable)."""
         if weight_field is None:
             delta = self._contract_cf(displacement_field, self.b3_fit_T)
+            if self.enforce_stationary_boundary and boundary_values is not None:
+                delta = delta + 1.0e10 * self._contract_boundary_cf(boundary_values)
             return delta * self.inv_omega.unsqueeze(0).unsqueeze(0)
 
         w = weight_field
@@ -574,7 +608,12 @@ class SeparableBSplineSmoother:
             )
             w = w.masked_fill(mask, 1.0e10)
         omega = self._contract_cf(w, self.b2_T)
-        delta = self._contract_cf(displacement_field * w, self.b3_fit_T)
+        # Use original weight_field (not 1e10-inflated w) because b3_fit_T already
+        # zeros boundary rows; multiplying boundary values by 1e10 first risks
+        # float32 overflow -> inf * 0 = NaN on extreme boundary inputs.
+        delta = self._contract_cf(displacement_field * weight_field, self.b3_fit_T)
+        if self.enforce_stationary_boundary and boundary_values is not None:
+            delta = delta + 1.0e10 * self._contract_boundary_cf(boundary_values)
         return torch.where(omega > self.eps, delta / omega.clamp_min(self.eps), torch.zeros_like(delta))
 
     def smooth_channel_last(self, field_cl: Tensor) -> Tensor:
@@ -613,8 +652,10 @@ def _get_separable_smoother(
 ) -> SeparableBSplineSmoother:
     """Return a cached :class:`SeparableBSplineSmoother` for the given grid and lattice."""
     lat_key = tuple(int(k) for k in lattice_itk)
-    key = (domain.torch_size, lat_key, bool(enforce_stationary_boundary), float(eps), dtype, str(device))
-    cached = _SEPARABLE_SMOOTHER_CACHE.get(key)
+    dev = torch.device(device)
+    key = (domain.torch_size, lat_key, bool(enforce_stationary_boundary), float(eps), dtype, dev.type, dev.index)
+    with _SEPARABLE_SMOOTHER_LOCK:
+        cached = _SEPARABLE_SMOOTHER_CACHE.get(key)
     if cached is not None:
         return cached
     smoother = SeparableBSplineSmoother(
@@ -625,9 +666,10 @@ def _get_separable_smoother(
         dtype=dtype,
         device=device,
     )
-    if len(_SEPARABLE_SMOOTHER_CACHE) >= 32:
-        _SEPARABLE_SMOOTHER_CACHE.clear()
-    _SEPARABLE_SMOOTHER_CACHE[key] = smoother
+    with _SEPARABLE_SMOOTHER_LOCK:
+        if len(_SEPARABLE_SMOOTHER_CACHE) >= 32:
+            _SEPARABLE_SMOOTHER_CACHE.clear()
+        _SEPARABLE_SMOOTHER_CACHE[key] = smoother
     return smoother
 
 
@@ -731,28 +773,50 @@ def fit_bspline_displacement_field(
     if stable_accumulation is None:
         stable_accumulation = device.type == "mps"
 
-    if displacement_field is not None and displacement_origins is None and number_of_fitting_levels == 1:
-        # The common one-shot case (dense field, no scattered points, single
-        # fitting level -- used by BSplineSyN on every iteration). Prefer the
-        # cached Kronecker-separable path (zero 3-D weight/mask allocations,
-        # zero GPU atomics, zero GPU->CPU syncs) when the control lattice is
-        # within _MAX_SEPARABLE_LATTICE; fall back to chunked accumulation for
-        # ultra-fine lattices or degenerate single-voxel axes.
-        if all(s >= 2 for s in domain.size) and max(lattice_itk) <= _MAX_SEPARABLE_LATTICE:
+    if displacement_field is not None and displacement_origins is None and number_of_fitting_levels >= 1:
+        # Dense-only fitting (single-level or multi-level): prefer the cached
+        # Kronecker-separable path (zero 3-D geometry/mask allocations, zero
+        # GPU atomics, zero GPU->CPU syncs) whenever every fitting level's
+        # lattice stays within _MAX_SEPARABLE_LATTICE.
+        final_lattice_itk = tuple(
+            (1 << (number_of_fitting_levels - 1)) * (k - spline_order) + spline_order
+            for k in lattice_itk
+        )
+        if all(s >= 2 for s in domain.size) and max(final_lattice_itk) <= _MAX_SEPARABLE_LATTICE:
             weight_field = None
             if displacement_weight_image is not None:
                 if tuple(displacement_weight_image.shape[2:]) != tuple(displacement_field.shape[2:]):
                     raise ValueError("displacement_weight_image shape does not match displacement_field")
                 weight_field = displacement_weight_image.to(dtype=dtype, device=device)
-            smoother = _get_separable_smoother(
-                domain, lattice_itk, enforce_stationary_boundary, eps, dtype, device
-            )
-            accumulated_coefficients = smoother.fit_channel_first(displacement_field, weight_field)
+            current_lattice = lattice_itk
+            accumulated_coefficients = None
+            for level in range(number_of_fitting_levels):
+                smoother = _get_separable_smoother(
+                    domain, current_lattice, enforce_stationary_boundary, eps, dtype, device
+                )
+                if level == 0:
+                    accumulated_coefficients = smoother.fit_channel_first(
+                        displacement_field, weight_field
+                    )
+                else:
+                    reconstruction = synthesize_bspline_velocity(
+                        accumulated_coefficients, domain, chunk_size=chunk_size
+                    )
+                    residual = displacement_field - reconstruction
+                    boundary_residual = -reconstruction if enforce_stationary_boundary else None
+                    update = smoother.fit_channel_first(
+                        residual, weight_field, boundary_values=boundary_residual
+                    )
+                    accumulated_coefficients = accumulated_coefficients + update
+                if level + 1 < number_of_fitting_levels:
+                    accumulated_coefficients = refine_bspline_coefficients(accumulated_coefficients)
+                    current_lattice = tuple(2 * v - 3 for v in current_lattice)
             dense = synthesize_bspline_velocity(accumulated_coefficients, domain, chunk_size=chunk_size)
             if return_coefficients:
                 return dense, accumulated_coefficients
             return dense
 
+    if displacement_field is not None and displacement_origins is None and number_of_fitting_levels == 1:
         if displacement_weight_image is None:
             weight_field = displacement_field.new_ones((1, 1) + displacement_field.shape[2:])
         else:

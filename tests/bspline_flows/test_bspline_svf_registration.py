@@ -450,3 +450,23 @@ def test_registration_explicit_mesh_size_one_with_spline_distance_still_raises()
     image = _blob(domain)
     with pytest.raises(ValueError, match="spline_distance"):
         bspline_svf_registration(image, image, domain, iterations=0, mesh_size=1, spline_distance=4.0)
+
+
+@pytest.mark.parametrize("optimizer", ["adam", "physical_gradient_descent", "lbfgs"])
+@pytest.mark.parametrize("return_loss_history", [False, True])
+def test_bspline_svf_raises_floating_point_error_on_nonfinite_loss(optimizer, return_loss_history):
+    domain = ImageDomain((8, 7))
+    fixed = _blob(domain)
+    moving = fixed.clone()
+    moving[0, 0, 3, 3] = float("nan")
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        bspline_svf_registration(
+            moving,
+            fixed,
+            domain,
+            iterations=2,
+            mesh_size=1,
+            squaring_steps=2,
+            optimizer=optimizer,
+            return_loss_history=return_loss_history,
+        )
