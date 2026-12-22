@@ -22,6 +22,7 @@ from typing import Optional, Tuple
 import torch
 
 from ._fused_kernels import (
+    _cached_eye3,
     _cached_float4,
     _cached_int4,
     _cached_zero_vec3,
@@ -1167,13 +1168,18 @@ def fused_anderson_step_m5(
     fn_gram = None
     fn_solve = None
     fn_lin = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("anderson_3d", _MSL_ANDERSON_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_gram = _get_cuda_kernel("anderson_3d", _CUDA_ANDERSON_3D, "anderson_gram_blocks_m5", dev)
         if fn_gram is not None:
             fn_lin = _get_cuda_kernel("anderson_3d", _CUDA_ANDERSON_3D, "anderson_lincomb_m5", dev)
         if solve_spd_fn is None and fn_lin is not None:
             fn_solve = _get_cuda_kernel("anderson_3d", _CUDA_ANDERSON_3D, "anderson_reduce_and_solve_m5", dev)
-        if fn_gram is None or fn_lin is None:
+        if fn_gram is None or fn_lin is None or (solve_spd_fn is None and fn_solve is None):
             return None
 
     rn = r_newest if r_newest.is_contiguous() else r_newest.contiguous()
@@ -1189,7 +1195,6 @@ def fused_anderson_step_m5(
     out_blocks = torch.empty((b_sz, n_blocks, 20), device=dev, dtype=torch.float32)
     if use_mps:
         dims_g = _cached_int4(dev, n_elem, b_sz, n_cols, block_sz)
-        lib = _get_msl_lib("anderson_3d", _MSL_ANDERSON_3D)
         lib.anderson_gram_blocks_m5(
             rn, rs[0], rs[1], rs[2], rs[3], rs[4], out_blocks, dims_g,
             threads=(n_blocks * 256, b_sz, 1), group_size=(256, 1, 1),
@@ -1317,6 +1322,11 @@ def fused_inverse_residual_3d(
     dev = w_disp.device
     fn_res = None
     fn_red = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_res = _get_cuda_kernel("inverse_3d", _CUDA_INVERSE_3D, "inv_residual_blocks_3d", dev)
         if fn_res is not None:
@@ -1338,7 +1348,7 @@ def fused_inverse_residual_3d(
         bn_c = bn_v if (bn_v.device == dev and bn_v.dtype == torch.float32 and bn_v.is_contiguous()) else bn_v.to(device=dev, dtype=torch.float32).contiguous()
     else:
         z3 = _cached_zero_vec3(dev)
-        m_c = torch.eye(3, device=dev, dtype=torch.float32)
+        m_c = _cached_eye3(dev)
         bn_c = z3
 
     if write_err:
@@ -1364,7 +1374,6 @@ def fused_inverse_residual_3d(
         dims_r = _cached_int4(dev, nx, ny, nz, b_sz)
         cfg_r = _cached_int4(dev, block_sz, flags, 0, 0)
         dims_s = _cached_int4(dev, n_blocks, b_sz, n_vox, 0)
-        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
         lib.inv_residual_blocks_3d(
             w_c, v_c, xb_c, m_c, bn_c, sc_c, err_out, sn_out, out_blocks, dims_r, cfg_r,
             threads=(n_blocks * 256, b_sz, 1), group_size=(256, 1, 1),
@@ -1421,6 +1430,11 @@ def fused_inverse_fp_step_3d(
     b_sz, nz, ny, nx, _ = v_curr.shape
     dev = v_curr.device
     fn_fp = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_fp = _get_cuda_kernel("inverse_3d", _CUDA_INVERSE_3D, "inv_fp_step_and_diff_3d", dev)
         if fn_fp is None:
@@ -1439,7 +1453,6 @@ def fused_inverse_fp_step_3d(
         cfg_t = _cached_float4(
             dev, float(epsilon), float(relaxation), 1.0 if stationary_boundary else 0.0, 1.0 if write_diff else 0.0
         )
-        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
         lib.inv_fp_step_and_diff_3d(
             v_c, e_c, sn_c, st_c, g_buf, r_buf, dims_t, cfg_t, threads=(nx, ny, nz * b_sz)
         )

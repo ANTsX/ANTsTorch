@@ -19,12 +19,14 @@ def has_gpu_kernel_backend(device) -> bool:
     sparse-row, chord and hinge autograd functions, ported from syntx) can run on ``device``.
 
     ``ANTSTORCH_DISABLE_FUSED_SYN_KERNELS=1`` (or ``ANTSTORCH_DISABLE_CUSTOM_KERNELS=1``) turns them off,
-    restoring the PyTorch paths of ``digital_diffeomorphism``. The individual kernels below dispatch via
-    AOT ops independently of this switch.
+    restoring the PyTorch paths of ``digital_diffeomorphism``. Verifies (once, cached) that the shaders /
+    NVRTC kernels actually compile on ``device`` before returning True, so compilation failures fall back
+    cleanly to PyTorch instead of crashing inside ``autograd.Function``. The individual kernels below
+    dispatch via AOT ops independently of this switch.
     """
-    from ._fused_kernels import has_runtime_kernel_backend
+    from ._dd_fused_kernels import dd_fused_kernels_ready
 
-    return has_runtime_kernel_backend(device)
+    return dd_fused_kernels_ready(device)
 
 
 def fused_deterministic_scatter_add_f32(

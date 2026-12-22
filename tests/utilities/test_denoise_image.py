@@ -287,3 +287,26 @@ def test_replicate_pad_spatial_matches_f_pad_5d():
     expected = F.pad(x, (3, 3, 1, 1, 2, 2), mode="replicate")
     assert torch.equal(actual, expected)
 
+
+def test_denoise_image_rejects_invalid_noise_model():
+    vol = torch.rand(8, 8, 8, dtype=torch.float32) + 1.0
+    with pytest.raises(ValueError, match="Unsupported noise_model"):
+        denoise_image(vol, noise_model="rican", device="cpu")
+
+
+def test_denoise_image_tensor_preserves_input_device_and_rician_gaussian_parity():
+    if not (torch.backends.mps.is_available() or torch.cuda.is_available()):
+        pytest.skip("requires GPU backend")
+    gpu_dev = "cuda" if torch.cuda.is_available() else "mps"
+    vol_cpu = torch.rand(12, 12, 12, dtype=torch.float32) + 1.0
+    out = denoise_image(vol_cpu, p=1, r=1, noise_model="Rician", device=gpu_dev)
+    assert out.device == vol_cpu.device
+    assert out.dtype == vol_cpu.dtype
+
+    from antstorch.utilities.denoise_image import _discrete_gaussian_nd
+
+    x_gpu = vol_cpu.unsqueeze(0).unsqueeze(0).to(gpu_dev)
+    ref_cpu = _discrete_gaussian_nd(vol_cpu.unsqueeze(0).unsqueeze(0), variance=2.0, spacing=(1.0, 1.2, 0.9))
+    fast_gpu = _discrete_gaussian_nd(x_gpu, variance=2.0, spacing=(1.0, 1.2, 0.9)).cpu()
+    torch.testing.assert_close(fast_gpu, ref_cpu, rtol=1e-5, atol=1e-5)
+

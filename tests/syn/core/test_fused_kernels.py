@@ -346,3 +346,54 @@ def test_syn_registration_fused_gpu_path_registers_like_the_autograd_path(monkey
         assert abs(got[-1] - ref[-1]) < 0.05
     corr = np.corrcoef(fused["warpedmovout"].numpy().ravel(), reference["warpedmovout"].numpy().ravel())[0, 1]
     assert corr > 0.99
+
+
+@pytest.mark.skipif(_GPU is None, reason="needs CUDA or MPS")
+def test_runtime_kernel_compile_failure_falls_back_cleanly(monkeypatch):
+    """Simulated MSL / NVRTC compile failures must fall back to PyTorch without raising."""
+    from antstorch.syn.core import _dd_kernels, _fused_kernels, _gauss_fused_kernels, _inv_fused_kernels
+    from antstorch.syn.core.inverse import update_inverse_field_nd_anderson
+
+    dev = torch.device(_GPU)
+    if dev.type == "mps":
+        monkeypatch.setattr(_fused_kernels, "_MSL_LIBRARY_CACHE", {})
+        monkeypatch.setattr(_fused_kernels, "_MPS_SHADER_FAILED", False)
+        monkeypatch.setattr(_fused_kernels, "_MPS_SHADER_WARNED", True)
+        monkeypatch.setattr(torch.mps, "compile_shader", lambda _src: (_ for _ in ()).throw(RuntimeError("mock msl fail")))
+    else:
+        monkeypatch.setattr(_fused_kernels, "_CUDA_KERNEL_CACHE", {})
+        monkeypatch.setattr(_fused_kernels, "_CUDA_NVRTC_FAILED", False)
+        monkeypatch.setattr(_fused_kernels, "_CUDA_NVRTC_WARNED", True)
+        monkeypatch.setattr(torch.cuda, "_compile_kernel", lambda _s, _n: (_ for _ in ()).throw(RuntimeError("mock nvrtc fail")))
+
+    # DD kernel probe returns False instead of letting autograd.Function crash on None kernel
+    assert not _dd_kernels.has_gpu_kernel_backend(dev)
+
+    # Reset flag so each kernel module's own compile-failure guard is also exercised directly
+    if dev.type == "mps":
+        monkeypatch.setattr(_fused_kernels, "_MPS_SHADER_FAILED", False)
+    else:
+        monkeypatch.setattr(_fused_kernels, "_CUDA_NVRTC_FAILED", False)
+
+    x = torch.randn((1, 1, 8, 9, 10), device=dev, dtype=torch.float32)
+    out_bm = _fused_kernels.fused_box_mean_3d(x, 3, count_include_pad=False)
+    assert out_bm.shape == x.shape and torch.isfinite(out_bm).all()
+
+    if dev.type == "mps":
+        monkeypatch.setattr(_fused_kernels, "_MPS_SHADER_FAILED", False)
+    else:
+        monkeypatch.setattr(_fused_kernels, "_CUDA_NVRTC_FAILED", False)
+    w = torch.randn((1, 8, 9, 10, 3), device=dev, dtype=torch.float32) * 0.05
+    inv = update_inverse_field_nd_anderson(w, steps=4, m=3, spacing=(1.0, 1.0, 1.0))
+    assert inv.shape == w.shape and torch.isfinite(inv).all()
+
+    if dev.type == "mps":
+        monkeypatch.setattr(_fused_kernels, "_MPS_SHADER_FAILED", False)
+    else:
+        monkeypatch.setattr(_fused_kernels, "_CUDA_NVRTC_FAILED", False)
+    k = torch.tensor([0.25, 0.5, 0.25], device=dev, dtype=torch.float32)
+    assert _gauss_fused_kernels.fused_separable_gaussian_3d(w, [k, k, k]) is None
+    assert _inv_fused_kernels.fused_anderson_step_m5(
+        w.reshape(1, -1), w.reshape(1, -1), [w.reshape(1, -1), w.reshape(1, -1)],
+        [w.reshape(1, -1), w.reshape(1, -1)], eye_reg=None, solve_spd_fn=None,
+    ) is None

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from collections import OrderedDict
 from typing import Optional, Tuple
 
@@ -50,7 +51,10 @@ from .losses import _get_window_count_views, _separable_avg_pool_nd
 
 _logger = logging.getLogger(__name__)
 
+_CACHE_LOCK = threading.Lock()
 _MSL_LIBRARY_CACHE: dict = {}
+_MPS_SHADER_FAILED: bool = False
+_MPS_SHADER_WARNED: bool = False
 _CUDA_KERNEL_CACHE: dict = {}
 _CUDA_NVRTC_FAILED: bool = False
 _CUDA_NVRTC_WARNED: bool = False
@@ -79,7 +83,7 @@ def _device_type(device) -> Optional[str]:
 
 def has_mps_shader_backend(device=None) -> bool:
     """True when runtime Metal compute shaders are available (for ``device``, if given)."""
-    if not fused_syn_kernels_enabled():
+    if not fused_syn_kernels_enabled() or _MPS_SHADER_FAILED:
         return False
     dev_type = _device_type(device)
     if dev_type is not None and dev_type != "mps":
@@ -108,46 +112,77 @@ def _ceil_div(a: int, b: int) -> int:
 
 def _cached_int4(dev: torch.device, a: int, b: int, c: int, d: int) -> torch.Tensor:
     key = (str(dev), int(a), int(b), int(c), int(d))
-    t = _CONST_INT4_CACHE.get(key)
-    if t is not None:
-        _CONST_INT4_CACHE.move_to_end(key)
+    with _CACHE_LOCK:
+        t = _CONST_INT4_CACHE.get(key)
+        if t is not None:
+            _CONST_INT4_CACHE.move_to_end(key)
+            return t
+        if len(_CONST_INT4_CACHE) >= 2048:
+            _CONST_INT4_CACHE.popitem(last=False)
+        t = torch.tensor([int(a), int(b), int(c), int(d)], device=dev, dtype=torch.int32)
+        _CONST_INT4_CACHE[key] = t
         return t
-    if len(_CONST_INT4_CACHE) >= 2048:
-        _CONST_INT4_CACHE.popitem(last=False)
-    t = torch.tensor([int(a), int(b), int(c), int(d)], device=dev, dtype=torch.int32)
-    _CONST_INT4_CACHE[key] = t
-    return t
 
 
 _CONST_FLOAT4_CACHE: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()
 _ZERO_VEC3_CACHE: dict = {}
+_EYE3_CACHE: dict = {}
 
 
 def _cached_float4(dev: torch.device, a: float, b: float, c: float, d: float) -> torch.Tensor:
     key = (str(dev), float(a), float(b), float(c), float(d))
-    t = _CONST_FLOAT4_CACHE.get(key)
-    if t is not None:
-        _CONST_FLOAT4_CACHE.move_to_end(key)
+    with _CACHE_LOCK:
+        t = _CONST_FLOAT4_CACHE.get(key)
+        if t is not None:
+            _CONST_FLOAT4_CACHE.move_to_end(key)
+            return t
+        if len(_CONST_FLOAT4_CACHE) >= 2048:
+            _CONST_FLOAT4_CACHE.popitem(last=False)
+        t = torch.tensor([float(a), float(b), float(c), float(d)], device=dev, dtype=torch.float32)
+        _CONST_FLOAT4_CACHE[key] = t
         return t
-    if len(_CONST_FLOAT4_CACHE) >= 2048:
-        _CONST_FLOAT4_CACHE.popitem(last=False)
-    t = torch.tensor([float(a), float(b), float(c), float(d)], device=dev, dtype=torch.float32)
-    _CONST_FLOAT4_CACHE[key] = t
-    return t
 
 
 def _cached_zero_vec3(dev: torch.device) -> torch.Tensor:
     key = str(dev)
-    t = _ZERO_VEC3_CACHE.get(key)
-    if t is None:
-        t = _ZERO_VEC3_CACHE[key] = torch.zeros((3,), device=dev, dtype=torch.float32)
-    return t
+    with _CACHE_LOCK:
+        t = _ZERO_VEC3_CACHE.get(key)
+        if t is None:
+            t = _ZERO_VEC3_CACHE[key] = torch.zeros((3,), device=dev, dtype=torch.float32)
+        return t
+
+
+def _cached_eye3(dev: torch.device) -> torch.Tensor:
+    key = str(dev)
+    with _CACHE_LOCK:
+        t = _EYE3_CACHE.get(key)
+        if t is None:
+            t = _EYE3_CACHE[key] = torch.eye(3, device=dev, dtype=torch.float32)
+        return t
 
 
 def _get_msl_lib(name: str, source: str):
-    lib = _MSL_LIBRARY_CACHE.get(name)
-    if lib is None:
+    """Compile (once) and return a Metal shader library, or ``None`` (and disable MPS shaders) on failure."""
+    global _MPS_SHADER_FAILED, _MPS_SHADER_WARNED
+    if not fused_syn_kernels_enabled() or _MPS_SHADER_FAILED:
+        return None
+    with _CACHE_LOCK:
+        lib = _MSL_LIBRARY_CACHE.get(name)
+        if lib is not None:
+            return lib
+    try:
         lib = torch.mps.compile_shader(source)
+    except Exception as exc:  # noqa: BLE001 -- any Metal compiler/driver failure falls back to ATen
+        with _CACHE_LOCK:
+            _MPS_SHADER_FAILED = True
+            if not _MPS_SHADER_WARNED:
+                _MPS_SHADER_WARNED = True
+                _logger.warning(
+                    "antstorch: Metal shader compilation failed for %s (%s); using PyTorch operators instead.",
+                    name, exc,
+                )
+        return None
+    with _CACHE_LOCK:
         _MSL_LIBRARY_CACHE[name] = lib
     return lib
 
@@ -159,22 +194,25 @@ def _get_cuda_kernel(key: str, cuda_src: str, kernel_name: str, device: Optional
         return None
     dev_idx = int(device.index) if (isinstance(device, torch.device) and device.index is not None) else 0
     cache_key = (key, dev_idx, kernel_name)
-    fn = _CUDA_KERNEL_CACHE.get(cache_key)
-    if fn is not None:
-        return fn
+    with _CACHE_LOCK:
+        fn = _CUDA_KERNEL_CACHE.get(cache_key)
+        if fn is not None:
+            return fn
     try:
         with torch.cuda.device(dev_idx):
             fn = torch.cuda._compile_kernel(cuda_src, kernel_name)
     except Exception as exc:  # noqa: BLE001 -- any compiler/driver failure falls back to ATen
-        _CUDA_NVRTC_FAILED = True
-        if not _CUDA_NVRTC_WARNED:
-            _CUDA_NVRTC_WARNED = True
-            _logger.warning(
-                "antstorch: CUDA NVRTC compilation failed for %s (%s); using PyTorch operators instead.",
-                kernel_name, exc,
-            )
+        with _CACHE_LOCK:
+            _CUDA_NVRTC_FAILED = True
+            if not _CUDA_NVRTC_WARNED:
+                _CUDA_NVRTC_WARNED = True
+                _logger.warning(
+                    "antstorch: CUDA NVRTC compilation failed for %s (%s); using PyTorch operators instead.",
+                    kernel_name, exc,
+                )
         return None
-    _CUDA_KERNEL_CACHE[cache_key] = fn
+    with _CACHE_LOCK:
+        _CUDA_KERNEL_CACHE[cache_key] = fn
     return fn
 
 
@@ -689,19 +727,20 @@ def fused_box_mean_3d(x: torch.Tensor, window_size: int, count_include_pad: bool
         n_planes = n_bc * nz
         if n_bc < (1 << 20) and n_planes > 0 and nx > 0 and ny > 0:
             if has_mps_shader_backend(x.device):
-                x_c = x if x.is_contiguous() else x.contiguous()
-                dev = x_c.device
-                pad = window_size // 2
-                inc = 1 if count_include_pad else 0
-                p_xy = _cached_int4(dev, nx, ny, n_planes, pad | (inc << 8))
-                p_z = _cached_int4(dev, nx, ny, nz, pad | (inc << 8) | (n_bc << 9))
-                buf1 = torch.empty_like(x_c)
-                buf2 = torch.empty_like(x_c)
                 lib = _get_msl_lib(_LIB_KEY, _MSL_SYN_LNCC_3D)
-                lib.box_mean_x_3d(x_c, buf1, p_xy, threads=(nx, ny, n_planes))
-                lib.box_mean_y_3d(buf1, buf2, p_xy, threads=(nx, ny, n_planes))
-                lib.box_mean_z_3d(buf2, buf1, p_z, threads=(nx, ny, nz * n_bc))
-                return buf1
+                if lib is not None:
+                    x_c = x if x.is_contiguous() else x.contiguous()
+                    dev = x_c.device
+                    pad = window_size // 2
+                    inc = 1 if count_include_pad else 0
+                    p_xy = _cached_int4(dev, nx, ny, n_planes, pad | (inc << 8))
+                    p_z = _cached_int4(dev, nx, ny, nz, pad | (inc << 8) | (n_bc << 9))
+                    buf1 = torch.empty_like(x_c)
+                    buf2 = torch.empty_like(x_c)
+                    lib.box_mean_x_3d(x_c, buf1, p_xy, threads=(nx, ny, n_planes))
+                    lib.box_mean_y_3d(buf1, buf2, p_xy, threads=(nx, ny, n_planes))
+                    lib.box_mean_z_3d(buf2, buf1, p_z, threads=(nx, ny, nz * n_bc))
+                    return buf1
             if has_cuda_nvrtc_backend(x.device):
                 dev = x.device
                 fn_x = _get_cuda_kernel(_LIB_KEY, _CUDA_SYN_LNCC_3D, "box_mean_x_3d", dev)
@@ -770,16 +809,17 @@ def fused_trilinear_warp_and_grad_3d(
     ):
         flags = (1 if padding_mode == "border" else 0) | ((1 if (b_img == 1 and b > 1) else 0) << 1)
         if has_mps_shader_backend(img.device):
-            img_c = img if img.is_contiguous() else img.contiguous()
-            grid_c = grid if grid.is_contiguous() else grid.contiguous()
-            dev = img_c.device
-            out_val = torch.empty((b, 1, noz, noy, nox), device=dev, dtype=torch.float32)
-            out_dgrid = torch.empty((b, noz, noy, nox, 3), device=dev, dtype=torch.float32)
-            dims_t = _cached_int4(dev, nox, noy, noz, b)
-            cfg_t = _cached_int4(dev, nix, niy, niz, flags)
             lib = _get_msl_lib(_LIB_KEY, _MSL_SYN_LNCC_3D)
-            lib.trilinear_warp_and_grad_3d(img_c, grid_c, out_val, out_dgrid, dims_t, cfg_t, threads=(nox, noy, noz * b))
-            return out_val, out_dgrid
+            if lib is not None:
+                img_c = img if img.is_contiguous() else img.contiguous()
+                grid_c = grid if grid.is_contiguous() else grid.contiguous()
+                dev = img_c.device
+                out_val = torch.empty((b, 1, noz, noy, nox), device=dev, dtype=torch.float32)
+                out_dgrid = torch.empty((b, noz, noy, nox, 3), device=dev, dtype=torch.float32)
+                dims_t = _cached_int4(dev, nox, noy, noz, b)
+                cfg_t = _cached_int4(dev, nix, niy, niz, flags)
+                lib.trilinear_warp_and_grad_3d(img_c, grid_c, out_val, out_dgrid, dims_t, cfg_t, threads=(nox, noy, noz * b))
+                return out_val, out_dgrid
         if has_cuda_nvrtc_backend(img.device):
             dev = img.device
             fn = _get_cuda_kernel(_LIB_KEY, _CUDA_SYN_LNCC_3D, "trilinear_warp_and_grad_3d", dev)
@@ -823,12 +863,13 @@ def fused_in_bounds_pair_3d(c_norm: torch.Tensor, y_norm: torch.Tensor) -> torch
         b_sz, nz, ny, nx, _ = c_norm.shape
         n_tot = int(b_sz * nz * ny * nx)
         if n_tot > 0 and has_mps_shader_backend(dev):
-            c_c = c_norm if c_norm.is_contiguous() else c_norm.contiguous()
-            y_c = y_norm if y_norm.is_contiguous() else y_norm.contiguous()
-            out = torch.empty((b_sz, 1, nz, ny, nx), device=dev, dtype=torch.float32)
             lib = _get_msl_lib(_LIB_KEY, _MSL_SYN_LNCC_3D)
-            lib.in_bounds_pair_3d(c_c, y_c, out, _cached_int4(dev, n_tot, 0, 0, 0), threads=(n_tot, 1, 1))
-            return out
+            if lib is not None:
+                c_c = c_norm if c_norm.is_contiguous() else c_norm.contiguous()
+                y_c = y_norm if y_norm.is_contiguous() else y_norm.contiguous()
+                out = torch.empty((b_sz, 1, nz, ny, nx), device=dev, dtype=torch.float32)
+                lib.in_bounds_pair_3d(c_c, y_c, out, _cached_int4(dev, n_tot, 0, 0, 0), threads=(n_tot, 1, 1))
+                return out
         if n_tot > 0 and has_cuda_nvrtc_backend(dev):
             fn = _get_cuda_kernel(_LIB_KEY, _CUDA_SYN_LNCC_3D, "in_bounds_pair_3d", dev)
             if fn is not None:

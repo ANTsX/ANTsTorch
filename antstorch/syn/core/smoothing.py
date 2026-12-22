@@ -437,6 +437,30 @@ def separable_1d_filter(x: torch.Tensor, kernels) -> torch.Tensor:
         Filtered tensor, same shape as ``x``.
     """
     spatial_dims = len(kernels)
+    if (
+        spatial_dims == 3
+        and x.ndim == 5
+        and x.dtype == torch.float32
+        and not (x.requires_grad and torch.is_grad_enabled())
+    ):
+        from ._fused_kernels import has_runtime_kernel_backend
+
+        if has_runtime_kernel_backend(x.device):
+            from ._gauss_fused_kernels import fused_separable_gaussian_3d
+
+            norm_kernels = []
+            for k in kernels:
+                if k is None:
+                    norm_kernels.append(None)
+                    continue
+                k1d = k.reshape(-1)
+                if k1d.numel() == 1 and float(k1d.item()) == 1.0:
+                    norm_kernels.append(None)
+                else:
+                    norm_kernels.append(k1d)
+            fused_out = fused_separable_gaussian_3d(x, norm_kernels, channels_last=False, mode="zeros")
+            if fused_out is not None:
+                return fused_out
     for d in range(spatial_dims):
         k = kernels[d]
         if k is None:
@@ -491,6 +515,24 @@ def gaussian_blur_replicate(image: torch.Tensor, sigmas) -> torch.Tensor:
     if len(sigmas) != image.ndim - 2:
         raise ValueError("gaussian_blur_replicate needs one sigma per spatial axis")
     radii = [max(1, int(3.0 * sigma + 0.5)) for sigma in sigmas]
+    if (
+        image.ndim == 5
+        and image.dtype == torch.float32
+        and not (image.requires_grad and torch.is_grad_enabled())
+    ):
+        from ._fused_kernels import has_runtime_kernel_backend
+
+        if has_runtime_kernel_backend(image.device):
+            from ._gauss_fused_kernels import fused_separable_gaussian_3d
+
+            kernels_1d = []
+            for sigma, radius in zip(sigmas, radii):
+                coord = torch.arange(-radius, radius + 1, dtype=image.dtype, device=image.device)
+                k = torch.exp(-0.5 * (coord / sigma).square())
+                kernels_1d.append(k / k.sum())
+            fused_out = fused_separable_gaussian_3d(image, kernels_1d, channels_last=False, mode="replicate")
+            if fused_out is not None:
+                return fused_out
     padding = tuple(value for radius in reversed(radii) for value in (radius, radius))
     blurred = F.pad(image, padding, mode="replicate")
     for axis, (sigma, radius) in enumerate(zip(sigmas, radii)):
@@ -624,8 +666,18 @@ def fast_separable_gaussian_filter(
     if all(s <= 0.0 for s in sigma_list):
         return grid
 
-    v = torch.movedim(grid, -1, 1)
     kernels = [gaussian_1d_compact(s, truncated=truncated, device=device, dtype=dtype) for s in sigma_list]
+    if num_spatial == 3 and grid.dtype == torch.float32 and not (grid.requires_grad and torch.is_grad_enabled()):
+        from ._fused_kernels import has_runtime_kernel_backend
+
+        if has_runtime_kernel_backend(device):
+            from ._gauss_fused_kernels import fused_separable_gaussian_3d
+
+            fused_out = fused_separable_gaussian_3d(grid, kernels, channels_last=True, mode="zeros")
+            if fused_out is not None:
+                return fused_out
+
+    v = torch.movedim(grid, -1, 1)
     v_filtered = separable_1d_filter(v, kernels)
     return torch.movedim(v_filtered, 1, -1).contiguous()
 

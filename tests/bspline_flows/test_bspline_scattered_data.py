@@ -341,3 +341,116 @@ def test_gradients_flow_through_scattered_fit():
     assert scattered.grad is not None
     assert torch.isfinite(scattered.grad).all()
     assert scattered.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("shape", [(13, 11), (9, 8, 7)])
+@pytest.mark.parametrize("enforce_stationary_boundary", [False, True])
+@pytest.mark.parametrize("with_weights", [False, True])
+def test_separable_multilevel_dense_fit_matches_legacy_reference(
+    monkeypatch, shape, enforce_stationary_boundary, with_weights
+):
+    from antstorch.bspline_flows import bspline_scattered_data as bsd
+
+    torch.manual_seed(17)
+    domain = ImageDomain(shape)
+    dim = domain.dimension
+    field = torch.randn(1, dim, *domain.torch_size, dtype=torch.double)
+    weights = (
+        torch.rand(1, 1, *domain.torch_size, dtype=torch.double) + 0.1
+        if with_weights
+        else None
+    )
+
+    field_fast = field.clone().requires_grad_(True)
+    dense_fast, coeff_fast = fit_bspline_displacement_field(
+        displacement_field=field_fast,
+        displacement_weight_image=weights,
+        domain=domain,
+        number_of_fitting_levels=3,
+        mesh_size=1,
+        enforce_stationary_boundary=enforce_stationary_boundary,
+        return_coefficients=True,
+    )
+    dense_fast.pow(2).sum().backward()
+
+    monkeypatch.setattr(bsd, "_MAX_SEPARABLE_LATTICE", 0)
+    field_ref = field.clone().requires_grad_(True)
+    dense_ref, coeff_ref = fit_bspline_displacement_field(
+        displacement_field=field_ref,
+        displacement_weight_image=weights,
+        domain=domain,
+        number_of_fitting_levels=3,
+        mesh_size=1,
+        enforce_stationary_boundary=enforce_stationary_boundary,
+        return_coefficients=True,
+    )
+    dense_ref.pow(2).sum().backward()
+
+    torch.testing.assert_close(coeff_fast, coeff_ref, rtol=1e-9, atol=1e-9)
+    torch.testing.assert_close(dense_fast, dense_ref, rtol=1e-9, atol=1e-9)
+    torch.testing.assert_close(field_fast.grad, field_ref.grad, rtol=1e-8, atol=1e-8)
+
+
+def test_separable_weighted_fit_ignores_extreme_boundary_values():
+    torch.manual_seed(23)
+    domain = ImageDomain((9, 8, 7))
+    base = torch.randn(1, 3, *domain.torch_size, dtype=torch.float32)
+    weights = torch.rand(1, 1, *domain.torch_size, dtype=torch.float32) + 0.25
+
+    zero_bnd = base.clone()
+    extreme_bnd = base.clone()
+    for axis in (2, 3, 4):
+        idx0 = [slice(None)] * 5
+        idx1 = [slice(None)] * 5
+        idx0[axis] = 0
+        idx1[axis] = -1
+        zero_bnd[tuple(idx0)] = 0.0
+        zero_bnd[tuple(idx1)] = 0.0
+        extreme_bnd[tuple(idx0)] = 1.0e30
+        extreme_bnd[tuple(idx1)] = -1.0e30
+
+    out_zero = fit_bspline_displacement_field(
+        displacement_field=zero_bnd,
+        displacement_weight_image=weights,
+        domain=domain,
+        number_of_fitting_levels=2,
+        mesh_size=1,
+        enforce_stationary_boundary=True,
+    )
+    out_extreme = fit_bspline_displacement_field(
+        displacement_field=extreme_bnd,
+        displacement_weight_image=weights,
+        domain=domain,
+        number_of_fitting_levels=2,
+        mesh_size=1,
+        enforce_stationary_boundary=True,
+    )
+    assert torch.isfinite(out_extreme).all()
+    torch.testing.assert_close(out_extreme, out_zero, rtol=1e-6, atol=1e-6)
+
+
+def test_separable_bspline_caches_are_thread_safe():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from antstorch.bspline_flows.bspline_scattered_data import _get_separable_smoother
+    from antstorch.bspline_flows.bspline_synthesis import _get_separable_synthesis_matrices
+
+    def _worker(i):
+        domain = ImageDomain((8 + (i % 5), 7 + (i % 3)))
+        lat = (4 + (i % 4), 4 + (i % 3))
+        smoother = _get_separable_smoother(
+            domain, lat, bool(i % 2), 1e-6, torch.float32, torch.device("cpu")
+        )
+        mats, _ = _get_separable_synthesis_matrices(
+            domain.torch_size,
+            tuple(reversed(lat)),
+            (False, False),
+            bool(i % 2),
+            torch.float32,
+            torch.device("cpu"),
+        )
+        return smoother.inv_omega.shape, mats[0].shape
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(96)))
+    assert len(results) == 96

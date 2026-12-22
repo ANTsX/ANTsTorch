@@ -108,11 +108,12 @@ class PhysicalGradientDescent:
         domain: ImageDomain,
         *,
         closed: Union[bool, tuple] = False,
+        check_finite: bool = True,
     ) -> Dict[str, Tensor]:
         """Apply one descent step and return its physical scaling statistics."""
         if coefficients.grad is None:
             raise RuntimeError("coefficients must have a gradient before step()")
-        if not torch.isfinite(coefficients.grad).all():
+        if check_finite and not torch.isfinite(coefficients.grad).all():
             raise FloatingPointError("coefficient gradient is non-finite")
         direction = self._smooth(coefficients.grad, domain, closed)
         if self.momentum:

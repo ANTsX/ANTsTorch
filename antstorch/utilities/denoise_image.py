@@ -141,6 +141,38 @@ def _discrete_gaussian_nd(
     denoising by ~1e-4. It also avoids conv3d's per-call overhead on MPS.
     """
     dim = len(spacing)
+    if (
+        dim == 3
+        and tensor.ndim == 5
+        and tensor.dtype == torch.float32
+        and tensor.device.type in ("mps", "cuda")
+        and not (torch.is_grad_enabled() and tensor.requires_grad)
+    ):
+        from ..syn.core._fused_kernels import has_cuda_nvrtc_backend, has_mps_shader_backend
+
+        dev = tensor.device
+        if (dev.type == "mps" and has_mps_shader_backend(dev)) or (
+            dev.type == "cuda" and has_cuda_nvrtc_backend(dev)
+        ):
+            from ..syn.core._gauss_fused_kernels import fused_separable_gaussian_3d
+
+            kernels_zyx = []
+            for i in range(3):
+                var_vox = float(variance) / float(spacing[i] ** 2)
+                if var_vox <= 1e-6:
+                    kernels_zyx.append(None)
+                    continue
+                r = max(int(math.ceil(math.sqrt(var_vox) * 4.0)), 3)
+                n = np.arange(-r, r + 1)
+                k = scipy.special.ive(n, var_vox)
+                k = k / k.sum()
+                kernels_zyx.append(torch.from_numpy(k).to(device=dev, dtype=torch.float32).contiguous())
+            fast = fused_separable_gaussian_3d(
+                tensor, kernels_zyx, channels_last=False, mode="replicate"
+            )
+            if fast is not None:
+                return fast
+
     aot_conv = (
         get_aot_op(tensor.device, "conv1d_3d_cf")
         if (
@@ -239,6 +271,11 @@ def _denoise_core(
     Optimized for minimal memory footprint and high compute throughput.
     """
     device = tensor.device
+    noise_model_lower = noise_model.lower() if isinstance(noise_model, str) else ""
+    if noise_model_lower not in {"gaussian", "rician"}:
+        raise ValueError(
+            f"Unsupported noise_model {noise_model!r}; expected 'Rician' or 'Gaussian'."
+        )
     dim = len(tensor.shape) - 2
     shape = tensor.shape[2:]
 
@@ -773,6 +810,11 @@ def denoise_image(
     if v > 0:
         verbose = True
 
+    if not isinstance(noise_model, str) or noise_model.lower() not in {"gaussian", "rician"}:
+        raise ValueError(
+            f"Unsupported noise_model {noise_model!r}; expected 'Rician' or 'Gaussian'."
+        )
+
     is_ants_image = False
     is_torch_tensor = False
     ants_ref = None
@@ -1123,7 +1165,7 @@ def denoise_image(
         )
         return out_img if ants_ref.pixeltype == "float" else out_img.clone(ants_ref.pixeltype)
     elif is_torch_tensor:
-        res_t = denoised_t.to(dtype=orig_tensor.dtype)
+        res_t = denoised_t.to(device=orig_tensor.device, dtype=orig_tensor.dtype)
         if orig_tensor.ndim <= len(orig_shape):
             return res_t.squeeze(0).squeeze(0)
         return res_t

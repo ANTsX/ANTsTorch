@@ -920,6 +920,7 @@ def update_inverse_field_nd_anderson(
         return error, scaled_norm, max_err, mean_err, residual_fp, None
 
     def _finish_fp_step(v_curr, error, scaled_norm, max_err, iteration, stats_3d=None, r_diff_buf=None):
+        nonlocal ones_b
         epsilon = 0.75 if iteration == 0 else 0.5
         if use_gpu_inv3d and stats_3d is not None and smoothing_sigma <= 0.0:
             fp_res = fused_inverse_fp_step_3d(
@@ -934,6 +935,8 @@ def update_inverse_field_nd_anderson(
             )
             if fp_res is not None:
                 return fp_res[0], True
+        if ones_b is None:
+            ones_b = torch.ones(bshape, device=device, dtype=dtype)
         clip_threshold = (epsilon * max_err).reshape(bshape)
         clip_scale = torch.where(
             scaled_norm > clip_threshold,
@@ -954,8 +957,11 @@ def update_inverse_field_nd_anderson(
             else:
                 v_new = separable_gaussian_filter(v_new, smoothing_sigma)
 
-        if boundary_mask is not None:
-            v_new.mul_(boundary_mask)
+        if stationary_boundary:
+            if boundary_mask is not None:
+                v_new.mul_(boundary_mask)
+            else:
+                _zero_rim_3d_inplace(v_new)
         return v_new, False
 
     v_k = -W_disp.clone() if W_inv_disp is None else W_inv_disp.clone()
@@ -1081,6 +1087,7 @@ def update_inverse_field_nd_anderson(
                 else:
                     _zero_rim_3d_inplace(v_candidate)
 
+            c_res = None
             if use_gpu_inv3d:
                 try_reuse = (
                     (iteration + 1 < steps)
@@ -1101,7 +1108,11 @@ def update_inverse_field_nd_anderson(
                     err_buf=err_scratch if try_reuse else None,
                     sn_buf=sn_scratch if try_reuse else None,
                 )
-                assert c_res is not None
+                if c_res is None:
+                    use_gpu_inv3d = False
+                    if W_disp_cf is None:
+                        W_disp_cf = torch.movedim(W_disp_c, -1, 1).contiguous()
+            if c_res is not None:
                 e_c, sn_c, st_c = c_res
                 residual_aa = st_c[:, 0]
                 if try_reuse:
