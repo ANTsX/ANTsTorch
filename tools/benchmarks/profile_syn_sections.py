@@ -105,6 +105,9 @@ def _instrument():
     syn_mod.prepare_mid_images_and_gradients_torch = _timed(
         lambda a, k: ("objective", "autograd: sampling forward"), syn_mod.prepare_mid_images_and_gradients_torch)
     syn_mod._similarity_loss = _timed(lambda a, k: ("objective", "autograd: loss forward"), syn_mod._similarity_loss)
+    # Multi-metric path (label_* arms): every term's two forward samplings (their backward runs inside the
+    # objective's per-term backward and lands in "rest of loop").
+    syn_mod.grid_sample_nd = _timed(lambda a, k: ("objective", "multi-metric: grid_sample_nd forward"), syn_mod.grid_sample_nd)
     dd_mod.enforce_digital_diffeomorphism_nd = _timed(
         lambda a, k: ("digital_diffeo",), dd_mod.enforce_digital_diffeomorphism_nd)
 
@@ -130,7 +133,8 @@ def _fmt_key(key):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pair", type=int, default=8)
-    ap.add_argument("--model", default="gaussian", help="compare-harness name (gaussian, sobolev, dsti, navier, ...)")
+    ap.add_argument("--model", default="gaussian",
+                    help="compare-harness name (gaussian, sobolev, dsti, navier, ..., label_intensity_navier_syn, ...)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--data-dir", default=os.path.expanduser("~/Data/Public/Mindboggle/Volumes"))
     ap.add_argument("--canonical-affine-dir", required=True)
@@ -143,8 +147,13 @@ def main():
     args = ap.parse_args()
 
     model = {"dsti": "dsti_syn"}.get(args.model, args.model if args.model.endswith(("_syn", "_regadam")) else f"{args.model}_syn")
-    kwargs = dict(inverse_schedule="refresh", in_loop_inverse_steps=10, syntx_parity=True,
-                  use_analytical_gradients=False, inverse_method=args.inverse_method)
+    if model.startswith("label"):
+        # As the comparison harness runs the label_* arms: no fair-mode loop settings, only the inverse method
+        # (and its default use_analytical_gradients=True, multi-metric path: one term per optimized label).
+        kwargs = dict(inverse_method=args.inverse_method)
+    else:
+        kwargs = dict(inverse_schedule="refresh", in_loop_inverse_steps=10, syntx_parity=True,
+                      use_analytical_gradients=False, inverse_method=args.inverse_method)
     if args.model == "dsti":
         kwargs["optimizer"] = "syn_reg_adam"
     common = dict(pair_idx=args.pair, model=model, device=args.device, data_dir=args.data_dir,

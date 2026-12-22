@@ -175,8 +175,8 @@ ANTSTORCH_EXTRA = {}  # set from CLI in main(); antstorch arms only (syntx arms 
 FAIR = False
 FAIR_ANTSTORCH_KWARGS = dict(
     inverse_schedule="refresh", in_loop_inverse_steps=10, syntx_parity=True, use_analytical_gradients=False,
-    # syntx's benchmark arms (and syntx.syn's default) invert with Anderson; antstorch's own default has been
-    # 'hybrid_lm' since 2026-12-20, so the fair (iso-algorithm) mode pins Anderson. --inverse-method overrides.
+    # syntx's benchmark arms (and syntx.syn's default) invert with Anderson, as does antstorch's own default
+    # (again since 2026-12-22); pinned here so the fair mode stays iso-algorithm. --inverse-method overrides.
     inverse_method="anderson",
 )
 FAIR_MODEL_OVERRIDES = {  # reg -> (antstorch evaluate model name, extra kwargs)
@@ -1511,7 +1511,7 @@ def main():
 
     _eff_schedule = args.inverse_schedule or ("per_iteration" if args.legacy_defaults else "refresh")
     md_lines = ["# Comparaison syntx vs antstorch — Mindboggle-101 (dense SyN)", "",
-                f"Paires : {args.pairs}  ", f"Modèles : {args.models}  ", f"Device : {args.device or 'auto'}  ", f"antstorch inverse_method : {args.inverse_method or ('anderson (fair mode, = syntx)' if FAIR else 'default (hybrid_lm)')}  ", f"Mode : {'JUSTE — affine syntx partagée ; antstorch iso-algorithme (inverses Option A de syntx 10 pas, parité syntx, autograd ; dsti = syn_reg_adam) ; temps déformable seul' if FAIR else 'défauts propres de chaque bibliothèque (affines propres)'}  ",
+                f"Paires : {args.pairs}  ", f"Modèles : {args.models}  ", f"Device : {args.device or 'auto'}  ", f"antstorch inverse_method : {args.inverse_method or ('anderson (fair mode, = syntx)' if FAIR else 'default (anderson)')}  ", f"Mode : {'JUSTE — affine syntx partagée ; antstorch iso-algorithme (inverses Option A de syntx 10 pas, parité syntx, autograd ; dsti = syn_reg_adam) ; temps déformable seul' if FAIR else 'défauts propres de chaque bibliothèque (affines propres)'}  ",
                 f"antstorch defaults : {'legacy' if args.legacy_defaults else 'syntx-aligned'}  ",
 f"antstorch inverse_schedule : {_eff_schedule}"
                 + (f" ({args.end_of_level_inverse_steps or 30} steps)" if _eff_schedule == "end_of_level" else "") + "  ",

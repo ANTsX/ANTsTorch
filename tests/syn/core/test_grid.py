@@ -151,3 +151,53 @@ def test_physical_to_normalized_cached_matches_uncached():
     norm_cached = physical_to_normalized_torch_cached(phys, shape_t, spacing_t, origin_t, direction_t)
 
     torch.testing.assert_close(norm_cached, norm_uncached, atol=1e-8, rtol=1e-6)
+
+
+def _reference_analytical_grid_grad(image, grid, grad_output, align_corners=True):
+    # The pre-2026-12-22 formulation (torch.sum over the channel axis of a
+    # 6-D product, then movedim, then scale), kept as the reference.
+    from antstorch.syn.core.grid import _image_spatial_gradient
+    from antstorch._torch_compat import grid_sample
+    B, C = image.shape[:2]
+    dim = image.dim() - 2
+    spatial = image.shape[2:]
+    g = _image_spatial_gradient(image).view(B, C * dim, *spatial)
+    gs = grid_sample(g, grid, mode="bilinear", padding_mode="border", align_corners=align_corners)
+    gs = gs.view(B, C, dim, *grid.shape[1:-1])
+    out = torch.sum(grad_output.unsqueeze(2) * gs, dim=1).movedim(1, -1)
+    scales = [((spatial[dim - 1 - d] - 1) / 2.0) if align_corners else spatial[dim - 1 - d] / 2.0
+              for d in range(dim)]
+    return out * torch.tensor(scales, dtype=out.dtype)
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("dim", [2, 3])
+def test_analytical_grid_sample_backward_matches_previous_formulation(channels, dim):
+    torch.manual_seed(0)
+    spatial = (7, 9, 11)[:dim]
+    image = torch.rand(2, channels, *spatial)
+    base = torch.stack(torch.meshgrid(*[torch.linspace(-1, 1, n) for n in spatial], indexing="ij"), dim=-1)
+    grid = (base.flip(-1).unsqueeze(0).repeat(2, *([1] * (dim + 1)))
+            + 0.05 * torch.randn(2, *spatial, dim)).requires_grad_(True)
+    grad_output = torch.randn(2, channels, *spatial)
+    out = AnalyticalGridSample.apply(image, grid, "bilinear", "border", True)
+    (grad,) = torch.autograd.grad(out, grid, grad_output)
+    expected = _reference_analytical_grid_grad(image, grid.detach(), grad_output)
+    assert grad.shape == grid.shape
+    if channels == 1:
+        assert torch.equal(grad, expected)
+    else:
+        torch.testing.assert_close(grad, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_analytical_grid_sample_precomputed_input_gradient_is_identical():
+    from antstorch.syn.core.grid import _image_spatial_gradient
+    torch.manual_seed(1)
+    image = torch.rand(1, 1, 6, 7, 8)
+    base = torch.stack(torch.meshgrid(*[torch.linspace(-1, 1, n) for n in (6, 7, 8)], indexing="ij"), dim=-1)
+    grid = (base.flip(-1).unsqueeze(0) + 0.05 * torch.randn(1, 6, 7, 8, 3)).requires_grad_(True)
+    grad_output = torch.randn(1, 1, 6, 7, 8)
+    (expected,) = torch.autograd.grad(grid_sample_nd(image, grid), grid, grad_output)
+    (cached,) = torch.autograd.grad(
+        grid_sample_nd(image, grid, input_gradient=_image_spatial_gradient(image)), grid, grad_output)
+    assert torch.equal(cached, expected)
