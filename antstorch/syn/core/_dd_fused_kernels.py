@@ -28,8 +28,38 @@ from ._fused_kernels import (
     _ceil_div,
     _get_cuda_kernel,
     _get_msl_lib,
+    has_cuda_nvrtc_backend,
     has_mps_shader_backend,
 )
+
+_DD_CUDA_KERNEL_SPECS = (
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_sparse_row_fwd_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_sparse_row_bwd_q64_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_chord_mov_fwd_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_chord_mov_bwd_q64_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "q64_finalize_f32"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_chord_sa_fwd_3d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_chord_sa_bwd_q64_3d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_hinge_stats_2d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_hinge_exp_2d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_hinge_bwd_2d"),
+)
+
+
+def dd_fused_kernels_ready(device) -> bool:
+    """Compile-verify (cached) that every DD fused GPU kernel is callable on ``device``."""
+    if has_mps_shader_backend(device):
+        return (
+            _get_msl_lib("ddiffeo_3d", _MSL_DDIFFEO_3D) is not None
+            and _get_msl_lib("r2_3d", _MSL_R2_3D) is not None
+        )
+    if has_cuda_nvrtc_backend(device):
+        src_map = {"_CUDA_DDIFFEO_3D": _CUDA_DDIFFEO_3D, "_CUDA_R2_3D": _CUDA_R2_3D}
+        for key, src_name, kname in _DD_CUDA_KERNEL_SPECS:
+            if _get_cuda_kernel(key, src_map[src_name], kname, device) is None:
+                return False
+        return True
+    return False
 
 # --- syntx ddiffeo_3d library (verbatim) ---
 _MSL_DDIFFEO_3D = """

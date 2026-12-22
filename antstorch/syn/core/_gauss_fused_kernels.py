@@ -327,9 +327,11 @@ def fused_separable_gaussian_3d(
     n_planes = nb * nz
     pad_zero = 1 if mode in ("constant", "zeros") else 0
 
+    lib_msl = _get_msl_lib("sep_gauss_3d", _MSL_SEP_GAUSS_3D) if use_mps else None
+    if use_mps and lib_msl is None:
+        return None
     buf1 = torch.empty_like(src_c)
     buf2 = torch.empty_like(src_c) if len(active_passes) >= 2 else None
-    lib_msl = _get_msl_lib("sep_gauss_3d", _MSL_SEP_GAUSS_3D) if use_mps else None
 
     gx = _ceil_div(nxc, 32)
     gy = min(_ceil_div(ny, 8), 65535)

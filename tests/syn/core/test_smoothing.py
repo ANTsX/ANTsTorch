@@ -117,3 +117,43 @@ def test_fused_gpu_gaussian_matches_the_direct_kernel_and_cpu(monkeypatch, sigma
 
     torch.testing.assert_close(fused.cpu(), direct_kernel.cpu(), rtol=0, atol=1e-6)  # same sums, same order
     torch.testing.assert_close(fused.cpu(), ref_cpu, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(_GPU is None, reason="needs CUDA or MPS")
+def test_fused_gpu_gaussian_accelerates_fast_filter_1d_filter_and_blur(monkeypatch):
+    from antstorch.syn.core import _gauss_fused_kernels
+    from antstorch.syn.core.smoothing import (
+        fast_separable_gaussian_filter,
+        gaussian_1d_compact,
+        gaussian_blur_replicate,
+        separable_1d_filter,
+    )
+
+    gen = torch.Generator().manual_seed(7)
+    field_cl = torch.randn((1, 19, 21, 17, 3), generator=gen, dtype=torch.float32)
+    img_cf = torch.randn((1, 2, 19, 21, 17), generator=gen, dtype=torch.float32)
+
+    used = []
+    real = _gauss_fused_kernels.fused_separable_gaussian_3d
+    monkeypatch.setattr(_gauss_fused_kernels, "fused_separable_gaussian_3d",
+                        lambda *a, **k: used.append(1) or real(*a, **k))
+
+    # 1. fast_separable_gaussian_filter (channel-last, zero-padded)
+    got_fast = fast_separable_gaussian_filter(field_cl.to(_GPU), 1.4, sigma_mode="voxel")
+    assert len(used) == 1
+    ref_fast = fast_separable_gaussian_filter(field_cl.double(), 1.4, sigma_mode="voxel").float()
+    torch.testing.assert_close(got_fast.cpu(), ref_fast, rtol=1e-5, atol=1e-6)
+
+    # 2. separable_1d_filter (channel-first, zero-padded)
+    ks = [gaussian_1d_compact(s, device=_GPU, dtype=torch.float32) for s in (1.2, 0.0, 1.8)]
+    got_1d = separable_1d_filter(img_cf.to(_GPU), ks)
+    assert len(used) == 2
+    ks_cpu = [gaussian_1d_compact(s, device="cpu", dtype=torch.float64) for s in (1.2, 0.0, 1.8)]
+    ref_1d = separable_1d_filter(img_cf.double(), ks_cpu).float()
+    torch.testing.assert_close(got_1d.cpu(), ref_1d, rtol=1e-5, atol=1e-6)
+
+    # 3. gaussian_blur_replicate (channel-first, replicate-padded)
+    got_blur = gaussian_blur_replicate(img_cf.to(_GPU), (1.0, 1.5, 0.8))
+    assert len(used) == 3
+    ref_blur = gaussian_blur_replicate(img_cf.double(), (1.0, 1.5, 0.8)).float()
+    torch.testing.assert_close(got_blur.cpu(), ref_blur, rtol=1e-5, atol=1e-6)

@@ -225,6 +225,8 @@ def write_ants_images_fast(items, compresslevel: int = 1) -> None:
     compresslevel : int
         zlib level, 1 (fastest; syntx's choice for temporary transforms) to 9.
     """
+    import threading
+    import uuid
     import zlib
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
@@ -234,14 +236,27 @@ def write_ants_images_fast(items, compresslevel: int = 1) -> None:
         return
 
     gz_jobs = []
-    for img, p in valid:
-        n_vox = int(np.prod(getattr(img, "shape", (1,))))
-        if p.endswith(".nii.gz") and n_vox >= 65_536:
-            tmp_nii = f"{p[:-7]}.tmp_{os.getpid()}_{id(img)}.nii"
-            ants.image_write(img, tmp_nii)
-            gz_jobs.append((tmp_nii, p))
-        else:
-            ants.image_write(img, p)
+    try:
+        for img, p in valid:
+            parent = os.path.dirname(p)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            n_vox = int(np.prod(getattr(img, "shape", (1,))))
+            if p.endswith(".nii.gz") and n_vox >= 65_536:
+                tag = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}"
+                tmp_nii = f"{p[:-7]}.tmp_{tag}.nii"
+                ants.image_write(img, tmp_nii)
+                gz_jobs.append((tmp_nii, p))
+            else:
+                ants.image_write(img, p)
+    except Exception:
+        for tmp_nii, _ in gz_jobs:
+            if os.path.exists(tmp_nii):
+                try:
+                    os.remove(tmp_nii)
+                except OSError:
+                    pass
+        raise
     if not gz_jobs:
         return
 
@@ -254,7 +269,8 @@ def write_ants_images_fast(items, compresslevel: int = 1) -> None:
 
     def _compress_one(job, max_chunk_workers: int = 1) -> None:
         src_nii, dst_gz = job
-        tmp_gz = f"{dst_gz}.tmp_{os.getpid()}"
+        tag = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}"
+        tmp_gz = f"{dst_gz}.tmp_{tag}"
         try:
             if max_chunk_workers > 1 and os.path.getsize(src_nii) >= chunk_size:
                 max_inflight = max(2, max_chunk_workers * 2)

@@ -114,3 +114,33 @@ def test_write_ants_images_fast_small_or_non_gz_images_use_image_write(tmp_path)
     write_ants_images_fast([(small, str(tmp_path / "s.nii.gz")), (big, str(tmp_path / "b.nii")), (None, "x")])
     np.testing.assert_array_equal(ants.image_read(str(tmp_path / "s.nii.gz")).numpy(), small.numpy())
     np.testing.assert_array_equal(ants.image_read(str(tmp_path / "b.nii")).numpy(), big.numpy())
+
+
+def test_write_ants_images_fast_creates_parent_dirs_and_cleans_up_on_error(tmp_path, monkeypatch):
+    from antstorch.ants_transform_io import write_ants_images_fast
+
+    img0 = _displacement_image((70, 64, 60), seed=1)
+    img1 = _displacement_image((70, 64, 60), seed=2)
+    nested = tmp_path / "sub" / "dir"
+    p0 = str(nested / "w0.nii.gz")
+    p1 = str(nested / "w1.nii.gz")
+
+    # Parent directories created automatically
+    write_ants_images_fast([(img0, p0)], compresslevel=1)
+    assert os.path.exists(p0)
+
+    # Failure on second image cleans up first image's staged .tmp_*.nii
+    calls = {"n": 0}
+    real_write = ants.image_write
+
+    def flaky_write(im, path):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated disk error")
+        return real_write(im, path)
+
+    err_dir = tmp_path / "err_case"
+    monkeypatch.setattr(ants, "image_write", flaky_write)
+    with pytest.raises(OSError, match="simulated disk error"):
+        write_ants_images_fast([(img0, str(err_dir / "a.nii.gz")), (img1, str(err_dir / "b.nii.gz"))])
+    assert list(err_dir.glob("*.tmp_*")) == []

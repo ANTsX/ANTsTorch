@@ -1528,31 +1528,21 @@ def syn_registration(
     ``'anderson'``, still syntx's own default -- this is a deliberate,
     measured divergence, not a syntx-parity knob and not covered by
     ``syntx_defaults``). On Mindboggle pairs (MPS), switching the in-loop
-    refresh/polish solver from ``'anderson'`` to ``'hybrid_lm'`` cut
-    deformable wall time by 24% (``gaussian_regadam``) to 77%
-    (``navier_regadam``, pair 0, matched iteration counts), with ``dice_sym``
-    flat-to-better and ``folding_pct`` lower in both cases -- see the
-    project's syntx/antstorch integration notes, 2026-12-20. Most of the gap
-    traces to ``update_inverse_field_nd_anderson`` reading three separate
-    Python scalars (``float(...)``) off the device every solver step to
-    check convergence, each one a blocking MPS sync that also drains
-    whatever this iteration's gradient/regularizer kernels had queued
-    asynchronously; syntx's own Anderson throttles this check
-    (``check_interval``/``check_after``, one combined sync) instead of
-    doing it unconditionally every step. ``'hybrid_lm'``'s sparse active-set
-    inner loop reads no scalars off the device at all until a chunk's
-    outer convergence check, so it does not trigger this. Pass
-    ``inverse_method='anderson'`` explicitly to restore the previous
-    default (bit-identical to pre-2026-12-20 behavior); a throttled
-    ``'anderson'`` closing part of this gap without changing algorithms is
-    a possible follow-up, not yet implemented.
+    refresh/polish solver from the earlier unthrottled ``'anderson'`` to
+    ``'hybrid_lm'`` cut deformable wall time by 24% (``gaussian_regadam``)
+    to 77% (``navier_regadam``, pair 0, matched iteration counts), with
+    ``dice_sym`` flat-to-better and ``folding_pct`` lower in both cases.
+    Commit #123/#124 subsequently added ``check_interval``/``check_after``
+    throttling, batched half-warp inversion (``_invert_pair``), and fused
+    GPU Anderson kernels (``core._inv_fused_kernels``); pass
+    ``inverse_method='anderson'`` explicitly to use that accelerated
+    syntx-aligned solver.
 
     ``check_interval``/``check_after`` (``'anderson'`` only, ignored
-    otherwise; defaults ``1``/``None`` check every solver iteration,
-    bit-identical to pre-2026-12-20 behavior) throttle that early-exit
-    check the same way syntx's own Anderson does -- see
-    :func:`antstorch.syn.core.inverse.update_inverse_field_nd_anderson`'s
-    docstring for the mechanics and why it's safe to check late.
+    otherwise; defaults ``1``/``None`` trigger adaptive pair-batched checks
+    matching syntx's ``_inverse_pair`` in :func:`_fit_syn_level`, while
+    explicit values are forwarded directly to
+    :func:`antstorch.syn.core.inverse.update_inverse_field_nd_anderson`).
 
     ``inverse_schedule`` chooses *when* those inverses are maintained.
     ``'refresh'`` (the syntx-aligned default, syntx >= 6.35.0 "Option A",
