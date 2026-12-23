@@ -79,6 +79,29 @@ class TestRiemannianIPCF3D(unittest.TestCase):
             z2, _ = loaded.encode_latent(x_va[:2])
             assert_close(z2, z, rtol=1e-5, atol=1e-5)
 
+    @unittest.skipUnless(_HAS_RIEMANNIAN_PCF, "requires antsnormflows.utils.riemannian_pcf")
+    def test_num_levels_4_and_grad_checkpoint_roundtrip(self):
+        ae = SmoothConvAE3D(
+            in_channels=1, latent_dim=4, base_ch=8, bottleneck_ch=4,
+            spatial_dims=(32, 32, 32), conv_mode="3d", num_levels=4, grad_checkpoint=True,
+        )
+        x = torch.rand(2, 1, 32, 32, 32)
+        rec, u = ae(x)
+        assert rec.shape == x.shape and u.shape == (2, 4)
+        ((rec - x) ** 2).mean().backward()
+        ae.eval()
+        ipcf = RiemannianIPCF3D(ae, num_flow_layers=2, flow_hidden=12, flow_bins=4)
+        M = ipcf.compute_pullback_metrics(u.detach(), batch_size=2)
+        assert M.shape == (2, 4, 4)
+        with tempfile.TemporaryDirectory() as td:
+            ck = Path(td) / "ipcf_l4.pt"
+            ipcf.save_checkpoint(ck)
+            loaded = RiemannianIPCF3D.load_checkpoint(ck)
+            assert loaded.ae.num_levels == 4
+            z1, _ = ipcf.encode_latent(x)
+            z2, _ = loaded.encode_latent(x)
+            assert_close(z2, z1, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

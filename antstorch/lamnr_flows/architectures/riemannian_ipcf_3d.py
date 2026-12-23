@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 
 def _require_riemannian_pcf():
@@ -104,39 +105,65 @@ class SmoothConvAE3D(nn.Module):
         bottleneck_ch: int = 16,
         spatial_dims: Sequence[int] = (64, 40, 64),
         conv_mode: str = "2p1d",
+        num_levels: int = 3,
+        grad_checkpoint: bool = False,
     ):
         super().__init__()
+        if num_levels not in (3, 4):
+            raise ValueError(f"num_levels must be 3 or 4, got {num_levels}.")
+        divisor = 2 ** int(num_levels)
         H, W, D = tuple(int(s) for s in spatial_dims)
-        if any(s % 8 != 0 for s in (H, W, D)):
-            raise ValueError(f"spatial_dims must be divisible by 8, got {(H, W, D)}.")
+        if any(s % divisor != 0 for s in (H, W, D)):
+            raise ValueError(f"spatial_dims must be divisible by {divisor} for num_levels={num_levels}, got {(H, W, D)}.")
         self.in_channels = int(in_channels)
         self.latent_dim = int(latent_dim)
         self.base_ch = int(base_ch)
         self.bottleneck_ch = int(bottleneck_ch)
         self.spatial_dims = (H, W, D)
         self.conv_mode = conv_mode
-        self.grid_shape = (bottleneck_ch, H // 8, W // 8, D // 8)
+        self.num_levels = int(num_levels)
+        self.grad_checkpoint = bool(grad_checkpoint)
+        self.grid_shape = (bottleneck_ch, H // divisor, W // divisor, D // divisor)
         flat_dim = int(np.prod(self.grid_shape))
 
         c1, c2, c3 = base_ch, base_ch * 2, base_ch * 4
-        self.enc_conv = nn.Sequential(
+        enc_layers = [
             _make_conv(in_channels, c1, stride=2, conv_mode=conv_mode),
             _SmoothResBlock3D(c1, conv_mode=conv_mode),
             _make_conv(c1, c2, stride=2, conv_mode=conv_mode),
             _SmoothResBlock3D(c2, conv_mode=conv_mode),
             _make_conv(c2, c3, stride=2, conv_mode=conv_mode),
             _SmoothResBlock3D(c3, conv_mode=conv_mode),
-            nn.GroupNorm(min(8, c3), c3),
+        ]
+        if self.num_levels == 4:
+            c4 = c3
+            enc_layers.extend([
+                _make_conv(c3, c4, stride=2, conv_mode=conv_mode),
+                _SmoothResBlock3D(c4, conv_mode=conv_mode),
+            ])
+            c_top = c4
+        else:
+            c_top = c3
+        enc_layers.extend([
+            nn.GroupNorm(min(8, c_top), c_top),
             nn.SiLU(),
-            _make_1x1(c3, bottleneck_ch, conv_mode=conv_mode),
-        )
+            _make_1x1(c_top, bottleneck_ch, conv_mode=conv_mode),
+        ])
+        self.enc_conv = nn.Sequential(*enc_layers)
         self.enc_fc = nn.Linear(flat_dim, latent_dim)
 
         self.dec_fc = nn.Linear(latent_dim, flat_dim)
         self.dec_in = nn.Sequential(
-            _make_1x1(bottleneck_ch, c3, conv_mode=conv_mode),
-            _SmoothResBlock3D(c3, conv_mode=conv_mode),
+            _make_1x1(bottleneck_ch, c_top, conv_mode=conv_mode),
+            _SmoothResBlock3D(c_top, conv_mode=conv_mode),
         )
+        if self.num_levels == 4:
+            self.up0 = nn.Sequential(
+                _make_conv(c_top, c3, stride=1, conv_mode=conv_mode),
+                _SmoothResBlock3D(c3, conv_mode=conv_mode),
+            )
+        else:
+            self.up0 = None
         self.up1 = nn.Sequential(
             _make_conv(c3, c2, stride=1, conv_mode=conv_mode),
             _SmoothResBlock3D(c2, conv_mode=conv_mode),
@@ -155,23 +182,36 @@ class SmoothConvAE3D(nn.Module):
             _make_1x1(mid_out, in_channels, conv_mode=conv_mode),
         )
 
+    def _run_block(self, module: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+            return grad_ckpt(module, x, use_reentrant=False)
+        return module(x)
+
     def encode(self, x: torch.Tensor) -> torch.Tensor:
-        return self.enc_fc(self.enc_conv(x).flatten(1))
+        h = x
+        if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+            for layer in self.enc_conv:
+                h = grad_ckpt(layer, h, use_reentrant=False)
+        else:
+            h = self.enc_conv(h)
+        return self.enc_fc(h.flatten(1))
 
     def decode(self, u: torch.Tensor) -> torch.Tensor:
         h = self.dec_fc(u).view(-1, *self.grid_shape)
-        h = self.dec_in(h)
-        h = self.up1(F.interpolate(h, scale_factor=2, mode="trilinear", align_corners=False))
-        h = self.up2(F.interpolate(h, scale_factor=2, mode="trilinear", align_corners=False))
+        h = self._run_block(self.dec_in, h)
+        if self.up0 is not None:
+            h = self._run_block(self.up0, F.interpolate(h, scale_factor=2, mode="trilinear", align_corners=False))
+        h = self._run_block(self.up1, F.interpolate(h, scale_factor=2, mode="trilinear", align_corners=False))
+        h = self._run_block(self.up2, F.interpolate(h, scale_factor=2, mode="trilinear", align_corners=False))
         h = F.interpolate(h, scale_factor=2, mode="trilinear", align_corners=False)
-        return torch.sigmoid(self.dec_out(h))
+        return torch.sigmoid(self._run_block(self.dec_out, h))
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         u = self.encode(x)
         return self.decode(u), u
 
     def config_dict(self) -> Dict[str, object]:
-        return {
+        cfg = {
             "in_channels": self.in_channels,
             "latent_dim": self.latent_dim,
             "base_ch": self.base_ch,
@@ -179,6 +219,9 @@ class SmoothConvAE3D(nn.Module):
             "spatial_dims": list(self.spatial_dims),
             "conv_mode": self.conv_mode,
         }
+        if self.num_levels != 3:
+            cfg["num_levels"] = self.num_levels
+        return cfg
 
 
 class RiemannianIPCF3D(nn.Module):
