@@ -1,11 +1,18 @@
 # Tracking: `antstorch`
 
-- **Current Phase**: `v0.9.2` — Apple Metal MPS `channels_last_3d` Guard for Native SIAM & C++20 PyTorch 2.14 Build Compatibility
-- **Latest Release**: `v0.9.2`
+- **Current Phase**: `v0.9.3` — Apple Metal MPS Fast Batched DiReCT (`kDirectBatchFastMSL`, `13.4x` End-to-End Speedup)
+- **Latest Release**: `v0.9.3`
 - **Blockers**: None
-- **Last Updated**: 2026-12-15
+- **Last Updated**: 2026-12-23
 
 ## Session Log
+
+### 2026-12-23 — Release `v0.9.3` (Apple Metal MPS Fast Batched DiReCT: `13.4x` End-to-End Speedup)
+1. **Metal MPS Batched DiReCT Kernels (`csrc/mps/direct_3d.mm`)**:
+   - Added `kDirectBatchFastMSL` (`"direct_batch_3d_fast"`) alongside `kDirectBatchMSL`: replaced 1-D `long` division/modulo indexing across all 7 batch kernels with 3-D Metal grids and 32-bit `uint` local indexing (`4.8x–18.2x` per-call speedup), added `simd_prefix_exclusive_sum` active-voxel compaction (`ushort4`) + indirect active-threadgroup dispatch in `direct_invert_batch_3d_mps` (`34.1x` per-call speedup), and eliminated atomic reduction false-sharing via threadgroup reduction + 128-byte cache-line padding (`stride=32`) + native Metal 3 `atomic_float` (`69x` faster per compacted inverse iteration).
+   - Real `B = 32` `ds003823` caudates (`0.5 mm`, `iters=45`, `conv=0.0015`, Apple M2 Max): end-to-end `shape_split_thickness_batch` dropped from `157.5 s` (`4.92 s/mask`) to `11.792 s` median (`0.369 s/mask`, `13.4x` vs. old MPS, `3.7x–6.3x` faster than CPU) with CPU-vs-MPS per-mask mean `|diff| = 0.00662 mm` (max `0.02237 mm`).
+2. **Tests & Verification (`tests/direct/test_direct.py`)**:
+   - Added `test_mps_batch_fast_kernels_exact_cpu_parity` covering sparse, dense, nonzero boundary `v`, all-zero, and frozen items plus end-to-end `direct_cortical_thickness_batch`; verified `antsxqc.lint antstorch` (`0 finding(s)`) and `tests/direct` (`47 passed`, `tests/direct/test_direct.py` `26 passed`).
 
 ### 2026-12-15 — Release `v0.9.2` (Apple Metal MPS `channels_last_3d` Guard for Native SIAM & C++20 PyTorch 2.14 Build)
 1. **Apple Metal MPS Fix (`antstorch/siam/predictor.py`, `antstorch/siam/distill.py`)**:

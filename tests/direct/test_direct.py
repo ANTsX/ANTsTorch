@@ -771,5 +771,109 @@ extern "C" void run_msl_indirect_invert(
     assert tuple(int(final_ind[i]) for i in (0, 3, 6)) == (0, 0, 0), f"Expected 0 indirect groups at end, got {final_ind}"
 
 
+@pytest.mark.mps
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+def test_mps_batch_fast_kernels_exact_cpu_parity():
+    """Verify 3D-grid and active-voxel-compacted MPS batch DiReCT kernels match CPU C++."""
+    from antstorch._aot import get_aot_op
+    from antstorch.direct import direct_cortical_thickness_batch
+
+    g = torch.Generator().manual_seed(1234)
+    batch, nz, ny, nx = 5, 16, 18, 14
+    dims_c = torch.tensor(
+        [[16, 18, 14], [13, 15, 12], [0, 0, 0], [16, 18, 14], [14, 16, 13]],
+        dtype=torch.int32,
+    )
+    dims_m = dims_c.to("mps")
+    mv_c = torch.zeros((batch, 12), dtype=torch.float32)
+    mv_c[:, [0, 4, 8]] = 2.0
+    mv_c[:, 9:12] = 2.0
+    mv_m = mv_c.to("mps")
+
+    # 1. conv1d_batch_3d_cf (1-ch and 3-ch, all 3 axes, mixed radii including 0)
+    for ch in (1, 3):
+        for ax in (0, 1, 2):
+            src_c = torch.randn((batch, ch, nz, ny, nx), generator=g)
+            w_c = torch.softmax(torch.randn((batch, 9), generator=g), dim=1)
+            rad_c = torch.tensor([4, 2, 4, 0, 3], dtype=torch.int32)
+            dst_c = torch.full_like(src_c, -99.0)
+            dst_m = dst_c.to("mps")
+            get_aot_op(torch.device("cpu"), "conv1d_batch_3d_cf")(
+                src_c, w_c, rad_c, dims_c, dst_c, batch, ch, nz, ny, nx, ax
+            )
+            get_aot_op(torch.device("mps"), "conv1d_batch_3d_cf")(
+                src_c.to("mps"), w_c.to("mps"), rad_c.to("mps"), dims_m, dst_m, batch, ch, nz, ny, nx, ax
+            )
+            assert float((dst_c - dst_m.cpu()).abs().max().item()) < 1e-5
+
+    # 2. direct_binary_contour_batch_3d
+    mask_c = (torch.rand((batch, 1, nz, ny, nx), generator=g) > 0.5).float()
+    cnt_c = torch.full_like(mask_c, -1.0)
+    cnt_m = cnt_c.to("mps")
+    get_aot_op(torch.device("cpu"), "direct_binary_contour_batch_3d")(mask_c, dims_c, cnt_c)
+    get_aot_op(torch.device("mps"), "direct_binary_contour_batch_3d")(mask_c.to("mps"), dims_m, cnt_m)
+    assert float((cnt_c - cnt_m.cpu()).abs().max().item()) == 0.0
+
+    # 3. direct_invert_batch_3d (sparse, dense, frozen, all-zero, nonzero boundary v)
+    fld_c = torch.randn((batch, 3, nz, ny, nx), generator=g) * 0.2
+    fld_c[0, :, :10] = 0.0  # sparse item
+    fld_c[3].zero_()  # all-zero item
+    v_c = torch.randn((batch, 3, nz, ny, nx), generator=g) * 0.08
+    v_c[0, :, :10] = 0.0
+    v_c[2] = 7.25  # frozen item must remain untouched
+    v_c[3].zero_()
+    v_m = v_c.to("mps")
+    md_c = torch.tensor([float(nz * ny * nx)] * batch, dtype=torch.float32)
+    err_c, sn_c = torch.empty_like(fld_c), torch.empty((batch, 1, nz, ny, nx))
+    err_m, sn_m = torch.empty_like(fld_c, device="mps"), torch.empty((batch, 1, nz, ny, nx), device="mps")
+    get_aot_op(torch.device("cpu"), "direct_invert_batch_3d")(
+        fld_c, v_c, mv_c, dims_c, md_c, err_c, sn_c, 20, 0.1, 0.001
+    )
+    get_aot_op(torch.device("mps"), "direct_invert_batch_3d")(
+        fld_c.to("mps"), v_m, mv_m, dims_m, md_c.to("mps"), err_m, sn_m, 20, 0.1, 0.001
+    )
+    assert float((v_m[2].cpu() - 7.25).abs().max().item()) == 0.0
+    assert float(v_m[3].cpu().abs().max().item()) == 0.0
+    assert float((v_c - v_m.cpu()).abs().max().item()) < 1e-5
+
+    # 4. direct_grad_force_batch_3d & direct_post_update_batch_3d & direct_zero_boundary_batch_3d
+    sw_c = torch.randn((batch, 1, nz, ny, nx), generator=g)
+    ww_c = torch.rand((batch, 1, nz, ny, nx), generator=g)
+    gp_c = torch.rand((batch, 1, nz, ny, nx), generator=g)
+    gm_c = (torch.rand((batch, 1, nz, ny, nx), generator=g) > 0.7).float()
+    fwd_c = torch.randn((batch, 3, nz, ny, nx), generator=g)
+    fwd_m = fwd_c.to("mps")
+    en_c = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float32)
+    en_m = en_c.to("mps")
+    get_aot_op(torch.device("cpu"), "direct_grad_force_batch_3d")(
+        sw_c, ww_c, gp_c, gm_c, mv_c, dims_c, fwd_c, en_c, 0.025
+    )
+    get_aot_op(torch.device("mps"), "direct_grad_force_batch_3d")(
+        sw_c.to("mps"), ww_c.to("mps"), gp_c.to("mps"), gm_c.to("mps"), mv_m, dims_m, fwd_m, en_m, 0.025
+    )
+    assert float((fwd_c - fwd_m.cpu()).abs().max().item()) < 1e-5
+    assert float((en_c - en_m.cpu()).abs().max().item()) < 1e-3
+
+    zb_c = torch.randn((batch, 3, nz, ny, nx), generator=g)
+    zb_m = zb_c.to("mps")
+    get_aot_op(torch.device("cpu"), "direct_zero_boundary_batch_3d")(zb_c, dims_c)
+    get_aot_op(torch.device("mps"), "direct_zero_boundary_batch_3d")(zb_m, dims_m)
+    assert float((zb_c - zb_m.cpu()).abs().max().item()) == 0.0
+
+    # 5. End-to-end direct_cortical_thickness_batch CPU vs MPS parity
+    seg, gp_s, wp_s = _synthetic_tensors(size=12)
+    dom = ImageDomain((12, 12, 12))
+    seg_b = seg.repeat(2, 1, 1, 1, 1).contiguous()
+    gp_b = gp_s.repeat(2, 1, 1, 1, 1).contiguous()
+    wp_b = wp_s.repeat(2, 1, 1, 1, 1).contiguous()
+    res_c = direct_cortical_thickness_batch(seg_b, gp_b, wp_b, [dom, dom], iterations=6, integration_points=4)
+    res_m = direct_cortical_thickness_batch(
+        seg_b.to("mps"), gp_b.to("mps"), wp_b.to("mps"), [dom, dom], iterations=6, integration_points=4
+    )
+    for b_i in range(2):
+        assert float((res_c[b_i].thickness - res_m[b_i].thickness.cpu()).abs().max().item()) < 1e-4
+
+
+
 
 
