@@ -107,6 +107,7 @@ class SmoothConvAE3D(nn.Module):
         conv_mode: str = "2p1d",
         num_levels: int = 3,
         grad_checkpoint: bool = False,
+        full_res_refine: bool = False,
     ):
         super().__init__()
         if num_levels not in (3, 4):
@@ -123,6 +124,7 @@ class SmoothConvAE3D(nn.Module):
         self.conv_mode = conv_mode
         self.num_levels = int(num_levels)
         self.grad_checkpoint = bool(grad_checkpoint)
+        self.full_res_refine = bool(full_res_refine)
         self.grid_shape = (bottleneck_ch, H // divisor, W // divisor, D // divisor)
         flat_dim = int(np.prod(self.grid_shape))
 
@@ -173,14 +175,25 @@ class SmoothConvAE3D(nn.Module):
             _SmoothResBlock3D(c1, conv_mode=conv_mode),
         )
         mid_out = max(16, c1 // 2)
-        self.dec_out = nn.Sequential(
-            nn.GroupNorm(min(8, c1), c1),
-            nn.SiLU(),
-            _make_1x1(c1, mid_out, conv_mode=conv_mode),
-            nn.GroupNorm(min(8, mid_out), mid_out),
-            nn.SiLU(),
-            _make_1x1(mid_out, in_channels, conv_mode=conv_mode),
-        )
+        if self.full_res_refine:
+            self.dec_out = nn.Sequential(
+                nn.GroupNorm(min(8, c1), c1),
+                nn.SiLU(),
+                _make_conv(c1, mid_out, stride=1, conv_mode=conv_mode),
+                _SmoothResBlock3D(mid_out, conv_mode=conv_mode),
+                nn.GroupNorm(min(8, mid_out), mid_out),
+                nn.SiLU(),
+                _make_1x1(mid_out, in_channels, conv_mode=conv_mode),
+            )
+        else:
+            self.dec_out = nn.Sequential(
+                nn.GroupNorm(min(8, c1), c1),
+                nn.SiLU(),
+                _make_1x1(c1, mid_out, conv_mode=conv_mode),
+                nn.GroupNorm(min(8, mid_out), mid_out),
+                nn.SiLU(),
+                _make_1x1(mid_out, in_channels, conv_mode=conv_mode),
+            )
 
     def _run_block(self, module: nn.Module, x: torch.Tensor) -> torch.Tensor:
         if self.grad_checkpoint and self.training and torch.is_grad_enabled():
@@ -221,6 +234,8 @@ class SmoothConvAE3D(nn.Module):
         }
         if self.num_levels != 3:
             cfg["num_levels"] = self.num_levels
+        if self.full_res_refine:
+            cfg["full_res_refine"] = True
         return cfg
 
 

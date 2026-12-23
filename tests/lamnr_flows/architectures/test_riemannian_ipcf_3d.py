@@ -83,7 +83,8 @@ class TestRiemannianIPCF3D(unittest.TestCase):
     def test_num_levels_4_and_grad_checkpoint_roundtrip(self):
         ae = SmoothConvAE3D(
             in_channels=1, latent_dim=4, base_ch=8, bottleneck_ch=4,
-            spatial_dims=(32, 32, 32), conv_mode="3d", num_levels=4, grad_checkpoint=True,
+            spatial_dims=(32, 32, 32), conv_mode="3d", num_levels=4,
+            grad_checkpoint=True, full_res_refine=True,
         )
         x = torch.rand(2, 1, 32, 32, 32)
         rec, u = ae(x)
@@ -98,6 +99,7 @@ class TestRiemannianIPCF3D(unittest.TestCase):
             ipcf.save_checkpoint(ck)
             loaded = RiemannianIPCF3D.load_checkpoint(ck)
             assert loaded.ae.num_levels == 4
+            assert loaded.ae.full_res_refine is True
             z1, _ = ipcf.encode_latent(x)
             z2, _ = loaded.encode_latent(x)
             assert_close(z2, z1, rtol=1e-5, atol=1e-5)
