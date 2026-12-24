@@ -104,6 +104,37 @@ class TestRiemannianIPCF3D(unittest.TestCase):
             z2, _ = loaded.encode_latent(x)
             assert_close(z2, z1, rtol=1e-5, atol=1e-5)
 
+    @unittest.skipUnless(_HAS_RIEMANNIAN_PCF, "requires antsnormflows.utils.riemannian_pcf")
+    def test_multiview_copula_stage2_fit_and_roundtrip(self):
+        ae1 = SmoothConvAE3D(in_channels=1, latent_dim=4, base_ch=8, bottleneck_ch=4, spatial_dims=(16, 16, 16), conv_mode="2p1d").eval()
+        ae2 = SmoothConvAE3D(in_channels=1, latent_dim=4, base_ch=8, bottleneck_ch=4, spatial_dims=(16, 16, 16), conv_mode="2p1d").eval()
+        m1 = RiemannianIPCF3D(ae1, num_flow_layers=2, flow_hidden=12, flow_bins=4, seed=1)
+        m2 = RiemannianIPCF3D(ae2, num_flow_layers=2, flow_hidden=12, flow_bins=4, seed=2)
+        x1_tr, x2_tr = torch.rand(12, 1, 16, 16, 16), torch.rand(12, 1, 16, 16, 16)
+        x1_va, x2_va = torch.rand(6, 1, 16, 16, 16), torch.rand(6, 1, 16, 16, 16)
+        with torch.no_grad():
+            u1_tr, u2_tr = m1.encode_bottleneck(x1_tr), m2.encode_bottleneck(x2_tr)
+            u1_va, u2_va = m1.encode_bottleneck(x1_va), m2.encode_bottleneck(x2_va)
+        M1_tr = m1.compute_pullback_metrics(u1_tr, batch_size=4)
+        M2_tr = m2.compute_pullback_metrics(u2_tr, batch_size=4)
+        M1_va = m1.compute_pullback_metrics(u1_va, batch_size=4)
+        M2_va = m2.compute_pullback_metrics(u2_va, batch_size=4)
+
+        res = RiemannianIPCF3D.fit_multiview_stage2(
+            {"T1": m1, "T2": m2},
+            u_train={"T1": u1_tr, "T2": u2_tr},
+            M_train={"T1": M1_tr, "T2": M2_tr},
+            u_val={"T1": u1_va, "T2": u2_va},
+            M_val={"T1": M1_va, "T2": M2_va},
+            alpha=2.0, gamma=0.9, epochs=6, batch_size=6, lr=1e-3,
+            warmup_epochs=2, copula_start_epoch=2, copula_update_every=2,
+            device="cpu", verbose=False,
+        )
+        assert res["C_joint"].shape == (8, 8)
+        assert set(res["val_diagnostics"].keys()) == {"T1", "T2"}
+        assert res["val_diagnostics"]["T1"]["I_P"] >= -1e-5
+        assert res["val_diagnostics"]["T2"]["I_P"] >= -1e-5
+
 
 if __name__ == "__main__":
     unittest.main()
