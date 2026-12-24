@@ -11,7 +11,7 @@ Supports both:
   * ``conv_mode="3d"``: standard full 3D convolutions (optimal on CUDA GPUs).
 """
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -305,17 +305,21 @@ class RiemannianIPCF3D(nn.Module):
         lr: float = 2e-3,
         weight_decay: float = 2e-2,
         warmup_epochs: int = 20,
+        device: Union[str, torch.device] = "cpu",
         verbose: bool = True,
     ) -> Dict[str, object]:
         """Train Stage 2 spline flow on frozen AE codes with exact 3D Riemannian PCF penalty."""
         rpcf = _require_riemannian_pcf()
         d = self.ae.latent_dim
-        self.flow.cpu()
+        dev = rpcf._resolve_device(device)
+        self.flow.to(dev)
         R = self.R.detach().cpu()
-        Utr = u_train.detach().cpu().float() @ R.T
-        Uva = u_val.detach().cpu().float() @ R.T
+        Utr = (u_train.detach().cpu().float() @ R.T).to(dev)
+        Uva = (u_val.detach().cpu().float() @ R.T).to(dev)
         Atr, Atr_inv, ldM_tr, _ = self.rotate_metrics(M_train)
         Ava, Ava_inv, ldM_va, _ = self.rotate_metrics(M_val)
+        Atr_inv_d, ldM_tr_d = Atr_inv.to(dev), ldM_tr.to(dev)
+        Ava_inv_d, ldM_va_d = Ava_inv.to(dev), ldM_va.to(dev)
 
         self.flow.init_actnorm(Utr)
         opt = torch.optim.AdamW(self.flow.parameters(), lr=lr, weight_decay=weight_decay)
@@ -329,16 +333,16 @@ class RiemannianIPCF3D(nn.Module):
 
         for ep in range(1, epochs + 1):
             self.flow.train()
-            perm = torch.randperm(n)
+            perm = torch.randperm(n, device=dev)
             w_a = alpha * min(1.0, ep / float(warmup)) if alpha > 0 else 0.0
             for i0 in range(0, n, batch_size):
                 ix = perm[i0:i0 + batch_size]
                 opt.zero_grad()
                 if w_a > 0.0:
-                    lp, ni = rpcf.riemannian_pcf_penalty(self.flow, Utr[ix], Atr_inv[ix], ldM_tr[ix])
+                    lp, ni = rpcf.riemannian_pcf_penalty(self.flow, Utr[ix], Atr_inv_d[ix], ldM_tr_d[ix])
                     loss = (-lp.mean() + w_a * ni.mean()) / d
                 else:
-                    lp = self.flow.log_prob(Utr[ix]) - 0.5 * ldM_tr[ix]
+                    lp = self.flow.log_prob(Utr[ix]) - 0.5 * ldM_tr_d[ix]
                     loss = -lp.mean() / d
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.flow.parameters(), 5.0)
@@ -348,7 +352,7 @@ class RiemannianIPCF3D(nn.Module):
             if (alpha == 0.0) or (ep % 5 == 0) or (ep == epochs):
                 self.flow.eval()
                 with torch.no_grad():
-                    lp_v, ni_v = rpcf.riemannian_pcf_penalty(self.flow, Uva, Ava_inv, ldM_va)
+                    lp_v, ni_v = rpcf.riemannian_pcf_penalty(self.flow, Uva, Ava_inv_d, ldM_va_d)
                     vnll = float(-lp_v.mean().item() / d)
                     vni = float(ni_v.mean().item() / d)
                     sc = vnll + alpha * vni
@@ -361,9 +365,117 @@ class RiemannianIPCF3D(nn.Module):
 
         if best_sd is not None:
             self.flow.load_state_dict(best_sd)
-        val_diag = rpcf.riemannian_pcf_diagnostics(self.flow, Uva, Ava, Ava_inv, ldM_va)
+        self.flow.cpu().eval()
+        val_diag = rpcf.riemannian_pcf_diagnostics(self.flow, Uva.cpu(), Ava, Ava_inv, ldM_va)
         val_diag["best_ep"] = best_ep
         return val_diag
+
+    @classmethod
+    def fit_multiview_stage2(
+        cls,
+        models: Union[Mapping[str, "RiemannianIPCF3D"], Sequence["RiemannianIPCF3D"]],
+        u_train: Union[Mapping[str, torch.Tensor], Sequence[torch.Tensor]],
+        M_train: Union[Mapping[str, torch.Tensor], Sequence[torch.Tensor]],
+        u_val: Union[Mapping[str, torch.Tensor], Sequence[torch.Tensor]],
+        M_val: Union[Mapping[str, torch.Tensor], Sequence[torch.Tensor]],
+        alpha: float = 5.0,
+        gamma: float = 0.95,
+        epochs: int = 120,
+        batch_size: int = 128,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-5,
+        warmup_epochs: int = 25,
+        copula_start_epoch: int = 10,
+        copula_update_every: int = 5,
+        train_mask: Optional[torch.Tensor] = None,
+        val_mask: Optional[torch.Tensor] = None,
+        device: Union[str, torch.device] = "auto",
+        verbose: bool = True,
+    ) -> Dict[str, object]:
+        """Jointly train V RiemannianIPCF3D Stage-2 flows with the exact OAS Gaussian copula prior.
+
+        Args:
+          models: Dict ``{view_name: RiemannianIPCF3D}`` or ordered sequence of V models.
+          u_train, M_train, u_val, M_val: Matching dicts/sequences of frozen Stage-1A codes & Stage-1B metrics.
+          alpha: Exact per-view ambient orthogonality weight.
+          gamma: Block-copula correlation damping in [0, 1) (0.0 recovers decoupled Stage 2).
+          train_mask, val_mask: Optional (N, V) boolean masks for partially paired cohorts.
+
+        Returns:
+          Dict containing ``C_joint``, ``C_inv``, ``logdet_C``, ``best_ep``,
+          ``val_joint_log_pM_per_dim``, ``view_names``, and per-view ``val_diagnostics``.
+        """
+        rpcf = _require_riemannian_pcf()
+        if isinstance(models, Mapping):
+            view_names = list(models.keys())
+            model_list = [models[k] for k in view_names]
+            utr_list = [u_train[k] for k in view_names]
+            Mtr_list = [M_train[k] for k in view_names]
+            uva_list = [u_val[k] for k in view_names]
+            Mva_list = [M_val[k] for k in view_names]
+        else:
+            model_list = list(models)
+            view_names = [f"view_{i}" for i in range(len(model_list))]
+            utr_list = list(u_train)
+            Mtr_list = list(M_train)
+            uva_list = list(u_val)
+            Mva_list = list(M_val)
+
+        Utr_rot, Ainv_tr_rot, ldM_tr_list = [], [], []
+        Uva_rot, Ava_rot, Ainv_va_rot, ldM_va_list = [], [], [], []
+        for m, utr, Mtr, uva, Mva in zip(model_list, utr_list, Mtr_list, uva_list, Mva_list):
+            R = m.R.detach().cpu().float()
+            Utr_rot.append(utr.detach().cpu().float() @ R.T)
+            Uva_rot.append(uva.detach().cpu().float() @ R.T)
+            _, Ainv_tr, ldM_tr, _ = m.rotate_metrics(Mtr)
+            Ava, Ainv_va, ldM_va, _ = m.rotate_metrics(Mva)
+            Ainv_tr_rot.append(Ainv_tr)
+            ldM_tr_list.append(ldM_tr)
+            Ava_rot.append(Ava)
+            Ainv_va_rot.append(Ainv_va)
+            ldM_va_list.append(ldM_va)
+
+        res = rpcf.fit_multiview_copula_stage2(
+            flows=[m.flow for m in model_list],
+            u_train=Utr_rot,
+            A_inv_train=Ainv_tr_rot,
+            logdet_M_train=ldM_tr_list,
+            u_val=Uva_rot,
+            A_inv_val=Ainv_va_rot,
+            logdet_M_val=ldM_va_list,
+            alpha=alpha,
+            gamma=gamma,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr=lr,
+            weight_decay=weight_decay,
+            warmup_epochs=warmup_epochs,
+            copula_start_epoch=copula_start_epoch,
+            copula_update_every=copula_update_every,
+            train_mask=train_mask,
+            val_mask=val_mask,
+            device=device,
+            verbose=verbose,
+        )
+
+        val_diags: Dict[str, Dict[str, object]] = {}
+        for v, name in enumerate(view_names):
+            m = model_list[v]
+            if val_mask is not None:
+                obs = torch.nonzero(val_mask[:, v].cpu().bool(), as_tuple=False).squeeze(-1)
+                vd = rpcf.riemannian_pcf_diagnostics(
+                    m.flow, Uva_rot[v][obs], Ava_rot[v][obs], Ainv_va_rot[v][obs], ldM_va_list[v][obs]
+                )
+            else:
+                vd = rpcf.riemannian_pcf_diagnostics(
+                    m.flow, Uva_rot[v], Ava_rot[v], Ainv_va_rot[v], ldM_va_list[v]
+                )
+            vd["best_ep"] = res["best_ep"]
+            val_diags[name] = vd
+
+        res["view_names"] = view_names
+        res["val_diagnostics"] = val_diags
+        return res
 
     def save_checkpoint(self, path: Path, extra: Optional[dict] = None) -> None:
         blob = {
