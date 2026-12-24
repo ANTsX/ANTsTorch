@@ -1,11 +1,18 @@
 # Tracking: `antstorch`
 
-- **Current Phase**: `v0.9.3` — Apple Metal MPS Fast Batched DiReCT (`kDirectBatchFastMSL`, `13.4x` End-to-End Speedup)
-- **Latest Release**: `v0.9.3`
+- **Current Phase**: `v0.9.4` — Explicit Metal 3.0 Shader Language Version (`MTLLanguageVersion3_0`) for Older-SDK Python Binaries
+- **Latest Release**: `v0.9.4`
 - **Blockers**: None
-- **Last Updated**: 2026-12-23
+- **Last Updated**: 2026-12-24
 
 ## Session Log
+
+### 2026-12-24 — Release `v0.9.4` (Explicit Metal 3.0 `MTLLanguageVersion3_0` in `mps_common.mm`)
+1. **Apple Metal MPS Shader Compilation Fix (`csrc/mps/mps_common.mm`)**:
+   - Explicitly set `opts.languageVersion = MTLLanguageVersion3_0` under `#if defined(__MAC_13_0)` / `if (@available(macOS 13.0, *))` in `antstorch::mps::get_pso`.
+   - Prevents `unknown type name 'atomic_float'` runtime compilation failures in `kDirectBatchFastMSL` (`direct_batch_3d_fast`) when running inside conda/miniconda Python binaries linked against older macOS SDKs (e.g., `sdk 11.1`), where Metal otherwise defaults to MSL 2.3 even on macOS 13+ hosts.
+2. **Verification**:
+   - Rebuilt `antstorch._C` natively on Apple Silicon (`macOS 26.5.2`, conda Python 3.13 `sdk 11.1`); verified `python3 -m antsxqc.lint antstorch` (`0 finding(s)`), CPU `pytest tests/direct/test_direct.py`, and live MPS recovery on `ds003097`.
 
 ### 2026-12-23 — Release `v0.9.3` (Apple Metal MPS Fast Batched DiReCT: `13.4x` End-to-End Speedup)
 1. **Metal MPS Batched DiReCT Kernels (`csrc/mps/direct_3d.mm`)**:

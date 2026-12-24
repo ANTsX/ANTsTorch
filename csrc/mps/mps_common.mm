@@ -41,6 +41,11 @@ id<MTLComputePipelineState> get_pso(
             NSString* src_ns = [NSString stringWithUTF8String:msl_source];
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
             opts.fastMathEnabled = YES;
+#if defined(__MAC_13_0)
+            if (@available(macOS 13.0, *)) {
+                opts.languageVersion = MTLLanguageVersion3_0;
+            }
+#endif
             library = [device newLibraryWithSource:src_ns options:opts error:&err];
             TORCH_CHECK(
                 library != nil,
